@@ -4,18 +4,22 @@ namespace sweat.core
 @derive(std.Json, Eq, Show)
 pub struct RegistryEntry {
     pub id: str
+    @std.Json(alias: "type")
     pub kind: str
     @std.Json(omit_empty)
     pub name: str = ""
     @std.Json(omit_empty)
     pub description: str = ""
-    pub source: str
+    @std.Json(omit_empty)
+    pub source: str = ""
     @std.Json(omit_empty)
     pub repo: str = ""
     @std.Json(rename: "ref", alias: "git_ref", omit_empty)
     pub git_ref: str = ""
-    @std.Json(omit_empty)
+    @std.Json(alias: "subpath", omit_empty)
     pub path: str = ""
+    @std.Json(omit_empty)
+    pub entrypoint: str = ""
     @std.Json(omit_empty)
     pub tags: Vec<str> = []
     @std.Json(omit_empty)
@@ -28,7 +32,7 @@ pub struct RegistryDocument {
     pub schema_version: u64 = 1
     @std.Json(omit_empty)
     pub updated_at: str = ""
-    @std.Json(omit_empty)
+    @std.Json(alias: "packages", omit_empty)
     pub items: Vec<RegistryEntry> = []
 }
 
@@ -46,19 +50,173 @@ pub struct SyncRecord {
     pub synced_at: str
 }
 
+priv fn json_opt_str(obj: view std.json.Value, key: str) -> Option<str> fails { CoreError } {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    if v.is_null() {
+        return .None
+    }
+    let .Some(s) = v.as_str() else {
+        fail .StoreError { message: "failed to decode registry.json: field '$key' must be a string" }
+    }
+    .Some(s)
+}
+
+priv fn json_str_or_empty(obj: view std.json.Value, key: str) -> str fails { CoreError } {
+    json_opt_str(obj, key)? ?? ""
+}
+
+priv fn json_first_str(obj: view std.json.Value, primary: str, fallback: str) -> Option<str> fails { CoreError } {
+    let has_primary = false
+    if json_opt_str(obj, primary)? is .Some(s) {
+        if !s.is_empty() {
+            return .Some(s)
+        }
+        has_primary = true
+    }
+    if json_opt_str(obj, fallback)? is .Some(s) {
+        return .Some(s)
+    }
+    if has_primary {
+        return .Some("")
+    }
+    .None
+}
+
+priv fn json_parse_tags(obj: view std.json.Value) -> Vec<str> fails { CoreError } {
+    let tags: Vec<str> = []
+    let .Some(v) = obj.get_view("tags") else { return tags }
+    if v.is_null() {
+        return tags
+    }
+    if v.as_str() is .Some(raw) {
+        for part in raw.split(",") {
+            let clean = part.trim()
+            if !clean.is_empty() {
+                tags.push(clean)
+            }
+        }
+        return tags
+    }
+    if v.is_array() {
+        for i in 0..v.len() {
+            if v.at_view(i) is .Some(el) {
+                let .Some(tag_s) = el.as_str() else {
+                    fail .StoreError {
+                        message: "failed to decode registry.json: 'tags' array elements must be strings",
+                    }
+                }
+                let clean = tag_s.trim()
+                if !clean.is_empty() {
+                    tags.push(clean)
+                }
+            }
+        }
+        return tags
+    }
+    fail .StoreError {
+        message: "failed to decode registry.json: 'tags' must be a string array or comma-separated string",
+    }
+}
+
+priv fn parse_registry_entry(item_val: view std.json.Value) -> RegistryEntry fails { CoreError } {
+    if !item_val.is_object() {
+        fail .StoreError { message: "failed to decode registry.json: registry entry must be a JSON object" }
+    }
+    let .Some(id) = json_opt_str(item_val, "id")? else {
+        fail .StoreError { message: "failed to decode registry.json: entry missing required 'id' field" }
+    }
+    let .Some(kind) = json_first_str(item_val, "kind", "type")? else {
+        fail .StoreError { message: "failed to decode registry.json: entry '$id' missing required 'kind' or 'type' field" }
+    }
+    let name = json_str_or_empty(item_val, "name")?
+    let description = json_str_or_empty(item_val, "description")?
+    let source = json_str_or_empty(item_val, "source")?
+    let repo = json_str_or_empty(item_val, "repo")?
+    let git_ref = json_first_str(item_val, "ref", "git_ref")? ?? ""
+    let path = json_first_str(item_val, "path", "subpath")? ?? ""
+    let entrypoint = json_str_or_empty(item_val, "entrypoint")?
+    let tags = json_parse_tags(item_val)?
+    let homepage = json_str_or_empty(item_val, "homepage")?
+
+    RegistryEntry {
+        id,
+        kind,
+        name,
+        description,
+        source,
+        repo,
+        git_ref,
+        path,
+        entrypoint,
+        tags,
+        homepage,
+    }
+}
+
 /// Parses a `registry.json` payload into a `RegistryDocument`.
+/// Supports both schemas: top-level `"items"` or `"packages"`, entry `"kind"` or `"type"`,
+/// `"ref"` or `"git_ref"`, `"path"` or `"subpath"`, optional `"entrypoint"`, and `"tags"`
+/// as either a string array or a comma-separated string.
 pub fn parse_registry_json(json_text: str) -> RegistryDocument fails { CoreError } {
-    let doc = std.json.decode<RegistryDocument>(json_text) catch {
+    let root = std.json.Value.parse(json_text) catch {
         std.json.Bad { .. } => {
             fail .StoreError { message: "failed to decode registry.json" }
         }
     }
-    if doc.schema_version != 0 && doc.schema_version != 1 {
-        fail .StoreError {
-            message: "unsupported registry schema_version ${doc.schema_version} (expected 1)",
+    if !root.is_object() {
+        fail .StoreError { message: "failed to decode registry.json: expected top-level JSON object" }
+    }
+
+    let schema_version: u64 = 1u64
+    if root.get_view("schema_version") is .Some(sv) {
+        if !sv.is_null() {
+            let .Some(n) = sv.as_u64() else {
+                fail .StoreError { message: "failed to decode registry.json: invalid schema_version" }
+            }
+            schema_version = n
         }
     }
-    doc
+    if schema_version != 0u64 && schema_version != 1u64 {
+        fail .StoreError {
+            message: "unsupported registry schema_version ${schema_version} (expected 1)",
+        }
+    }
+
+    let updated_at = json_str_or_empty(root, "updated_at")?
+
+    let list_key = ""
+    if root.get_view("items") is .Some(v) {
+        if !v.is_null() {
+            list_key = "items"
+        }
+    }
+    if list_key.is_empty() {
+        if root.get_view("packages") is .Some(v) {
+            if !v.is_null() {
+                list_key = "packages"
+            }
+        }
+    }
+
+    let items: Vec<RegistryEntry> = []
+    if !list_key.is_empty() {
+        if root.get_view(list_key) is .Some(arr) {
+            if !arr.is_array() {
+                fail .StoreError { message: "failed to decode registry.json: '$list_key' must be an array" }
+            }
+            for i in 0..arr.len() {
+                if arr.at_view(i) is .Some(el) {
+                    items.push(parse_registry_entry(el)?)
+                }
+            }
+        }
+    }
+
+    RegistryDocument {
+        schema_version,
+        updated_at,
+        items,
+    }
 }
 
 priv fn db_text(s: str) -> bsqlite.OwnedVal {
@@ -266,6 +424,7 @@ priv fn decode_row_to_registry_entry(rows: bsqlite.RowSet, i: u64) -> RegistryEn
         repo: cell_str(rows, i, 5),
         git_ref: cell_str(rows, i, 6),
         path: cell_str(rows, i, 7),
+        entrypoint: "",
         tags,
         homepage: cell_str(rows, i, 9),
     }
