@@ -21,6 +21,7 @@ priv const ROUTE_API_HARNESS_FORGE: u32 = 18u32
 priv const ROUTE_API_HARNESS_ROLLBACK: u32 = 19u32
 priv const ROUTE_API_IMAGES_GENERATE: u32 = 20u32
 priv const ROUTE_API_IMAGES_VIEW: u32 = 21u32
+priv const ROUTE_API_HARNESS_PUBLISH_BUNDLE: u32 = 22u32
 priv const ROUTE_V1_MODELS: u32 = 30u32
 priv const ROUTE_V1_CHAT_COMPLETIONS: u32 = 31u32
 priv const ROUTE_V1_MESSAGES: u32 = 32u32
@@ -296,6 +297,15 @@ pub struct HarnessForgeApiData {
     pub content: str
 }
 
+/// Payload returned by `POST /api/harness/publish-bundle`.
+@derive(std.Json, Eq, Show)
+pub struct HarnessPublishBundleApiData {
+    pub name: str
+    pub entry_json: str
+    pub markdown: str
+    pub pr_instructions: str
+}
+
 /// Payload returned by `POST /api/harness/rollback`.
 @derive(std.Json, Eq, Show)
 pub struct HarnessRollbackApiData {
@@ -327,6 +337,7 @@ priv struct HarnessRunRequest {
     pub prompt: Option<str> = .None
     pub worker: Option<str> = .None
     pub profile: Option<str> = .None
+    pub smart_route: Option<bool> = .None
 }
 
 @derive(std.Json)
@@ -334,6 +345,11 @@ priv struct HarnessForgeRequest {
     pub name: Option<str> = .None
     pub area: Option<str> = .None
     pub description: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct HarnessPublishBundleRequest {
+    pub name: Option<str> = .None
 }
 
 @derive(std.Json, Copy)
@@ -1653,6 +1669,7 @@ priv fn handle_harness_run(cfg: UiConfig, req: http.Request) -> http.Response ne
     }
     let worker = (payload.worker ?? "").trim()
     let profile = (payload.profile ?? "").trim()
+    let smart_route = payload.smart_route ?? false
 
     let res = sweat.harness.run_harness(
         cfg.opts,
@@ -1661,6 +1678,7 @@ priv fn handle_harness_run(cfg: UiConfig, req: http.Request) -> http.Response ne
             worker_id: worker,
             profile,
             proxy_url: "",
+            smart_route,
         },
     ) catch {
         err => return core_error_response(err)
@@ -1728,6 +1746,31 @@ priv fn handle_harness_forge(cfg: UiConfig, req: http.Request) -> http.Response 
         name: forged.name,
         path: forged.path,
         content,
+    })
+}
+
+priv fn handle_harness_publish_bundle(cfg: UiConfig, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let body_str = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return err_response(400u16, "INVALID_UTF8", "request body must be valid UTF-8")
+    }
+    let payload = std.json.decode<HarnessPublishBundleRequest>(body_str) catch {
+        std.json.Bad { .. } => return err_response(400u16, "INVALID_JSON", "expected JSON body {\"name\":\"<profile_name>\"}")
+    }
+    let name = (payload.name ?? "").trim()
+    if name.is_empty() {
+        return err_response(400u16, "INVALID_REQUEST", "field 'name' cannot be empty")
+    }
+    let home = sweat.core.resolve_home_dir(cfg.opts) catch {
+        err => return core_error_response(err)
+    }
+    let bundle = sweat.harness.build_publish_bundle(home, name) catch {
+        err => return core_error_response(err)
+    }
+    ok_response(HarnessPublishBundleApiData {
+        name: bundle.name,
+        entry_json: bundle.entry_json,
+        markdown: bundle.markdown,
+        pr_instructions: bundle.pr_instructions,
     })
 }
 
@@ -1913,6 +1956,7 @@ pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/api/harness/run", ROUTE_API_HARNESS_RUN)?
     b.add(.Get, "/api/harness/profiles", ROUTE_API_HARNESS_PROFILES)?
     b.add(.Post, "/api/harness/forge", ROUTE_API_HARNESS_FORGE)?
+    b.add(.Post, "/api/harness/publish-bundle", ROUTE_API_HARNESS_PUBLISH_BUNDLE)?
     b.add(.Post, "/api/harness/rollback", ROUTE_API_HARNESS_ROLLBACK)?
     b.add(.Post, "/api/images/generate", ROUTE_API_IMAGES_GENERATE)?
     b.add(.Get, "/api/images/view", ROUTE_API_IMAGES_VIEW)?
@@ -1949,6 +1993,7 @@ pub fn handle_request(
         ROUTE_API_HARNESS_RUN => handle_harness_run(cfg, req),
         ROUTE_API_HARNESS_PROFILES => handle_harness_profiles(cfg),
         ROUTE_API_HARNESS_FORGE => handle_harness_forge(cfg, req),
+        ROUTE_API_HARNESS_PUBLISH_BUNDLE => handle_harness_publish_bundle(cfg, req),
         ROUTE_API_HARNESS_ROLLBACK => handle_harness_rollback(cfg, req),
         ROUTE_API_IMAGES_GENERATE => handle_images_generate(cfg, req),
         ROUTE_API_IMAGES_VIEW => handle_images_view(cfg, req),

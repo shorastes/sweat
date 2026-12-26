@@ -390,6 +390,7 @@ priv fn parse_routing_section(
         fail .ManifestError { message: "'routing' must be a YAML mapping" }
     }
     let default_chain = read_opt_str_list(doc, sec_id, "default_chain", "routing")?
+    let smart_routing = read_opt_bool(doc, sec_id, "smart_routing", false)?
     let include_git_diff = true
     let max_retries = 1u64
 
@@ -411,6 +412,7 @@ priv fn parse_routing_section(
         default_chain,
         include_git_diff,
         max_retries,
+        smart_routing,
     })
 }
 
@@ -966,6 +968,9 @@ priv fn emit_routing_section(mut out: std.bytes.Bytes, rt: sweat.types.RoutingCo
             out.push_str(yaml_scalar(w))
             out.push_str("\n")
         }
+    }
+    if rt.smart_routing {
+        out.push_str("  smart_routing: true\n")
     }
     out.push_str("  failover:\n    include_git_diff: ")
     if rt.include_git_diff {

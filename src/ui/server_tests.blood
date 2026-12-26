@@ -97,6 +97,12 @@ priv struct HarnessForgeApiResp {
 }
 
 @derive(std.Json)
+priv struct HarnessPublishBundleApiResp {
+    pub ok: bool
+    pub data: HarnessPublishBundleApiData
+}
+
+@derive(std.Json)
 priv struct HarnessRollbackApiResp {
     pub ok: bool
     pub data: HarnessRollbackApiData
@@ -976,6 +982,110 @@ if req["op"] == "probe_router":
             let anth_body = response_body_text(r_v1_msg)?
             assert anth_body.contains("\"type\":\"message\"")
             assert anth_body.contains("UI_HARNESS_OK")
+
+            // 9. Mounted /v1 SSE streaming (stream: true) inside SweatUiApp
+            let r_v1_chat_sse = http.call(
+                .Post,
+                "/v1/chat/completions",
+                "Content-Type: application/json",
+                "{\"model\":\"w-backup\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"stream openai\"}]}",
+            )
+            assert r_v1_chat_sse.status == 200u16
+            assert r_v1_chat_sse.content_type == "text/event-stream; charset=utf-8"
+            assert r_v1_chat_sse.headers.contains("Cache-Control: no-cache")
+            let oai_sse_body = response_body_text(r_v1_chat_sse)?
+            assert oai_sse_body.contains("\"object\":\"chat.completion.chunk\"")
+            assert oai_sse_body.contains("UI_HARNESS_OK")
+            assert oai_sse_body.contains("data: [DONE]")
+
+            let r_v1_msg_sse = http.call(
+                .Post,
+                "/v1/messages",
+                "Content-Type: application/json",
+                "{\"model\":\"w-backup\",\"max_tokens\":64,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"stream anthropic\"}]}",
+            )
+            assert r_v1_msg_sse.status == 200u16
+            assert r_v1_msg_sse.content_type == "text/event-stream; charset=utf-8"
+            let anth_sse_body = response_body_text(r_v1_msg_sse)?
+            assert anth_sse_body.contains("event: message_start")
+            assert anth_sse_body.contains("event: content_block_delta")
+            assert anth_sse_body.contains("UI_HARNESS_OK")
+            assert anth_sse_body.contains("event: message_stop")
+
+            // 10. POST /api/harness/publish-bundle (user-forged + built-in + error cases)
+            let r_pub = http.call(
+                .Post,
+                "/api/harness/publish-bundle",
+                "Content-Type: application/json",
+                "{\"name\":\"ui-forged\"}",
+            )
+            assert r_pub.status == 200u16
+            let pub_resp = std.json.decode<HarnessPublishBundleApiResp>(response_body_text(r_pub)?)?
+            assert pub_resp.ok
+            assert pub_resp.data.name == "ui-forged"
+            assert pub_resp.data.entry_json.contains("\"kind\": \"profile\"")
+            assert pub_resp.data.entry_json.contains("\"shorastes/sweat-registry\"")
+            assert pub_resp.data.markdown.contains("UI forged security profile")
+            assert pub_resp.data.pr_instructions.contains("gh pr create")
+
+            let r_pub_builtin = http.call(
+                .Post,
+                "/api/harness/publish-bundle",
+                "Content-Type: application/json",
+                "{\"name\":\"backend\"}",
+            )
+            assert r_pub_builtin.status == 200u16
+            let pub_bi = std.json.decode<HarnessPublishBundleApiResp>(response_body_text(r_pub_builtin)?)?
+            assert pub_bi.ok
+            assert pub_bi.data.name == "backend"
+
+            let r_pub_400 = http.call(
+                .Post,
+                "/api/harness/publish-bundle",
+                "Content-Type: application/json",
+                "{\"name\":\"\"}",
+            )
+            assert r_pub_400.status == 400u16
+
+            let r_pub_404 = http.call(
+                .Post,
+                "/api/harness/publish-bundle",
+                "Content-Type: application/json",
+                "{\"name\":\"does-not-exist\"}",
+            )
+            assert r_pub_404.status == 404u16
+
+            // 11. POST /api/harness/run with smart_route: true routes mechanical prompt to local worker first
+            let local_sh = std.path.join(root, "w_local.sh")
+            std.sys.write_text(local_sh, "#!/bin/sh\necho 'UI_SMART_LOCAL_OK'\nexit 0\n")?
+            let m_smart = sweat.core.read_manifest_file(cfg.opts.manifest_path)?
+            m_smart.workers.push(sweat.types.WorkerConfig {
+                id: "ollama-local",
+                worker_type: "cli-bridge",
+                base_url: "http://localhost:11434/v1",
+                model: "qwen2.5-coder:14b",
+                command: "sh",
+                args: [local_sh.clone(), "{prompt}"],
+            })
+            m_smart.routing = .Some(sweat.types.RoutingConfig {
+                default_chain: ["w-primary", "w-backup", "ollama-local"],
+                include_git_diff: false,
+                max_retries: 1u64,
+                smart_routing: false,
+            })
+            sweat.core.write_manifest_file(cfg.opts.manifest_path, m_smart)?
+
+            let r_smart = http.call(
+                .Post,
+                "/api/harness/run",
+                "Content-Type: application/json",
+                "{\"prompt\":\"Format and lint files\",\"worker\":\"\",\"profile\":\"\",\"smart_route\":true}",
+            )
+            assert r_smart.status == 200u16
+            let smart_run = std.json.decode<HarnessRunApiResp>(response_body_text(r_smart)?)?
+            assert smart_run.ok
+            assert smart_run.data.winner_worker == "ollama-local"
+            assert smart_run.data.output.contains("UI_SMART_LOCAL_OK")
         }
     }
 }

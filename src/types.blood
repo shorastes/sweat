@@ -79,6 +79,7 @@ pub struct RoutingConfig {
     pub default_chain: Vec<str> = []
     pub include_git_diff: bool = true
     pub max_retries: u64 = 1u64
+    pub smart_routing: bool = false
 }
 
 /// Pluggable MCP Gateway settings declared under `mcp_gateway:` in sweat.yaml.

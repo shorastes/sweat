@@ -275,14 +275,16 @@ sweat serve --global
 Orchestrate hybrid workers (`api` OpenAI-compatible/Ollama endpoints and headless `cli-bridge` subscriptions) with zero-token Smart Probing, Auto-Failover with `git diff` handoff, a local OpenAI ↔ Anthropic `/v1` proxy with Dynamic Context Injection, a `git worktree` Swarm engine, multimodal image routing, and the Instruction Forge:
 
 - **`sweat harness probe [router_id] [--url <url>] [--api-key-env <ENV>]`** — Discovers models across `/v1/models`, `/models`, `/api/v1/models`, and Ollama `/api/tags` via `sweat-fetcher` at **zero token cost**, caching results into SQLite `router_models`.
-- **`sweat harness run <prompt> [--worker <id>] [--profile <name>] [--proxy-url <url>]`** (shortcut: **`sweat run <prompt>`**) — Resolves the worker chain (`--worker` > `routing.default_chain` > configured `workers`), runs `cli-bridge` commands (substituting `{prompt}` and optionally injecting `OPENAI_BASE_URL`/`ANTHROPIC_BASE_URL` via `--proxy-url`) or `api` workers (`chat_completion`), and triggers **Auto-Failover with Handoff** on rate-limit (`429`), payment (`402`), overload (`529`/`503`), or non-zero exit — capturing `git diff` and partial output before handing off to the next worker and persisting the full timeline in SQLite `harness_runs`.
+- **`sweat harness run <prompt> [--worker <id>] [--profile <name>] [--proxy-url <url>] [--smart-route]`** (shortcut: **`sweat run <prompt>`**) — Resolves the worker chain (`--worker` > `routing.default_chain` > configured `workers`), optionally reorders candidates via **Smart Hybrid Routing** (`--smart-route` or `routing.smart_routing: true`, routing mechanical tasks such as commit messages/formatting/linting/grep/renaming to local Ollama workers first and architectural/debugging/security tasks to cloud workers first while preserving all remaining workers as Auto-Failover fallbacks), runs `cli-bridge` commands (substituting `{prompt}` and optionally injecting `OPENAI_BASE_URL`/`ANTHROPIC_BASE_URL` via `--proxy-url`) or `api` workers (`chat_completion`), and triggers **Auto-Failover with Handoff** on rate-limit (`429`), payment (`402`), overload (`529`/`503`), or non-zero exit — capturing `git diff` and partial output before handing off to the next worker and persisting the full timeline in SQLite `harness_runs`.
 - **`sweat harness proxy [--port 3333 --host 127.0.0.1]`** — Starts the standalone local model proxy (also automatically mounted inside `sweat ui` at `http://127.0.0.1:3333/v1`):
   - `GET /v1/models` — OpenAI-compatible model list combining configured `workers` and cached SQLite `router_models`.
-  - `POST /v1/chat/completions` — OpenAI Chat Completions with **Dynamic Context Injection** (matching prompt keywords against enabled `sweat.yaml` instructions/skills and SQLite `registry_entries`) + Auto-Failover + SQLite telemetry.
-  - `POST /v1/messages` — **Anthropic Messages API** translated transparently into the same Dynamic Context + Auto-Failover pipeline and returned in native Anthropic format.
-- **`sweat harness swarm <goal> [--tasks "t1;;t2"] [--keep-worktrees] [--dry-run] [--proxy-url <url>]`** — Runs multi-worker Swarm tasks isolated in `.sweat-worktrees/<run-id>/<idx>-<worker>` on temporary `sweat-swarm/<run-id>/<idx>` branches (falling back to isolated directories outside git repos), failing over per subtask through `routing.default_chain`, capturing per-task `git diff`, persisting the combined result in SQLite `harness_runs`, and cleaning up temporary worktrees/branches automatically unless `--keep-worktrees` is set.
-- **`sweat harness profiles`** — Lists the 5 built-in open-source templates (`backend`, `frontend`, `devops`, `security`, `blood-sqlite`, inspired by OpenCode MIT best practices) plus any forged profiles under `~/.sweat/profiles/`.
+  - `POST /v1/chat/completions` — OpenAI Chat Completions with **SSE streaming (`"stream": true` -> `text/event-stream` `chat.completion.chunk` + `data: [DONE]`)**, **Dynamic Context Injection** (matching prompt keywords against enabled `sweat.yaml` instructions/skills and SQLite `registry_entries`), Smart Hybrid Routing, Auto-Failover, and SQLite telemetry.
+  - `POST /v1/messages` — **Anthropic Messages API** with **SSE streaming (`"stream": true` -> `message_start` / `content_block_start` / `content_block_delta` / `content_block_stop` / `message_delta` / `message_stop`)**, translated transparently into the same Dynamic Context + Auto-Failover pipeline.
+- **`sweat harness swarm <goal> [--tasks "t1;;t2"] [--merge] [--keep-worktrees] [--dry-run] [--proxy-url <url>]`** — Runs **parallel** multi-worker Swarm tasks isolated in `.sweat-worktrees/<run-id>/<idx>-<worker>` on temporary `sweat-swarm/<run-id>/<idx>` branches (launching `cli-bridge` worktree processes concurrently via `std.sys.spawn_io`, with directory fallback outside git repos), failing over per subtask through `routing.default_chain`, capturing per-task `git diff`, optionally committing and merging succeeded task branches into the main repo via `--merge` (`git merge --no-edit`, automatically running `git merge --abort` and recording `"conflict"` status without corrupting the working tree if a conflict occurs), persisting to SQLite `harness_runs`, and cleaning up temporary worktrees/branches automatically unless `--keep-worktrees` is set.
+- **`sweat harness profiles`** — Lists the 5 built-in open-source templates (`backend`, `frontend`, `devops`, `security`, `blood-sqlite`, inspired by OpenCode MIT best practices) plus any forged/installed profiles under `~/.sweat/profiles/`.
 - **`sweat harness forge <name> [--area <area>] [--description <desc>]`** — Renders a structured Markdown profile (system prompt, editing rules, local-registry-enriched skill & MCP recommendations, handoff protocol) to `~/.sweat/profiles/<name>.md`.
+- **`sweat harness publish <profile_name> [--out <dir>]`** — Validates a saved or built-in profile and generates a `shorastes/sweat-registry` PR-ready bundle (`registry-entry.json` + `<name>.md`) along with ready-to-run `gh pr create` instructions (supports `--json`).
+- **`sweat harness install-profile <source_or_id>`** — Downloads and installs a community profile from `github:owner/repo[@ref][/path]` or local SQLite `registry_entries` via `sweat-fetcher` directly into `~/.sweat/profiles/<id>.md`.
 - **`sweat harness runs [run_id] [--limit N]`** — Displays recent Harness runs and failover timelines (e.g. `claude-sub [rate_limited] -> codex-sub [completed]`) from SQLite.
 
 ```bash
@@ -290,20 +292,23 @@ Orchestrate hybrid workers (`api` OpenAI-compatible/Ollama endpoints and headles
 sweat harness probe
 sweat harness probe --url http://localhost:11434
 
-# Execute a task with Auto-Failover and optional local /v1 proxy env injection
+# Execute a task with Auto-Failover, Smart Hybrid Routing, or local /v1 proxy env injection
 sweat run "Refactor the SQLite query helper and run tests" --profile blood-sqlite
+sweat run "Generate a commit message for staged files" --smart-route
 sweat harness run "Audit auth boundaries" --worker claude-sub --proxy-url http://127.0.0.1:3333/v1 --json
 
-# Run standalone local OpenAI + Anthropic /v1 proxy
+# Run standalone local OpenAI + Anthropic /v1 proxy (supports stream: true SSE)
 sweat harness proxy --port 3333
 
-# Execute a multi-worker Swarm with git worktree isolation
-sweat harness swarm "Add caching layer and unit tests" --tasks "Implement cache;;Add unit tests"
+# Execute a parallel multi-worker Swarm with git worktree isolation & safe --merge
+sweat harness swarm "Add caching layer and unit tests" --tasks "Implement cache;;Add unit tests" --merge
 sweat harness swarm "Audit modules" --dry-run --json
 
-# Inspect templates, forge a custom profile, and review recent failover timelines
+# Inspect templates, forge/publish/install community profiles, and review recent failover timelines
 sweat harness profiles
 sweat harness forge rust-reviewer --area security --description "Strict Rust differential reviewer"
+sweat harness publish rust-reviewer --out ./pr-bundle --json
+sweat harness install-profile github:shorastes/sweat-registry@main/profiles/rust-reviewer.md
 sweat harness runs --limit 10 --json
 ```
 
@@ -360,15 +365,16 @@ All `/api/*` endpoints return JSON envelopes (`{ "ok": true, "data": ... }` or `
 | `GET /api/harness/runs?limit=20` | List recent Sweat Harness runs, failover attempts, `git diff`, and outputs from SQLite `harness_runs` |
 | `GET /api/harness/routers` | Return configured routers (with cached `router_models`), workers, `image_workers`, `default_image_worker`, `enable_image_tool`, and `default_chain` |
 | `POST /api/harness/probe` | Zero-token Smart Probing (`{ "router_id", "url", "api_key_env" }`) updating SQLite `router_models` |
-| `POST /api/harness/run` | Run a Harness prompt with Auto-Failover (`{ "prompt", "worker", "profile" }`) |
+| `POST /api/harness/run` | Run a Harness prompt with Auto-Failover and optional Smart Hybrid Routing (`{ "prompt", "worker", "profile", "smart_route" }`) |
 | `GET /api/harness/profiles` | List built-in open-source templates and user profiles under `~/.sweat/profiles/` |
 | `POST /api/harness/forge` | Forge a new Instruction Forge Markdown profile (`{ "name", "area", "description" }`) |
+| `POST /api/harness/publish-bundle` | Generate a copyable `shorastes/sweat-registry` PR bundle (`{ "name" }` -> `{ "name", "entry_json", "markdown", "pr_instructions" }`) |
 | `POST /api/harness/rollback` | Revert unstaged workspace edits via `git checkout -- .` (requires `{ "confirm": true }` inside a Git repo) |
 | `POST /api/images/generate` | Generate an image (`{ "prompt", "aspect_ratio", "output_path", "worker" }`) via `sweat-mcp-image` workers |
 | `GET /api/images/view?path=<rel_path>` | Serve generated `.png`/`.jpg`/`.jpeg`/`.webp`/`.svg` image bytes strictly inside `project_dir` |
 | `GET /v1/models` | OpenAI-compatible model catalog combining `manifest.workers` and SQLite `router_models` |
-| `POST /v1/chat/completions` | OpenAI Chat Completions local proxy with Dynamic Context Injection + Auto-Failover |
-| `POST /v1/messages` | Anthropic Messages API local proxy translated transparently into Sweat Harness |
+| `POST /v1/chat/completions` | OpenAI Chat Completions local proxy with SSE streaming (`stream: true`), Smart Hybrid Routing, Dynamic Context Injection + Auto-Failover |
+| `POST /v1/messages` | Anthropic Messages API local proxy with SSE streaming (`stream: true`), translated transparently into Sweat Harness |
 
 ---
 
@@ -424,6 +430,7 @@ routing:
     - "codex-sub"
     - "my-api"
     - "local-fast"
+  smart_routing: true
   failover:
     include_git_diff: true
     max_retries: 1
@@ -504,7 +511,7 @@ Local state lives under `~/.sweat/`:
 - **v0.1 — Sweat Agent Hub (Implemented)** — Core CLI (`init`, `update`, `search`, `add`, `list`, `detect`, `import [--no-sync]`, `sync`, `sync --global`), dedicated `sweat-hub` & `sweat-harness` entrypoints, native SQLite index, zero-rate-limit Rust fetcher, adapters for all 12 AI coding agents, GitHub Actions CI & Release workflows, and **Local Web UI (`sweat ui`)** with browser auto-open.
 - **v0.2 — Sweat Desktop App (Implemented Scaffold)** — Native Tauri v2 wrapper in `src-tauri/` with dark matte-black window, system tray, automatic `sweat ui` sidecar lifecycle, and cross-platform CI matrix (`.github/workflows/release.yml`).
 - **v0.3 — Native Pluggable MCP Gateway (Implemented)** — `sweat serve` (stdio + `--http` `POST /mcp` & `GET /health`), `sweat mcp search|inspect|call`, SQLite tool schema cache (`mcp_tools_cache`), real stdio/HTTP+SSE upstream JSON-RPC 2.0 client, token-saving meta-tools (`sweat_mcp_search`, `sweat_mcp_inspect`, `sweat_mcp_call`), `<server>__<tool>` routing, and optional `generate_image` tool (`--enable-image-tool`).
-- **v0.4 — Full Sweat Harness (Implemented)** — Unified `sweat.yaml` schema (`routers`, `workers`, `swarm`, `routing`, `mcp_gateway`, `image_workers`), zero-token Smart Probing (`sweat harness probe` -> `router_models`), hybrid `cli-bridge` + `api` execution with Auto-Failover & `git diff` handoff (`sweat harness run` / `sweat run` -> `harness_runs`), local `/v1` OpenAI ↔ Anthropic proxy with Dynamic Context Injection (`sweat harness proxy` + mounted in `sweat ui`), `git worktree` Swarm engine (`sweat harness swarm`), `sweat-mcp-image` multimodal bridge (`Gemini`, `OpenAI`, `fal.ai`, `cli-bridge`), Instruction Forge (`sweat harness profiles` / `forge`), and live Harness Telemetry / Rollback / Image Studio UI. Remaining platform/external constraints are tracked honestly in [`LIMITATIONS.md`](LIMITATIONS.md).
+- **v0.4 — Full Sweat Harness (Implemented)** — Unified `sweat.yaml` schema (`routers`, `workers`, `swarm`, `routing` + `smart_routing`, `mcp_gateway`, `image_workers`), zero-token Smart Probing (`sweat harness probe` -> `router_models`), Smart Hybrid Routing (`--smart-route` / `routing.smart_routing: true`), hybrid `cli-bridge` + `api` execution with Auto-Failover & `git diff` handoff (`sweat harness run` / `sweat run` -> `harness_runs`), local `/v1` OpenAI ↔ Anthropic proxy with SSE streaming (`stream: true`) & Dynamic Context Injection (`sweat harness proxy` + mounted in `sweat ui`), parallel `git worktree` Swarm with safe `--merge` (`sweat harness swarm`), `sweat-mcp-image` multimodal bridge (`Gemini`, `OpenAI`, `fal.ai`, `cli-bridge`), Instruction Forge + community profile bundles (`sweat harness profiles` / `forge` / `publish` / `install-profile`), and live Harness Telemetry / Rollback / Image Studio UI. Remaining platform/external constraints are tracked honestly in [`LIMITATIONS.md`](LIMITATIONS.md).
 
 ---
 

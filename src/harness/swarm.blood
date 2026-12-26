@@ -5,6 +5,7 @@ namespace sweat.harness
 pub struct SwarmRunOpts {
     pub goal: str
     pub tasks_raw: str = ""
+    pub merge: bool = false
     pub keep_worktrees: bool = false
     pub dry_run: bool = false
     pub proxy_url: str = ""
@@ -18,6 +19,8 @@ pub struct SwarmTaskResult {
     pub assigned_worker: str
     pub winner_worker: str
     pub status: str
+    @std.Json(omit_empty)
+    pub merge_status: str = ""
     pub worktree_path: str
     @std.Json(omit_empty)
     pub branch: str = ""
@@ -37,6 +40,9 @@ pub struct SwarmRunResult {
     pub orchestrator: str
     pub isolation: str
     pub status: str
+    pub merge: bool = false
+    pub merged_count: u64 = 0u64
+    pub conflict_count: u64 = 0u64
     pub keep_worktrees: bool
     pub dry_run: bool
     pub cleaned_up: bool
@@ -44,6 +50,15 @@ pub struct SwarmRunResult {
     @std.Json(omit_empty)
     pub combined_diff: str = ""
     pub created_at: str
+}
+
+priv struct PreparedSwarmTask {
+    index: u64
+    task: str
+    assigned_worker: str
+    chain: Vec<sweat.types.WorkerConfig>
+    wt_path: str
+    branch: str
 }
 
 /// Splits `--tasks "t1;;t2"` into trimmed non-empty subtask strings.
@@ -320,8 +335,321 @@ priv fn cleanup_swarm_root(project_dir: str, run_root: str, use_git_worktree: bo
     ok
 }
 
-/// Runs a multi-worker Swarm with `git worktree` isolation (or directory fallback outside git),
-/// per-task Auto-Failover through `routing.default_chain`, diff capture, cleanup, and SQLite recording.
+priv fn git_has_identity(dir: str) -> bool needs { std.sys.Process } {
+    let name_res = try run_git(["config", "--get", "user.name"], dir)
+    let email_res = try run_git(["config", "--get", "user.email"], dir)
+    let has_name = match name_res {
+        .Ok(o) => (o.status is .Code { code: 0u8 }) && !o.stdout.trim().is_empty(),
+        .Err(_) => false,
+    }
+    let has_email = match email_res {
+        .Ok(o) => (o.status is .Code { code: 0u8 }) && !o.stdout.trim().is_empty(),
+        .Err(_) => false,
+    }
+    has_name && has_email
+}
+
+priv fn merge_worktree_branch(
+    project_dir: str,
+    wt_path: str,
+    branch: str,
+    task_index: u64,
+    worker_id: str,
+) -> str needs { std.sys.Process } {
+    let st_res = try run_git(["status", "--porcelain"], wt_path)
+    let has_dirty = match st_res {
+        .Ok(o) => (o.status is .Code { code: 0u8 }) && !o.stdout.trim().is_empty(),
+        .Err(_) => false,
+    }
+
+    if has_dirty {
+        let add_res = try run_git(["add", "-A"], wt_path)
+        let add_ok = match add_res {
+            .Ok(o) => o.status is .Code { code: 0u8 },
+            .Err(_) => false,
+        }
+        if !add_ok {
+            return "conflict"
+        }
+        let msg = "sweat-swarm: task $task_index ($worker_id)"
+        let commit_args: Vec<str> = if git_has_identity(wt_path) {
+            ["commit", "-m", msg]
+        } else {
+            ["-c", "user.name=Sweat Swarm", "-c", "user.email=swarm@sweat.local", "commit", "-m", msg]
+        }
+        let commit_res = try run_git(commit_args, wt_path)
+        if commit_res is .Err(_) {
+            return "conflict"
+        }
+    }
+
+    let rev_res = try run_git(["rev-list", "--count", "HEAD..$branch"], project_dir)
+    let ahead_count: u64 = match rev_res {
+        .Ok(o) => if o.status is .Code { code: 0u8 } {
+            std.num.parse_u64(o.stdout.trim()) catch {
+                std.Malformed { .. } => 0u64
+                std.Overflow { .. } => 0u64
+            }
+        } else {
+            0u64
+        },
+        .Err(_) => 0u64,
+    }
+    if ahead_count == 0u64 {
+        return "no_changes"
+    }
+
+    let merge_res = try run_git(["merge", "--no-edit", branch.clone()], project_dir)
+    let merged_ok = match merge_res {
+        .Ok(o) => o.status is .Code { code: 0u8 },
+        .Err(_) => false,
+    }
+    if merged_ok {
+        return "merged"
+    }
+
+    let abort_res = try run_git(["merge", "--abort"], project_dir)
+    if abort_res is .Err(_) {
+        return "conflict"
+    }
+    "conflict"
+}
+
+priv fn finalize_parallel_primary_task(
+    pt: PreparedSwarmTask,
+    primary_out: WorkerExecOutcome,
+    routers: Vec<sweat.types.RouterConfig>,
+    fetcher_path: str,
+    include_git_diff: bool,
+    proxy_url: str,
+) -> ChainExecOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let primary = pt.chain[0]
+    let has_fallback = pt.chain.len() > 1u64
+    let failover_triggered = !primary_out.succeeded && has_fallback
+
+    let attempts: Vec<WorkerAttempt> = [
+        WorkerAttempt {
+            attempt_index: 1u64,
+            worker_id: primary.id.clone(),
+            worker_type: primary.worker_type.clone(),
+            status: primary_out.status.clone(),
+            exit_code: primary_out.exit_code,
+            http_status: primary_out.http_status,
+            failover_triggered,
+            error_code: primary_out.error_code.clone(),
+            error_message: primary_out.error_message.clone(),
+            partial_output: if primary_out.succeeded { "" } else { primary_out.output.clone() },
+            stderr_output: primary_out.stderr_output.clone(),
+            elapsed_ms: primary_out.elapsed_ms,
+            prompt_tokens: primary_out.prompt_tokens,
+            completion_tokens: primary_out.completion_tokens,
+            total_tokens: primary_out.total_tokens,
+        },
+    ]
+
+    if primary_out.succeeded {
+        let timeline = format_failover_timeline(attempts)
+        let winner_model = if !primary.model.trim().is_empty() {
+            primary.model.trim()
+        } else {
+            primary.id.clone()
+        }
+        return ChainExecOutcome {
+            succeeded: true,
+            saw_rate_limit: false,
+            winner_worker: primary.id.clone(),
+            winner_model,
+            attempts,
+            timeline,
+            git_diff: "",
+            output: primary_out.output.clone(),
+            last_error_message: "",
+            prompt_tokens: primary_out.prompt_tokens,
+            completion_tokens: primary_out.completion_tokens,
+            total_tokens: primary_out.total_tokens,
+        }
+    }
+
+    let primary_rate_limit = primary_out.status == "rate_limited" || primary_out.http_status == 429u64
+    if !has_fallback {
+        let timeline = format_failover_timeline(attempts)
+        return ChainExecOutcome {
+            succeeded: false,
+            saw_rate_limit: primary_rate_limit,
+            winner_worker: "",
+            winner_model: "",
+            attempts,
+            timeline,
+            git_diff: "",
+            output: "",
+            last_error_message: primary_out.error_message.clone(),
+            prompt_tokens: 0u64,
+            completion_tokens: 0u64,
+            total_tokens: 0u64,
+        }
+    }
+
+    let handoff_diff = if include_git_diff { capture_git_diff(pt.wt_path) } else { "" }
+    let handoff_prompt = build_handoff_prompt(HandoffContext {
+        original_prompt: pt.task.clone(),
+        failed_worker_id: primary.id.clone(),
+        failure_status: primary_out.status.clone(),
+        error_message: primary_out.error_message.clone(),
+        partial_output: primary_out.output.clone(),
+        git_diff: handoff_diff.clone(),
+    })
+
+    let remaining = pt.chain.slice(1u64, pt.chain.len())
+    let fb_exec = execute_worker_chain(ChainExecRequest {
+        prompt: handoff_prompt,
+        system_prompt: "",
+        workers: remaining,
+        routers: routers.clone(),
+        fetcher_path: fetcher_path.clone(),
+        workdir: pt.wt_path.clone(),
+        include_git_diff,
+        proxy_url: proxy_url.clone(),
+        max_tokens: .None,
+        temperature: .None,
+    })
+
+    for fa in fb_exec.attempts {
+        let adjusted = fa.clone()
+        adjusted.attempt_index += 1u64
+        attempts.push(move adjusted)
+    }
+
+    let timeline = format_failover_timeline(attempts)
+    let final_diff = if !fb_exec.git_diff.trim().is_empty() { fb_exec.git_diff } else { handoff_diff }
+    ChainExecOutcome {
+        succeeded: fb_exec.succeeded,
+        saw_rate_limit: primary_rate_limit || fb_exec.saw_rate_limit,
+        winner_worker: fb_exec.winner_worker,
+        winner_model: fb_exec.winner_model,
+        attempts,
+        timeline,
+        git_diff: final_diff,
+        output: fb_exec.output,
+        last_error_message: fb_exec.last_error_message,
+        prompt_tokens: fb_exec.prompt_tokens,
+        completion_tokens: fb_exec.completion_tokens,
+        total_tokens: fb_exec.total_tokens,
+    }
+}
+
+priv fn spawn_and_reap_parallel_cli(
+    prepared: Vec<PreparedSwarmTask>,
+    proxy_url: str,
+) -> Vec<Option<WorkerExecOutcome>> needs { std.sys.Process, std.sys.Env } {
+    let outcomes: Vec<Option<WorkerExecOutcome>> = []
+    for _ in 0u64..prepared.len() {
+        outcomes.push(.None)
+    }
+
+    let live_children: std.Vec<std.sys.IoChild> = std.Vec.new_linear()
+    let live_indices: Vec<u64> = []
+
+    for idx in 0u64..prepared.len() {
+        let pt = prepared[idx]
+        if pt.chain.is_empty() {
+            continue
+        }
+        let primary = pt.chain[0]
+        if sweat.core.to_ascii_lower(primary.worker_type.trim()) != "cli-bridge" {
+            continue
+        }
+        let cmd_res = try prepare_cli_bridge_command(primary, pt.task, pt.wt_path, proxy_url)
+        let .Ok(cmd) = cmd_res else {
+            let err_msg = match cmd_res {
+                .Err(e) => sweat.core.format_error(e),
+                .Ok(_) => "invalid worker",
+            }
+            outcomes[idx] = .Some(WorkerExecOutcome {
+                succeeded: false,
+                status: "failed",
+                exit_code: -1,
+                http_status: 0u64,
+                error_code: "INVALID_WORKER",
+                error_message: err_msg,
+                output: "",
+                stderr_output: "",
+                elapsed_ms: 0u64,
+                prompt_tokens: 0u64,
+                completion_tokens: 0u64,
+                total_tokens: 0u64,
+            })
+            continue
+        }
+        let spawn_opts = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            own_group: false,
+            reset_sigpipe: true,
+            detached: false,
+        }
+        let child_res = try std.sys.spawn_io(cmd, spawn_opts)
+        match move child_res {
+            .Ok(child) => {
+                std.Vec.push_linear(mut live_children, move child)
+                live_indices.push(idx)
+            },
+            .Err(_) => {
+                let program = primary.command.trim()
+                outcomes[idx] = .Some(WorkerExecOutcome {
+                    succeeded: false,
+                    status: "failed",
+                    exit_code: -1,
+                    http_status: 0u64,
+                    error_code: "SPAWN_FAILED",
+                    error_message: "failed to spawn cli-bridge command '$program' for worker '${primary.id}'",
+                    output: "",
+                    stderr_output: "",
+                    elapsed_ms: 0u64,
+                    prompt_tokens: 0u64,
+                    completion_tokens: 0u64,
+                    total_tokens: 0u64,
+                })
+            },
+        }
+    }
+
+    let pos: u64 = 0u64
+    std.Vec.drain_with(move live_children, { move child =>
+        let t_idx = live_indices[pos]
+        pos += 1u64
+        let primary_worker = prepared[t_idx].chain[0]
+        let close_res = try std.sys.IoChild.close(move child)
+        match close_res {
+            .Ok(out) => {
+                outcomes[t_idx] = .Some(evaluate_cli_bridge_output(primary_worker, out))
+            },
+            .Err(_) => {
+                outcomes[t_idx] = .Some(WorkerExecOutcome {
+                    succeeded: false,
+                    status: "failed",
+                    exit_code: -1,
+                    http_status: 0u64,
+                    error_code: "IO_ERROR",
+                    error_message: "failed to drain stdout/stderr from parallel worker '${primary_worker.id}'",
+                    output: "",
+                    stderr_output: "",
+                    elapsed_ms: 0u64,
+                    prompt_tokens: 0u64,
+                    completion_tokens: 0u64,
+                    total_tokens: 0u64,
+                })
+            },
+        }
+    })
+
+    outcomes
+}
+
+/// Runs a parallel multi-worker Swarm with `git worktree` isolation (or directory fallback outside git),
+/// concurrent `cli-bridge` spawning via `std.sys.spawn_io`, per-task Auto-Failover through
+/// `routing.default_chain`, optional safe `--merge` (with automatic `git merge --abort` on conflict),
+/// diff capture, cleanup, and SQLite recording.
 pub fn run_swarm(
     opts: sweat.core.GlobalOpts,
     swarm_opts: SwarmRunOpts,
@@ -329,7 +657,7 @@ pub fn run_swarm(
     let goal = swarm_opts.goal.trim()
     if goal.is_empty() {
         fail .InvalidArgs {
-            message: "usage: sweat harness swarm <goal> [--tasks \"t1;;t2\"] [--keep-worktrees] [--dry-run]",
+            message: "usage: sweat harness swarm <goal> [--tasks \"t1;;t2\"] [--merge] [--keep-worktrees] [--dry-run]",
         }
     }
 
@@ -390,6 +718,7 @@ pub fn run_swarm(
                 assigned_worker: assigned,
                 winner_worker: "",
                 status: "planned",
+                merge_status: "",
                 worktree_path: wt_path,
                 branch,
                 attempts: [],
@@ -404,6 +733,9 @@ pub fn run_swarm(
             orchestrator,
             isolation: effective_isolation,
             status: "dry_run",
+            merge: swarm_opts.merge,
+            merged_count: 0u64,
+            conflict_count: 0u64,
             keep_worktrees: swarm_opts.keep_worktrees,
             dry_run: true,
             cleaned_up: true,
@@ -419,16 +751,8 @@ pub fn run_swarm(
         }
     }
 
-    let include_git_diff = if manifest.routing is .Some(rt) { rt.include_git_diff } else { true }
-    let task_results: Vec<SwarmTaskResult> = []
-    let all_attempts: Vec<WorkerAttempt> = []
-    let diff_parts: Vec<str> = []
-    let output_parts: Vec<str> = []
-    let winner_ids: Vec<str> = []
-    let succeeded_count: u64 = 0u64
-    let saw_rate_limit = false
-    let last_err = ""
-
+    // 1. Provision all isolated worktrees upfront so workers can execute concurrently.
+    let prepared: Vec<PreparedSwarmTask> = []
     for idx in 0u64..subtasks.len() {
         let subtask = subtasks[idx].clone()
         let assigned = worker_pool[idx % worker_pool.len()].clone()
@@ -441,6 +765,9 @@ pub fn run_swarm(
             let add_out = run_git(["worktree", "add", "-b", branch.clone(), wt_path.clone(), "HEAD"], project_dir)?
             if !(add_out.status is .Code { code: 0u8 }) {
                 if !swarm_opts.keep_worktrees {
+                    for prev in prepared {
+                        let _ = cleanup_worktree(project_dir, prev.wt_path, prev.branch, use_git_worktree)
+                    }
                     let _ = cleanup_swarm_root(project_dir, run_root, use_git_worktree)
                 }
                 fail .Io {
@@ -455,27 +782,61 @@ pub fn run_swarm(
             }
         }
 
-        let exec = execute_worker_chain(ChainExecRequest {
-            prompt: subtask.clone(),
-            system_prompt: "",
-            workers: chain,
-            routers: manifest.routers.clone(),
-            fetcher_path: opts.fetcher_path.clone(),
-            workdir: wt_path.clone(),
-            include_git_diff,
-            proxy_url: swarm_opts.proxy_url.clone(),
-            max_tokens: .None,
-            temperature: .None,
+        prepared.push(PreparedSwarmTask {
+            index: idx,
+            task: subtask,
+            assigned_worker: assigned,
+            chain,
+            wt_path,
+            branch,
         })
+    }
 
-        let task_diff = if use_git_worktree {
-            capture_worktree_diff(wt_path)
-        } else {
-            exec.git_diff.clone()
+    // 2. Launch all cli-bridge primary workers concurrently via std.sys.spawn_io and reap them.
+    let parallel_primary = spawn_and_reap_parallel_cli(prepared, swarm_opts.proxy_url)
+
+    // 3. Finalize outcomes, trigger per-task Auto-Failover if needed, capture diffs, and optionally --merge.
+    let include_git_diff = if manifest.routing is .Some(rt) { rt.include_git_diff } else { true }
+    let task_results: Vec<SwarmTaskResult> = []
+    let all_attempts: Vec<WorkerAttempt> = []
+    let diff_parts: Vec<str> = []
+    let output_parts: Vec<str> = []
+    let winner_ids: Vec<str> = []
+    let succeeded_count: u64 = 0u64
+    let merged_count: u64 = 0u64
+    let conflict_count: u64 = 0u64
+    let saw_rate_limit = false
+    let last_err = ""
+
+    for idx in 0u64..prepared.len() {
+        let pt = prepared[idx]
+        let exec = match parallel_primary[idx] {
+            .Some(primary_out) => finalize_parallel_primary_task(
+                pt,
+                primary_out,
+                manifest.routers,
+                opts.fetcher_path,
+                include_git_diff,
+                swarm_opts.proxy_url,
+            ),
+            .None => execute_worker_chain(ChainExecRequest {
+                prompt: pt.task.clone(),
+                system_prompt: "",
+                workers: pt.chain.clone(),
+                routers: manifest.routers.clone(),
+                fetcher_path: opts.fetcher_path.clone(),
+                workdir: pt.wt_path.clone(),
+                include_git_diff,
+                proxy_url: swarm_opts.proxy_url.clone(),
+                max_tokens: .None,
+                temperature: .None,
+            }),
         }
 
-        if !swarm_opts.keep_worktrees {
-            let _ = cleanup_worktree(project_dir, wt_path, branch, use_git_worktree)
+        let task_diff = if use_git_worktree {
+            capture_worktree_diff(pt.wt_path)
+        } else {
+            exec.git_diff.clone()
         }
 
         for a in exec.attempts {
@@ -483,31 +844,54 @@ pub fn run_swarm(
         }
 
         let t_status = if exec.succeeded { "completed" } else { "failed" }
+        let merge_status = ""
+
         if exec.succeeded {
             succeeded_count += 1u64
             winner_ids.push(exec.winner_worker.clone())
+            if swarm_opts.merge && use_git_worktree {
+                merge_status = merge_worktree_branch(
+                    project_dir,
+                    pt.wt_path,
+                    pt.branch,
+                    pt.index,
+                    exec.winner_worker,
+                )
+                if merge_status == "merged" {
+                    merged_count += 1u64
+                } else if merge_status == "conflict" {
+                    conflict_count += 1u64
+                    t_status = "conflict"
+                }
+            } else if swarm_opts.merge {
+                merge_status = "skipped"
+            }
         } else {
             if exec.saw_rate_limit {
                 saw_rate_limit = true
             }
             last_err = exec.last_error_message.clone()
+            if swarm_opts.merge {
+                merge_status = "skipped"
+            }
         }
 
         if !task_diff.trim().is_empty() {
-            diff_parts.push("=== Task ${idx} (${assigned}): ${subtask} ===\n${task_diff.trim()}")
+            diff_parts.push("=== Task ${pt.index} (${pt.assigned_worker}): ${pt.task} ===\n${task_diff.trim()}")
         }
         if !exec.output.trim().is_empty() {
-            output_parts.push("=== Task ${idx} (${assigned}) [${t_status}] ===\n${exec.output.trim()}")
+            output_parts.push("=== Task ${pt.index} (${pt.assigned_worker}) [${t_status}] ===\n${exec.output.trim()}")
         }
 
         task_results.push(SwarmTaskResult {
-            index: idx,
-            task: subtask,
-            assigned_worker: assigned,
+            index: pt.index,
+            task: pt.task,
+            assigned_worker: pt.assigned_worker,
             winner_worker: exec.winner_worker,
             status: t_status,
-            worktree_path: wt_path,
-            branch,
+            merge_status,
+            worktree_path: pt.wt_path,
+            branch: pt.branch,
             attempts: exec.attempts,
             timeline: exec.timeline,
             git_diff: task_diff,
@@ -515,19 +899,25 @@ pub fn run_swarm(
         })
     }
 
+    // 4. Clean up all temporary worktrees and branches after execution & optional merging finish.
     let cleaned_up = if !swarm_opts.keep_worktrees {
+        for pt in prepared {
+            let _ = cleanup_worktree(project_dir, pt.wt_path, pt.branch, use_git_worktree)
+        }
         cleanup_swarm_root(project_dir, run_root, use_git_worktree)
     } else {
         false
     }
 
     let total_tasks = subtasks.len()
-    let overall_status = if succeeded_count == total_tasks {
-        "completed"
-    } else if succeeded_count > 0u64 {
-        "partial"
-    } else {
+    let overall_status = if succeeded_count == 0u64 {
         "failed"
+    } else if conflict_count > 0u64 {
+        "conflict"
+    } else if succeeded_count == total_tasks {
+        "completed"
+    } else {
+        "partial"
     }
     let combined_diff = std.text.join(diff_parts, "\n\n")
     let combined_output = std.text.join(output_parts, "\n\n")
@@ -575,6 +965,9 @@ pub fn run_swarm(
         orchestrator,
         isolation: effective_isolation,
         status: overall_status,
+        merge: swarm_opts.merge,
+        merged_count,
+        conflict_count,
         keep_worktrees: swarm_opts.keep_worktrees,
         dry_run: false,
         cleaned_up,

@@ -478,6 +478,7 @@ test "harness cli parsing for probe run profiles forge runs and shortcut" {
         worker_id: "claude-sub",
         profile: "blood-sqlite",
         proxy_url: "",
+        smart_route: false,
     }
 
     let p_shortcut = sweat.core.parse_cli(["--json", "--yes", "--no-tty", "run", "build feature", "--profile", "backend"])?
@@ -486,6 +487,7 @@ test "harness cli parsing for probe run profiles forge runs and shortcut" {
         worker_id: "",
         profile: "backend",
         proxy_url: "",
+        smart_route: false,
     }
     assert p_shortcut.opts.json
     assert p_shortcut.opts.yes
@@ -868,6 +870,7 @@ test "fetcher generate_image decoding and cli parsing for proxy swarm and proxy-
     assert p_swarm.cmd == .HarnessSwarm {
         goal: "Build API",
         tasks_raw: "task1;;task2",
+        merge: false,
         keep_worktrees: true,
         dry_run: true,
         proxy_url: "http://127.0.0.1:3333/v1",
@@ -884,6 +887,7 @@ test "fetcher generate_image decoding and cli parsing for proxy swarm and proxy-
         worker_id: "",
         profile: "",
         proxy_url: "http://127.0.0.1:3333/v1",
+        smart_route: false,
     }
 
     assert (try sweat.core.parse_cli(["list", "--tasks", "a;;b"])).is_err()
@@ -1254,5 +1258,785 @@ test "harness swarm git worktree isolation failover diff capture and cleanup" {
             "--tasks",
             "part one",
         ]) == 0u8
+    }
+}
+
+test "harness proxy sse streaming for openai chat completions and anthropic messages" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-proxy-sse-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let home = std.path.join(root, "home")
+        let proj = std.path.join(root, "proj")
+        std.sys.Fs.make_dir_all(proj)?
+
+        let multi_sh = std.path.join(root, "multi_line.sh")
+        std.sys.write_text(
+            multi_sh,
+            "#!/bin/sh\nprintf 'First SSE line\\nSecond SSE line with \"quotes\"\\nThird line'\nexit 0\n",
+        )?
+
+        let manifest_path = std.path.join(proj, "sweat.yaml")
+        let manifest = sweat.types.Manifest {
+            version: 1,
+            registry_url: sweat.core.DEFAULT_REGISTRY_URL,
+            instructions: [],
+            skills: [],
+            plugins: [],
+            mcp_servers: [],
+            workers: [
+                sweat.types.WorkerConfig {
+                    id: "sse-worker",
+                    worker_type: "cli-bridge",
+                    model: "qwen2.5-coder",
+                    command: "sh",
+                    args: [multi_sh.clone(), "{prompt}"],
+                },
+            ],
+            routing: .Some(sweat.types.RoutingConfig {
+                default_chain: ["sse-worker"],
+                include_git_diff: false,
+                max_retries: 1u64,
+            }),
+        }
+        sweat.core.write_manifest_file(manifest_path, manifest)?
+
+        let opts = sweat.core.GlobalOpts {
+            manifest_path,
+            home_dir: home,
+            fetcher_path: "",
+        }
+
+        // Verify split_sse_chunks reconstructs multi-line UTF-8 text losslessly
+        let sample = "Alpha line\nBeta line\nGamma line"
+        let segs = split_sse_chunks(sample)
+        assert segs.len() == 3u64
+        assert std.text.join(segs, "") == sample
+
+        provide { SweatProxyApp(opts) } {
+            // 1. OpenAI POST /v1/chat/completions with stream: true
+            let oai_stream_req = "{\"model\":\"sse-worker\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Say hello\"}]}"
+            let r_oai_sse = http.call(.Post, "/v1/chat/completions", "Content-Type: application/json", oai_stream_req)
+            assert r_oai_sse.status == 200u16
+            assert r_oai_sse.content_type == "text/event-stream; charset=utf-8"
+            assert r_oai_sse.headers.contains("Cache-Control: no-cache")
+
+            let sse_text = proxy_response_text(r_oai_sse)?
+            assert sse_text.ends_with("data: [DONE]\n\n")
+
+            let oai_rebuilt = std.bytes.Bytes.new()
+            let oai_chunk_count: u64 = 0u64
+            let saw_role_assistant = false
+            let saw_stop_finish = false
+            let saw_done = false
+            for raw_line in sse_text.split("\n") {
+                let line = raw_line.trim()
+                if !line.starts_with("data: ") { continue }
+                let payload = line[6u64..line.len()].trim()
+                if payload == "[DONE]" {
+                    saw_done = true
+                    continue
+                }
+                let obj = std.json.Value.parse(payload)?
+                assert obj.get_view("object") is .Some(_)
+                if obj.get_view("object") is .Some(ov) {
+                    assert ov.as_str() == .Some("chat.completion.chunk")
+                }
+                if obj.get_view("choices") is .Some(cv) {
+                    if cv.at_view(0u64) is .Some(c0) {
+                        if c0.get_view("delta") is .Some(dv) {
+                            if dv.get_view("role") is .Some(rv) {
+                                if rv.as_str() == .Some("assistant") { saw_role_assistant = true }
+                            }
+                            if dv.get_view("content") is .Some(ctv) {
+                                if ctv.as_str() is .Some(part) {
+                                    oai_rebuilt.push_str(part)
+                                    oai_chunk_count += 1u64
+                                }
+                            }
+                        }
+                        if c0.get_view("finish_reason") is .Some(fv) {
+                            if fv.as_str() == .Some("stop") { saw_stop_finish = true }
+                        }
+                    }
+                }
+            }
+            assert saw_done
+            assert saw_role_assistant
+            assert saw_stop_finish
+            assert oai_chunk_count == 3u64
+            let oai_joined = oai_rebuilt.to_str()?
+            assert oai_joined == "First SSE line\nSecond SSE line with \"quotes\"\nThird line"
+
+            // 2. OpenAI with stream: false keeps exact JSON response
+            let oai_non_stream = "{\"model\":\"sse-worker\",\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Say hello\"}]}"
+            let r_oai_json = http.call(.Post, "/v1/chat/completions", "Content-Type: application/json", oai_non_stream)
+            assert r_oai_json.status == 200u16
+            assert r_oai_json.content_type == "application/json; charset=utf-8"
+            let oai_decoded = std.json.decode<OpenAiChatCompletionResponse>(proxy_response_text(r_oai_json)?)?
+            assert oai_decoded.object == "chat.completion"
+            assert oai_decoded.choices[0].message.content == "First SSE line\nSecond SSE line with \"quotes\"\nThird line"
+
+            // 3. Anthropic POST /v1/messages with stream: true
+            let anth_stream_req = "{\"model\":\"sse-worker\",\"max_tokens\":128,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Stream me\"}]}"
+            let r_anth_sse = http.call(.Post, "/v1/messages", "Content-Type: application/json", anth_stream_req)
+            assert r_anth_sse.status == 200u16
+            assert r_anth_sse.content_type == "text/event-stream; charset=utf-8"
+            assert r_anth_sse.headers.contains("Cache-Control: no-cache")
+
+            let anth_sse_text = proxy_response_text(r_anth_sse)?
+            assert anth_sse_text.contains("event: message_start\n")
+            assert anth_sse_text.contains("event: content_block_start\n")
+            assert anth_sse_text.contains("event: content_block_delta\n")
+            assert anth_sse_text.contains("event: content_block_stop\n")
+            assert anth_sse_text.contains("event: message_delta\n")
+            assert anth_sse_text.contains("event: message_stop\n")
+
+            let anth_rebuilt = std.bytes.Bytes.new()
+            let saw_msg_start = false
+            let saw_block_start = false
+            let saw_block_stop = false
+            let saw_msg_delta = false
+            let saw_msg_stop = false
+            let anth_delta_count: u64 = 0u64
+            for raw_line in anth_sse_text.split("\n") {
+                let line = raw_line.trim()
+                if !line.starts_with("data: ") { continue }
+                let payload = line[6u64..line.len()].trim()
+                let obj = std.json.Value.parse(payload)?
+                let ev_type = if obj.get_view("type") is .Some(tv) { tv.as_str() ?? "" } else { "" }
+                if ev_type == "message_start" { saw_msg_start = true }
+                if ev_type == "content_block_start" { saw_block_start = true }
+                if ev_type == "content_block_delta" {
+                    if obj.get_view("delta") is .Some(dv) {
+                        assert dv.get_view("type") is .Some(_)
+                        if dv.get_view("text") is .Some(tx) {
+                            if tx.as_str() is .Some(part) {
+                                anth_rebuilt.push_str(part)
+                                anth_delta_count += 1u64
+                            }
+                        }
+                    }
+                }
+                if ev_type == "content_block_stop" { saw_block_stop = true }
+                if ev_type == "message_delta" {
+                    if obj.get_view("delta") is .Some(dv) {
+                        if dv.get_view("stop_reason") is .Some(sr) {
+                            assert sr.as_str() == .Some("end_turn")
+                        }
+                    }
+                    saw_msg_delta = true
+                }
+                if ev_type == "message_stop" { saw_msg_stop = true }
+            }
+            assert saw_msg_start
+            assert saw_block_start
+            assert saw_block_stop
+            assert saw_msg_delta
+            assert saw_msg_stop
+            assert anth_delta_count == 3u64
+            assert anth_rebuilt.to_str()? == "First SSE line\nSecond SSE line with \"quotes\"\nThird line"
+
+            // 4. Anthropic with stream: false keeps exact JSON response
+            let anth_non_stream = "{\"model\":\"sse-worker\",\"max_tokens\":128,\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"No stream\"}]}"
+            let r_anth_json = http.call(.Post, "/v1/messages", "Content-Type: application/json", anth_non_stream)
+            assert r_anth_json.status == 200u16
+            assert r_anth_json.content_type == "application/json; charset=utf-8"
+            let anth_decoded = std.json.decode<AnthropicMessageResponse>(proxy_response_text(r_anth_json)?)?
+            assert anth_decoded.msg_type == "message"
+            assert anth_decoded.content[0].text == "First SSE line\nSecond SSE line with \"quotes\"\nThird line"
+        }
+    }
+}
+
+test "harness smart hybrid routing classification local detection chain reordering and e2e" {
+    // 1. Deterministic task tier classification
+    assert classify_task_tier("Generate a concise commit message for staged files") == "mechanical"
+    assert classify_task_tier("Format and lint src/main.blood") == "mechanical"
+    assert classify_task_tier("List directory tree structure under src/") == "mechanical"
+    assert classify_task_tier("Grep for TODO occurrences across the repo") == "mechanical"
+    assert classify_task_tier("Simple rename of helper variable foo to bar") == "mechanical"
+    assert classify_task_tier("Create boilerplate struct stub for config") == "mechanical"
+
+    assert classify_task_tier("Design the distributed event bus architecture") == "architectural"
+    assert classify_task_tier("Debug this intermittent race condition in the worker pool") == "architectural"
+    assert classify_task_tier("Perform a security audit of authentication boundaries") == "architectural"
+    assert classify_task_tier("Refactor the SQLite storage engine for multi-workspace isolation") == "architectural"
+    assert classify_task_tier("Complex reasoning about lock-free concurrency invariants") == "architectural"
+    assert classify_task_tier("Refactor architecture and fix lint") == "architectural"
+
+    // 2. Local worker detection
+    let w_cloud = sweat.types.WorkerConfig {
+        id: "claude-sub",
+        worker_type: "cli-bridge",
+        model: "claude-sonnet-4",
+        command: "claude",
+    }
+    let w_cloud_api = sweat.types.WorkerConfig {
+        id: "openrouter-pro",
+        worker_type: "api",
+        base_url: "https://openrouter.ai/api/v1",
+        model: "deepseek/deepseek-reasoner",
+    }
+    let w_ollama_url = sweat.types.WorkerConfig {
+        id: "fast-coder",
+        worker_type: "api",
+        base_url: "http://localhost:11434/v1",
+        model: "qwen2.5-coder:14b",
+    }
+    let w_loopback = sweat.types.WorkerConfig {
+        id: "box-vllm",
+        worker_type: "api",
+        base_url: "http://127.0.0.1:8080/v1",
+        model: "llama3.1",
+    }
+    let w_local_id = sweat.types.WorkerConfig {
+        id: "local-fast",
+        worker_type: "cli-bridge",
+        model: "ollama/qwen2.5-coder",
+        command: "sh",
+    }
+    assert !is_local_worker(w_cloud)
+    assert !is_local_worker(w_cloud_api)
+    assert is_local_worker(w_ollama_url)
+    assert is_local_worker(w_loopback)
+    assert is_local_worker(w_local_id)
+
+    // 3. Chain reordering preserves ALL workers as Auto-Failover fallbacks
+    let base_chain: Vec<sweat.types.WorkerConfig> = [w_cloud, w_ollama_url, w_cloud_api, w_local_id]
+    let mech_chain = apply_smart_routing(base_chain, [], "Format and lint these files")
+    assert mech_chain.len() == 4u64
+    assert mech_chain[0].id == "fast-coder"
+    assert mech_chain[1].id == "local-fast"
+    assert mech_chain[2].id == "claude-sub"
+    assert mech_chain[3].id == "openrouter-pro"
+
+    let arch_chain = apply_smart_routing(base_chain, [], "Design distributed failover architecture")
+    assert arch_chain.len() == 4u64
+    assert arch_chain[0].id == "claude-sub"
+    assert arch_chain[1].id == "openrouter-pro"
+    assert arch_chain[2].id == "fast-coder"
+    assert arch_chain[3].id == "local-fast"
+
+    // 4. YAML schema round-trip for routing.smart_routing
+    let smart_yaml = """
+version: 1
+routing:
+  default_chain:
+    - "cloud-primary"
+    - "ollama-local"
+  smart_routing: true
+  failover:
+    include_git_diff: false
+    max_retries: 1
+"""
+    let parsed_smart = sweat.core.parse_manifest(smart_yaml)?
+    let .Some(rt) = parsed_smart.routing else { assert false }
+    assert rt.smart_routing
+    let re_emitted = sweat.core.emit_manifest(parsed_smart)
+    assert re_emitted.contains("smart_routing: true")
+    assert sweat.core.parse_manifest(re_emitted)? == parsed_smart
+
+    // 5. CLI flag parsing for --smart-route
+    let p_sr = sweat.core.parse_cli(["harness", "run", "format", "files", "--smart-route"])?
+    assert p_sr.cmd == .HarnessRun {
+        prompt: "format files",
+        worker_id: "",
+        profile: "",
+        proxy_url: "",
+        smart_route: true,
+    }
+    let p_sr_short = sweat.core.parse_cli(["run", "lint code", "--smart-route"])?
+    assert p_sr_short.cmd == .HarnessRun {
+        prompt: "lint code",
+        worker_id: "",
+        profile: "",
+        proxy_url: "",
+        smart_route: true,
+    }
+    assert (try sweat.core.parse_cli(["list", "--smart-route"])).is_err()
+
+    // 6. E2E execution via run_harness and /v1 proxy with smart routing + failover preservation
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-smart-route-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let home = std.path.join(root, "home")
+        let proj = std.path.join(root, "proj")
+        std.sys.Fs.make_dir_all(proj)?
+
+        let cloud_sh = std.path.join(root, "cloud.sh")
+        std.sys.write_text(cloud_sh, "#!/bin/sh\necho 'CLOUD_WORKER_RAN'\nexit 0\n")?
+        let local_sh = std.path.join(root, "local.sh")
+        std.sys.write_text(local_sh, "#!/bin/sh\necho 'LOCAL_OLLAMA_RAN'\nexit 0\n")?
+        let local_fail_sh = std.path.join(root, "local_fail.sh")
+        std.sys.write_text(local_fail_sh, "#!/bin/sh\necho 'HTTP 429 overloaded' >&2\nexit 1\n")?
+
+        let manifest_path = std.path.join(proj, "sweat.yaml")
+        let manifest = sweat.types.Manifest {
+            version: 1,
+            registry_url: sweat.core.DEFAULT_REGISTRY_URL,
+            instructions: [],
+            skills: [],
+            plugins: [],
+            mcp_servers: [],
+            workers: [
+                sweat.types.WorkerConfig {
+                    id: "cloud-architect",
+                    worker_type: "cli-bridge",
+                    model: "claude-opus-4",
+                    command: "sh",
+                    args: [cloud_sh.clone(), "{prompt}"],
+                },
+                sweat.types.WorkerConfig {
+                    id: "ollama-local",
+                    worker_type: "cli-bridge",
+                    base_url: "http://localhost:11434/v1",
+                    model: "qwen2.5-coder:14b",
+                    command: "sh",
+                    args: [local_sh.clone(), "{prompt}"],
+                },
+            ],
+            routing: .Some(sweat.types.RoutingConfig {
+                default_chain: ["cloud-architect", "ollama-local"],
+                include_git_diff: false,
+                max_retries: 1u64,
+                smart_routing: false,
+            }),
+        }
+        sweat.core.write_manifest_file(manifest_path, manifest)?
+
+        let opts = sweat.core.GlobalOpts {
+            manifest_path: manifest_path.clone(),
+            home_dir: home.clone(),
+            fetcher_path: "",
+        }
+
+        // Without smart_route: default_chain starts with cloud-architect even for mechanical prompt
+        let r_def = run_harness(opts, HarnessRunOpts { prompt: "Generate a commit message", smart_route: false })?
+        assert r_def.winner_worker == "cloud-architect"
+
+        // With --smart-route: mechanical prompt routes directly to ollama-local first!
+        let r_mech = run_harness(opts, HarnessRunOpts { prompt: "Generate a commit message", smart_route: true })?
+        assert r_mech.winner_worker == "ollama-local"
+        assert r_mech.chain.len() == 2u64
+        assert r_mech.chain[0] == "ollama-local"
+        assert r_mech.chain[1] == "cloud-architect"
+        assert r_mech.output.contains("LOCAL_OLLAMA_RAN")
+
+        // With --smart-route: architectural prompt routes directly to cloud-architect first!
+        let r_arch = run_harness(opts, HarnessRunOpts { prompt: "Debug race condition in distributed lock", smart_route: true })?
+        assert r_arch.winner_worker == "cloud-architect"
+        assert r_arch.chain[0] == "cloud-architect"
+        assert r_arch.chain[1] == "ollama-local"
+        assert r_arch.output.contains("CLOUD_WORKER_RAN")
+
+        // Enable smart_routing: true in sweat.yaml & verify /v1 proxy routes accordingly
+        let manifest_smart = manifest.clone()
+        manifest_smart.routing = .Some(sweat.types.RoutingConfig {
+            default_chain: ["cloud-architect", "ollama-local"],
+            include_git_diff: false,
+            max_retries: 1u64,
+            smart_routing: true,
+        })
+        sweat.core.write_manifest_file(manifest_path, manifest_smart)?
+
+        provide { SweatProxyApp(opts) } {
+            let p_mech = http.call(
+                .Post,
+                "/v1/chat/completions",
+                "Content-Type: application/json",
+                "{\"model\":\"auto\",\"messages\":[{\"role\":\"user\",\"content\":\"Format and lint src files\"}]}",
+            )
+            assert p_mech.status == 200u16
+            let dec_mech = std.json.decode<OpenAiChatCompletionResponse>(proxy_response_text(p_mech)?)?
+            assert dec_mech.model == "qwen2.5-coder:14b"
+            assert dec_mech.choices[0].message.content.contains("LOCAL_OLLAMA_RAN")
+
+            let p_arch = http.call(
+                .Post,
+                "/v1/chat/completions",
+                "Content-Type: application/json",
+                "{\"model\":\"auto\",\"messages\":[{\"role\":\"user\",\"content\":\"Design security audit architecture\"}]}",
+            )
+            assert p_arch.status == 200u16
+            let dec_arch = std.json.decode<OpenAiChatCompletionResponse>(proxy_response_text(p_arch)?)?
+            assert dec_arch.model == "claude-opus-4"
+            assert dec_arch.choices[0].message.content.contains("CLOUD_WORKER_RAN")
+        }
+
+        // Verify failover preservation: when local worker fails on a mechanical task, falls over to cloud!
+        let manifest_fb = manifest_smart.clone()
+        manifest_fb.workers[1].args = [local_fail_sh.clone(), "{prompt}"]
+        sweat.core.write_manifest_file(manifest_path, manifest_fb)?
+        let r_fb = run_harness(opts, HarnessRunOpts { prompt: "List directory tree", smart_route: true })?
+        assert r_fb.winner_worker == "cloud-architect"
+        assert r_fb.timeline == "ollama-local [rate_limited] -> cloud-architect [completed]"
+    }
+}
+
+test "harness parallel worktree swarm with clean merge and conflict-abort safety" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-swarm-parallel-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let home = std.path.join(root, "home")
+        let proj = std.path.join(root, "proj")
+        std.sys.Fs.make_dir_all(proj)?
+
+        run_cmd_ok("git", ["init"], proj)?
+        run_cmd_ok("git", ["config", "user.email", "swarm@sweat.local"], proj)?
+        run_cmd_ok("git", ["config", "user.name", "Sweat Swarm"], proj)?
+        let shared = std.path.join(proj, "shared.txt")
+        std.sys.write_text(shared, "BASE_LINE\n")?
+        run_cmd_ok("git", ["add", "shared.txt"], proj)?
+        run_cmd_ok("git", ["commit", "-m", "initial commit"], proj)?
+
+        // Rendezvous barrier scripts: prove true OS-level concurrency!
+        // Worker A creates a.ready and waits for b.ready; Worker B creates b.ready and waits for a.ready.
+        // Sequential execution would inevitably time out and exit 1!
+        let a_ready = std.path.join(root, "a.ready")
+        let b_ready = std.path.join(root, "b.ready")
+        let par_a_sh = std.path.join(root, "par_a.sh")
+        std.sys.write_text(
+            par_a_sh,
+            "#!/bin/sh\ntouch '$a_ready'\ni=0\nwhile [ ! -f '$b_ready' ] && [ $$i -lt 100 ]; do sleep 0.05; i=$$((i+1)); done\nif [ ! -f '$b_ready' ]; then echo 'NOT_PARALLEL_TIMEOUT' >&2; exit 1; fi\necho 'feature_a_content' > feature_a.txt\necho 'PARALLEL_A_OK'\nexit 0\n",
+        )?
+        let par_b_sh = std.path.join(root, "par_b.sh")
+        std.sys.write_text(
+            par_b_sh,
+            "#!/bin/sh\ntouch '$b_ready'\ni=0\nwhile [ ! -f '$a_ready' ] && [ $$i -lt 100 ]; do sleep 0.05; i=$$((i+1)); done\nif [ ! -f '$a_ready' ]; then echo 'NOT_PARALLEL_TIMEOUT' >&2; exit 1; fi\necho 'feature_b_content' > feature_b.txt\necho 'PARALLEL_B_OK'\nexit 0\n",
+        )?
+
+        let manifest_path = std.path.join(proj, "sweat.yaml")
+        let manifest_clean = sweat.types.Manifest {
+            version: 1,
+            registry_url: sweat.core.DEFAULT_REGISTRY_URL,
+            instructions: [],
+            skills: [],
+            plugins: [],
+            mcp_servers: [],
+            workers: [
+                sweat.types.WorkerConfig {
+                    id: "par-a",
+                    worker_type: "cli-bridge",
+                    command: "sh",
+                    args: [par_a_sh.clone(), "{prompt}"],
+                },
+                sweat.types.WorkerConfig {
+                    id: "par-b",
+                    worker_type: "cli-bridge",
+                    command: "sh",
+                    args: [par_b_sh.clone(), "{prompt}"],
+                },
+            ],
+            swarm: .Some(sweat.types.SwarmConfig {
+                orchestrator: "",
+                isolation: "git-worktree",
+                workers: ["par-a", "par-b"],
+            }),
+            routing: .Some(sweat.types.RoutingConfig {
+                default_chain: [],
+                include_git_diff: true,
+                max_retries: 1u64,
+            }),
+        }
+        sweat.core.write_manifest_file(manifest_path, manifest_clean)?
+
+        let opts = sweat.core.GlobalOpts {
+            manifest_path: manifest_path.clone(),
+            home_dir: home.clone(),
+            fetcher_path: "",
+        }
+
+        // 1. CLI parsing for --merge
+        let p_merge = sweat.core.parse_cli(["harness", "swarm", "Ship features", "--tasks", "a;;b", "--merge"])?
+        assert p_merge.cmd == .HarnessSwarm {
+            goal: "Ship features",
+            tasks_raw: "a;;b",
+            merge: true,
+            keep_worktrees: false,
+            dry_run: false,
+            proxy_url: "",
+        }
+
+        // 2. Parallel execution + clean --merge of both branches into main repo
+        let clean_res = run_swarm(
+            opts,
+            SwarmRunOpts {
+                goal: "Parallel clean merge",
+                tasks_raw: "Build feature A;;Build feature B",
+                merge: true,
+                keep_worktrees: false,
+                dry_run: false,
+                proxy_url: "",
+            },
+        )?
+        assert clean_res.status == "completed"
+        assert clean_res.merge
+        assert clean_res.merged_count == 2u64
+        assert clean_res.conflict_count == 0u64
+        assert clean_res.cleaned_up
+        assert clean_res.tasks.len() == 2u64
+        assert clean_res.tasks[0].status == "completed"
+        assert clean_res.tasks[0].merge_status == "merged"
+        assert clean_res.tasks[0].output.contains("PARALLEL_A_OK")
+        assert clean_res.tasks[1].status == "completed"
+        assert clean_res.tasks[1].merge_status == "merged"
+        assert clean_res.tasks[1].output.contains("PARALLEL_B_OK")
+
+        // Both merged files exist in main repo and temporary worktrees/branches are gone
+        assert std.sys.Fs.read_text(std.path.join(proj, "feature_a.txt"))?.trim() == "feature_a_content"
+        assert std.sys.Fs.read_text(std.path.join(proj, "feature_b.txt"))?.trim() == "feature_b_content"
+        assert !std.sys.Fs.exists(std.path.join(proj, ".sweat-worktrees"))?
+
+        // 3. Conflict-abort safety test: two parallel workers make conflicting edits to shared.txt
+        let conf_1_sh = std.path.join(root, "conf_1.sh")
+        std.sys.write_text(
+            conf_1_sh,
+            "#!/bin/sh\necho 'BRANCH_ONE_LINE' > shared.txt\necho 'CONF_1_DONE'\nexit 0\n",
+        )?
+        let conf_2_sh = std.path.join(root, "conf_2.sh")
+        std.sys.write_text(
+            conf_2_sh,
+            "#!/bin/sh\necho 'BRANCH_TWO_LINE' > shared.txt\necho 'CONF_2_DONE'\nexit 0\n",
+        )?
+
+        let manifest_conflict = manifest_clean.clone()
+        manifest_conflict.workers = [
+            sweat.types.WorkerConfig {
+                id: "conf-1",
+                worker_type: "cli-bridge",
+                command: "sh",
+                args: [conf_1_sh.clone(), "{prompt}"],
+            },
+            sweat.types.WorkerConfig {
+                id: "conf-2",
+                worker_type: "cli-bridge",
+                command: "sh",
+                args: [conf_2_sh.clone(), "{prompt}"],
+            },
+        ]
+        manifest_conflict.swarm = .Some(sweat.types.SwarmConfig {
+            orchestrator: "",
+            isolation: "git-worktree",
+            workers: ["conf-1", "conf-2"],
+        })
+        sweat.core.write_manifest_file(manifest_path, manifest_conflict)?
+
+        let conf_res = run_swarm(
+            opts,
+            SwarmRunOpts {
+                goal: "Conflicting shared edits",
+                tasks_raw: "Edit shared one;;Edit shared two",
+                merge: true,
+                keep_worktrees: false,
+                dry_run: false,
+                proxy_url: "",
+            },
+        )?
+        assert conf_res.status == "conflict"
+        assert conf_res.merge
+        assert conf_res.merged_count == 1u64
+        assert conf_res.conflict_count == 1u64
+        assert conf_res.cleaned_up
+        assert conf_res.tasks[0].status == "completed"
+        assert conf_res.tasks[0].merge_status == "merged"
+        assert conf_res.tasks[1].status == "conflict"
+        assert conf_res.tasks[1].merge_status == "conflict"
+
+        // Main repo must NOT be left in a mid-merge state or contain conflict markers
+        assert !std.sys.Fs.exists(std.path.join(proj, ".git/MERGE_HEAD"))?
+        let shared_after = std.sys.Fs.read_text(shared)?
+        assert shared_after.trim() == "BRANCH_ONE_LINE"
+        assert !shared_after.contains("<<<<<<<")
+        assert !shared_after.contains("=======")
+        assert !shared_after.contains(">>>>>>>")
+
+        let st_cmd = std.sys.command("git")
+        st_cmd.args = ["status", "--porcelain"]
+        st_cmd.cwd = proj.clone()
+        let st_out = std.sys.Process.run_status(st_cmd)?
+        assert !st_out.stdout.contains("UU ")
+        assert !st_out.stdout.contains("AA ")
+    }
+}
+
+test "harness community profile publish bundle and install-profile e2e" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-profile-pub-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let home = std.path.join(root, "home")
+        let proj = std.path.join(root, "proj")
+        let out_dir = std.path.join(root, "pr-bundle")
+        std.sys.Fs.make_dir_all(proj)?
+        let db_path = sweat.core.ensure_home_layout(home)?
+        let manifest_path = std.path.join(proj, "sweat.yaml")
+        sweat.core.write_manifest_file(manifest_path, sweat.core.default_manifest())?
+
+        // CLI parsing checks for publish & install-profile
+        let p_pub = sweat.core.parse_cli(["harness", "publish", "security", "--out", "./bundle"])?
+        assert p_pub.cmd == .HarnessPublish { name: "security", out_dir: "./bundle" }
+        let p_inst = sweat.core.parse_cli(["harness", "install-profile", "github:shorastes/sweat-registry@main/profiles/go-pro.md"])?
+        assert p_inst.cmd == .HarnessInstallProfile {
+            source: "github:shorastes/sweat-registry@main/profiles/go-pro.md",
+        }
+        assert (try sweat.core.parse_cli(["list", "--out", "./x"])).is_err()
+
+        // Mock fetcher for install-profile (supports fetch_file and fetch_repo)
+        let mock_fetcher = std.path.join(root, "mock-profile-fetcher.py")
+        let fetcher_py = """
+#!/usr/bin/env python3
+import json, os, sys
+req = json.loads(sys.stdin.read().strip())
+op = req.get("op")
+dest = req["dest_dir"]
+os.makedirs(dest, exist_ok=True)
+if op == "fetch_file":
+    fname = os.path.basename(req["path"])
+    fpath = os.path.join(dest, fname)
+    with open(fpath, "w", encoding="utf-8") as f:
+        f.write("# Sweat Harness Profile: " + fname + "\\n\\n- Area: backend\\n- Description: Community profile installed from GitHub\\n\\n## System Prompt\\nFollow strict idiomatic patterns.\\n")
+    print(json.dumps({
+        "protocol": 1,
+        "ok": True,
+        "op": "fetch_file",
+        "data": {
+            "strategy": "raw_file",
+            "source_url": "https://raw.githubusercontent.com/test/" + fname,
+            "resolved_ref": req.get("git_ref") or "main",
+            "dest_dir": dest,
+            "sha256": "deadbeef",
+            "bytes_downloaded": 120,
+            "file_count": 1,
+            "detected_kind": "instruction",
+            "entrypoint": fname,
+            "files": [fname],
+        },
+        "error": None,
+    }))
+elif op == "fetch_repo":
+    fpath = os.path.join(dest, "PROFILE.md")
+    with open(fpath, "w", encoding="utf-8") as f:
+        f.write("# Sweat Harness Profile: registry-pro\\n\\n- Area: devops\\n- Description: Community DevOps profile from registry\\n\\n## System Prompt\\nAutomate safely.\\n")
+    print(json.dumps({
+        "protocol": 1,
+        "ok": True,
+        "op": "fetch_repo",
+        "data": {
+            "strategy": "tarball",
+            "source_url": "https://codeload.github.com/test",
+            "resolved_ref": req.get("git_ref") or "main",
+            "dest_dir": dest,
+            "sha256": "cafebabe",
+            "bytes_downloaded": 140,
+            "file_count": 1,
+            "detected_kind": "instruction",
+            "entrypoint": "PROFILE.md",
+            "files": ["PROFILE.md"],
+        },
+        "error": None,
+    }))
+"""
+        std.sys.write_text(mock_fetcher, fetcher_py)?
+        run_cmd_ok("chmod", ["+x", mock_fetcher.clone()], root)?
+
+        let opts = sweat.core.GlobalOpts {
+            manifest_path: manifest_path.clone(),
+            home_dir: home.clone(),
+            fetcher_path: mock_fetcher.clone(),
+        }
+
+        // 1. Forge a user profile, then publish a sweat-registry PR bundle with --out
+        let _ = forge_profile(
+            opts,
+            ForgeParams {
+                name: "rust-guardian",
+                area: "security",
+                description: "Strict Rust & Blood security auditing profile",
+            },
+        )?
+        let bundle = publish_profile(opts, "rust-guardian", out_dir)?
+        assert bundle.name == "rust-guardian"
+        assert bundle.area == "security"
+        assert std.sys.Fs.exists(bundle.entry_path)?
+        assert std.sys.Fs.exists(bundle.markdown_path)?
+        assert bundle.pr_instructions.contains("gh pr create")
+        assert bundle.pr_instructions.contains("shorastes/sweat-registry")
+
+        // Verify registry-entry.json validates against shorastes/sweat-registry schema!
+        let entry_raw = std.sys.Fs.read_text(bundle.entry_path)?
+        let wrapped_reg = "{\"schema_version\":1,\"updated_at\":\"2026-12-26T00:00:00Z\",\"items\":[$entry_raw]}"
+        let reg_doc = sweat.core.parse_registry_json(wrapped_reg)?
+        assert reg_doc.items.len() == 1u64
+        assert reg_doc.items[0].id == "rust-guardian"
+        assert reg_doc.items[0].kind == "profile"
+        assert reg_doc.items[0].repo == "shorastes/sweat-registry"
+        assert reg_doc.items[0].path == "profiles/rust-guardian.md"
+
+        // Built-in profile also publishes cleanly via CLI --json
+        let builtin_out = std.path.join(root, "builtin-bundle")
+        assert sweat.core.run_cli([
+            "--home",
+            home.clone(),
+            "--manifest",
+            manifest_path.clone(),
+            "--json",
+            "harness",
+            "publish",
+            "blood-sqlite",
+            "--out",
+            builtin_out.clone(),
+        ]) == 0u8
+        assert std.sys.Fs.exists(std.path.join(builtin_out, "registry-entry.json"))?
+        assert std.sys.Fs.exists(std.path.join(builtin_out, "blood-sqlite.md"))?
+
+        // 2. install-profile from direct github:... source
+        let inst_gh = install_profile(opts, "github:shorastes/sweat-registry@main/profiles/go-pro.md")?
+        assert inst_gh.id == "go-pro"
+        assert inst_gh.path == std.path.join(profiles_dir(home), "go-pro.md")
+        assert std.sys.Fs.exists(inst_gh.path)?
+        let .Some(loaded_go) = load_profile(home, "go-pro") else { assert false }
+        assert loaded_go.source == "user"
+        assert loaded_go.content.contains("Community profile installed from GitHub")
+
+        // 3. install-profile from SQLite registry_entries ID
+        sweat.core.replace_registry_entries(
+            db_path,
+            [
+                sweat.core.RegistryEntry {
+                    id: "devops-elite",
+                    kind: "profile",
+                    name: "DevOps Elite",
+                    description: "Community DevOps profile from registry",
+                    source: "github:shorastes/sweat-registry@main/profiles/devops-elite",
+                    repo: "shorastes/sweat-registry",
+                    git_ref: "main",
+                    path: "profiles/devops-elite",
+                    tags: ["profile", "devops"],
+                },
+            ],
+            "2026-12-26T00:00:00Z",
+        )?
+        assert sweat.core.run_cli([
+            "--home",
+            home.clone(),
+            "--manifest",
+            manifest_path.clone(),
+            "--fetcher",
+            mock_fetcher.clone(),
+            "--json",
+            "harness",
+            "install-profile",
+            "devops-elite",
+        ]) == 0u8
+        let .Some(loaded_devops) = load_profile(home, "devops-elite") else { assert false }
+        assert loaded_devops.source == "user"
+        assert loaded_devops.area == "devops"
     }
 }

@@ -36,6 +36,7 @@ pub struct HarnessRunOpts {
     pub worker_id: str = ""
     pub profile: str = ""
     pub proxy_url: str = ""
+    pub smart_route: bool = false
 }
 
 /// Reusable parameters for running a worker chain in a target directory with Auto-Failover.
@@ -156,19 +157,21 @@ priv struct CliFailureClass {
     http_status: u64
 }
 
-priv struct WorkerOutcome {
-    succeeded: bool
-    status: str
-    exit_code: i64
-    http_status: u64
-    error_code: str
-    error_message: str
-    output: str
-    stderr_output: str
-    elapsed_ms: u64
-    prompt_tokens: u64
-    completion_tokens: u64
-    total_tokens: u64
+/// Normalized execution outcome for a single worker attempt.
+@derive(Eq, Show)
+pub struct WorkerExecOutcome {
+    pub succeeded: bool
+    pub status: str
+    pub exit_code: i64
+    pub http_status: u64
+    pub error_code: str
+    pub error_message: str
+    pub output: str
+    pub stderr_output: str
+    pub elapsed_ms: u64
+    pub prompt_tokens: u64
+    pub completion_tokens: u64
+    pub total_tokens: u64
 }
 
 priv struct ApiExecRequest {
@@ -194,17 +197,22 @@ COMMANDS:
   probe [router_id] [--url <url>] [--api-key-env <ENV>]
                              Discover models from configured routers or an ad-hoc URL at zero token cost
                              and cache them in SQLite (router_models)
-  run <prompt> [--worker <id>] [--profile <name>] [--proxy-url <url>]
+  run <prompt> [--worker <id>] [--profile <name>] [--proxy-url <url>] [--smart-route]
                              Execute prompt across hybrid workers (cli-bridge / api) with Auto-Failover
                              handoff (partial output + git diff) persisted in SQLite (harness_runs)
   proxy [--port 3333 --host 127.0.0.1]
                              Start local OpenAI + Anthropic proxy (/v1/models, /v1/chat/completions,
-                             /v1/messages) with Dynamic Context Injection and Auto-Failover
-  swarm <goal> [--tasks "t1;;t2"] [--keep-worktrees] [--dry-run] [--proxy-url <url>]
-                             Run multi-worker Swarm with git worktree isolation & Auto-Failover
+                             /v1/messages) with SSE streaming, Dynamic Context Injection & Auto-Failover
+  swarm <goal> [--tasks "t1;;t2"] [--merge] [--keep-worktrees] [--dry-run] [--proxy-url <url>]
+                             Run parallel multi-worker Swarm with git worktree isolation, optional
+                             safe orchestrator merge (--merge) & Auto-Failover
   profiles                   List built-in open-source templates and saved ~/.sweat/profiles/*.md profiles
   forge <name> [--area <area>] [--description <desc>]
                              Render a structured Instruction Forge profile to ~/.sweat/profiles/<name>.md
+  publish <profile_name> [--out <dir>]
+                             Validate a profile and generate a sweat-registry PR-ready bundle + gh pr instructions
+  install-profile <source_or_id>
+                             Download and install a community profile from github:... or registry into ~/.sweat/profiles/
   runs [--limit N]           Show recent Harness runs and failover timelines from SQLite
   help                       Show this Sweat Harness help message
 
@@ -303,6 +311,165 @@ priv fn find_router_by_id(
         }
     }
     .None
+}
+
+/// Deterministic zero-cost task classifier for Smart Hybrid Routing.
+/// Returns `"mechanical"` for routine formatting, linting, commit messages, directory/tree listing,
+/// grep/search, or simple rename/boilerplate tasks; returns `"architectural"` for design, architecture,
+/// debugging, race conditions, refactors, security audits, and complex reasoning.
+pub fn classify_task_tier(prompt: str) -> str {
+    let lower = sweat.core.to_ascii_lower(prompt.trim())
+    if lower.is_empty() {
+        return "architectural"
+    }
+
+    let arch_terms: Vec<str> = [
+        "architect",
+        "design",
+        "debug",
+        "race condition",
+        "deadlock",
+        "concurren",
+        "refactor",
+        "security audit",
+        "vulnerab",
+        "threat model",
+        "complex reasoning",
+        "root cause",
+        "memory leak",
+        "distributed",
+        "migration",
+        "schema",
+        "bottleneck",
+        "trade-off",
+        "tradeoff",
+        "protocol",
+        "cryptograph",
+        "exploit",
+        "state machine",
+        "diagnos",
+        "investigat",
+        "redesign",
+        "failover",
+        "orchestrat",
+    ]
+    for term in arch_terms {
+        if lower.contains(term) {
+            return "architectural"
+        }
+    }
+
+    let mech_terms: Vec<str> = [
+        "commit message",
+        "git commit",
+        "changelog entry",
+        "format",
+        "reformat",
+        "prettier",
+        "rustfmt",
+        "lint",
+        "directory",
+        "tree listing",
+        "list files",
+        "folder structure",
+        "ls ",
+        "grep",
+        "ripgrep",
+        "search for",
+        "find occurrences",
+        "find all",
+        "rename",
+        "boilerplate",
+        "scaffold",
+        "template",
+        "stub",
+        "typo",
+        "spelling",
+        "sort imports",
+        "organize imports",
+        "whitespace",
+        "git status",
+        "git log",
+        "summarize diff",
+    ]
+    for term in mech_terms {
+        if lower.contains(term) {
+            return "mechanical"
+        }
+    }
+
+    "architectural"
+}
+
+/// Returns true when `w` targets a local runtime (e.g. Ollama / localhost / 127.0.0.1 / :11434,
+/// or `id`/`model` mentioning `local` or `ollama`).
+pub fn is_local_worker(w: sweat.types.WorkerConfig) -> bool {
+    let url = sweat.core.to_ascii_lower(w.base_url.trim())
+    if url.contains("localhost") || url.contains("127.0.0.1") || url.contains(":11434") {
+        return true
+    }
+    let id_l = sweat.core.to_ascii_lower(w.id.trim())
+    let model_l = sweat.core.to_ascii_lower(w.model.trim())
+    let wtype_l = sweat.core.to_ascii_lower(w.worker_type.trim())
+    let router_l = sweat.core.to_ascii_lower(w.router.trim())
+    wtype_l == "local"
+        || id_l.contains("local")
+        || id_l.contains("ollama")
+        || model_l.contains("local")
+        || model_l.contains("ollama")
+        || router_l.contains("local")
+        || router_l.contains("ollama")
+}
+
+priv fn is_local_worker_with_routers(
+    w: sweat.types.WorkerConfig,
+    routers: Vec<sweat.types.RouterConfig>,
+) -> bool {
+    if is_local_worker(w) {
+        return true
+    }
+    let rid = w.router.trim()
+    if !rid.is_empty() {
+        if find_router_by_id(routers, rid) is .Some(r) {
+            let rurl = sweat.core.to_ascii_lower(r.base_url.trim())
+            if rurl.contains("localhost") || rurl.contains("127.0.0.1") || rurl.contains(":11434") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Reorders `chain` for Smart Hybrid Routing:
+/// - `"mechanical"` tasks try local workers first, preserving cloud workers as Auto-Failover fallbacks.
+/// - `"architectural"` tasks try cloud workers first, preserving local workers as Auto-Failover fallbacks.
+pub fn apply_smart_routing(
+    chain: Vec<sweat.types.WorkerConfig>,
+    routers: Vec<sweat.types.RouterConfig>,
+    prompt: str,
+) -> Vec<sweat.types.WorkerConfig> {
+    if chain.len() <= 1u64 {
+        return chain.clone()
+    }
+    let tier = classify_task_tier(prompt)
+    let local_workers: Vec<sweat.types.WorkerConfig> = []
+    let cloud_workers: Vec<sweat.types.WorkerConfig> = []
+    for w in chain {
+        if is_local_worker_with_routers(w, routers) {
+            local_workers.push(w.clone())
+        } else {
+            cloud_workers.push(w.clone())
+        }
+    }
+    let reordered: Vec<sweat.types.WorkerConfig> = []
+    if tier == "mechanical" {
+        for lw in local_workers { reordered.push(lw.clone()) }
+        for cw in cloud_workers { reordered.push(cw.clone()) }
+    } else {
+        for cw in cloud_workers { reordered.push(cw.clone()) }
+        for lw in local_workers { reordered.push(lw.clone()) }
+    }
+    reordered
 }
 
 /// Resolves the ordered worker chain for `sweat harness run`:
@@ -545,30 +712,19 @@ priv fn build_proxy_injected_env(proxy_url: str) -> Vec<str> needs { std.sys.Env
     merged
 }
 
-priv fn run_cli_bridge_worker(
+/// Prepares a `std.sys.Command` for a `cli-bridge` worker (substituting `{prompt}` and injecting proxy URLs).
+pub fn prepare_cli_bridge_command(
     worker: sweat.types.WorkerConfig,
     effective_prompt: str,
     project_dir: str,
     proxy_url: str,
-) -> WorkerOutcome needs { std.sys.Process, std.sys.Env } {
+) -> std.sys.Command needs { std.sys.Env } fails { sweat.core.CoreError } {
     let program = worker.command.trim()
     if program.is_empty() {
-        return WorkerOutcome {
-            succeeded: false,
-            status: "failed",
-            exit_code: -1,
-            http_status: 0u64,
-            error_code: "INVALID_WORKER",
-            error_message: "cli-bridge worker '${worker.id}' has empty 'command'",
-            output: "",
-            stderr_output: "",
-            elapsed_ms: 0u64,
-            prompt_tokens: 0u64,
-            completion_tokens: 0u64,
-            total_tokens: 0u64,
+        fail .ManifestError {
+            message: "cli-bridge worker '${worker.id}' has empty 'command'",
         }
     }
-
     let cmd = std.sys.command(program)
     if !project_dir.trim().is_empty() && project_dir.trim() != "." {
         cmd.cwd = project_dir.trim()
@@ -588,10 +744,91 @@ priv fn run_cli_bridge_worker(
     if !substituted {
         cmd.args.push(effective_prompt.clone())
     }
+    cmd
+}
 
+/// Evaluates a completed `std.sys.Output` from a `cli-bridge` worker into a normalized `WorkerExecOutcome`.
+pub fn evaluate_cli_bridge_output(
+    worker: sweat.types.WorkerConfig,
+    out: std.sys.Output,
+) -> WorkerExecOutcome {
+    let exit_code: i64 = match out.status {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => 0 - number.to_i64(),
+        .Unknown => -1,
+    }
+
+    if exit_code == 0 && !out.timed_out {
+        return WorkerExecOutcome {
+            succeeded: true,
+            status: "completed",
+            exit_code: 0,
+            http_status: 0u64,
+            error_code: "",
+            error_message: "",
+            output: out.stdout.clone(),
+            stderr_output: out.stderr.clone(),
+            elapsed_ms: out.elapsed_ms,
+            prompt_tokens: 0u64,
+            completion_tokens: 0u64,
+            total_tokens: 0u64,
+        }
+    }
+
+    let cls = classify_cli_failure(out.stdout, out.stderr)
+    let program = worker.command.trim()
+    let err_detail = if out.timed_out {
+        "worker '${worker.id}' timed out"
+    } else if !out.stderr.trim().is_empty() {
+        out.stderr.trim()
+    } else {
+        "command '$program' exited with code $exit_code"
+    }
+
+    WorkerExecOutcome {
+        succeeded: false,
+        status: cls.status,
+        exit_code,
+        http_status: cls.http_status,
+        error_code: cls.code,
+        error_message: err_detail,
+        output: out.stdout.clone(),
+        stderr_output: out.stderr.clone(),
+        elapsed_ms: out.elapsed_ms,
+        prompt_tokens: 0u64,
+        completion_tokens: 0u64,
+        total_tokens: 0u64,
+    }
+}
+
+priv fn run_cli_bridge_worker(
+    worker: sweat.types.WorkerConfig,
+    effective_prompt: str,
+    project_dir: str,
+    proxy_url: str,
+) -> WorkerExecOutcome needs { std.sys.Process, std.sys.Env } {
+    let cmd = prepare_cli_bridge_command(worker, effective_prompt, project_dir, proxy_url) catch {
+        err => {
+            return WorkerExecOutcome {
+                succeeded: false,
+                status: "failed",
+                exit_code: -1,
+                http_status: 0u64,
+                error_code: "INVALID_WORKER",
+                error_message: sweat.core.format_error(err),
+                output: "",
+                stderr_output: "",
+                elapsed_ms: 0u64,
+                prompt_tokens: 0u64,
+                completion_tokens: 0u64,
+                total_tokens: 0u64,
+            }
+        }
+    }
+    let program = worker.command.trim()
     let out = std.sys.Process.run_status(cmd) catch {
         std.sys.IoError { .. } => {
-            return WorkerOutcome {
+            return WorkerExecOutcome {
                 succeeded: false,
                 status: "failed",
                 exit_code: -1,
@@ -607,64 +844,18 @@ priv fn run_cli_bridge_worker(
             }
         }
     }
-
-    let exit_code: i64 = match out.status {
-        .Code { code } => code.to_i64(),
-        .Signal { number } => 0 - number.to_i64(),
-        .Unknown => -1,
-    }
-
-    if exit_code == 0 && !out.timed_out {
-        return WorkerOutcome {
-            succeeded: true,
-            status: "completed",
-            exit_code: 0,
-            http_status: 0u64,
-            error_code: "",
-            error_message: "",
-            output: out.stdout,
-            stderr_output: out.stderr,
-            elapsed_ms: out.elapsed_ms,
-            prompt_tokens: 0u64,
-            completion_tokens: 0u64,
-            total_tokens: 0u64,
-        }
-    }
-
-    let cls = classify_cli_failure(out.stdout, out.stderr)
-    let err_detail = if out.timed_out {
-        "worker '${worker.id}' timed out"
-    } else if !out.stderr.trim().is_empty() {
-        out.stderr.trim()
-    } else {
-        "command '$program' exited with code $exit_code"
-    }
-
-    WorkerOutcome {
-        succeeded: false,
-        status: cls.status,
-        exit_code,
-        http_status: cls.http_status,
-        error_code: cls.code,
-        error_message: err_detail,
-        output: out.stdout,
-        stderr_output: out.stderr,
-        elapsed_ms: out.elapsed_ms,
-        prompt_tokens: 0u64,
-        completion_tokens: 0u64,
-        total_tokens: 0u64,
-    }
+    evaluate_cli_bridge_output(worker, out)
 }
 
 priv fn run_api_worker(
     req: ApiExecRequest,
-) -> WorkerOutcome needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+) -> WorkerExecOutcome needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let base_url = req.worker.base_url.trim()
     let api_key_env = req.worker.api_key_env.trim()
 
     if !req.worker.router.trim().is_empty() {
         let .Some(router) = find_router_by_id(req.routers, req.worker.router.trim()) else {
-            return WorkerOutcome {
+            return WorkerExecOutcome {
                 succeeded: false,
                 status: "failed",
                 exit_code: 1,
@@ -688,7 +879,7 @@ priv fn run_api_worker(
     }
 
     if base_url.is_empty() {
-        return WorkerOutcome {
+        return WorkerExecOutcome {
             succeeded: false,
             status: "failed",
             exit_code: 1,
@@ -704,7 +895,7 @@ priv fn run_api_worker(
         }
     }
     if req.worker.model.trim().is_empty() {
-        return WorkerOutcome {
+        return WorkerExecOutcome {
             succeeded: false,
             status: "failed",
             exit_code: 1,
@@ -722,7 +913,7 @@ priv fn run_api_worker(
 
     let fetcher_res = try sweat.core.resolve_fetcher_path(req.fetcher_path)
     let .Ok(fetcher) = fetcher_res else {
-        return WorkerOutcome {
+        return WorkerExecOutcome {
             succeeded: false,
             status: "failed",
             exit_code: 1,
@@ -755,7 +946,7 @@ priv fn run_api_worker(
     let elapsed_ms = if end_ns >= start_ns { (end_ns - start_ns) / 1_000_000u64 } else { 0u64 }
 
     match call_res {
-        .Ok(data) => WorkerOutcome {
+        .Ok(data) => WorkerExecOutcome {
             succeeded: true,
             status: "completed",
             exit_code: 0,
@@ -781,7 +972,7 @@ priv fn run_api_worker(
                 } else {
                     "failed"
                 }
-                WorkerOutcome {
+                WorkerExecOutcome {
                     succeeded: false,
                     status,
                     exit_code: 1,
@@ -796,7 +987,7 @@ priv fn run_api_worker(
                     total_tokens: 0u64,
                 }
             },
-            _ => WorkerOutcome {
+            _ => WorkerExecOutcome {
                 succeeded: false,
                 status: "failed",
                 exit_code: 1,
@@ -865,7 +1056,7 @@ pub fn execute_worker_chain(
                 temperature: req.temperature,
             })
         } else {
-            WorkerOutcome {
+            WorkerExecOutcome {
                 succeeded: false,
                 status: "failed",
                 exit_code: 1,
@@ -980,7 +1171,14 @@ pub fn run_harness(
         active_profile = prof.name
     }
 
-    let workers = resolve_worker_chain(manifest, run_opts.worker_id)?
+    let raw_workers = resolve_worker_chain(manifest, run_opts.worker_id)?
+    let smart_enabled = run_opts.smart_route
+        || (if manifest.routing is .Some(rt) { rt.smart_routing } else { false })
+    let workers = if smart_enabled && run_opts.worker_id.trim().is_empty() {
+        apply_smart_routing(raw_workers, manifest.routers, prompt)
+    } else {
+        raw_workers
+    }
     let chain_ids: Vec<str> = []
     for w in workers {
         chain_ids.push(w.id.clone())
