@@ -99,11 +99,17 @@ pub struct ImageWorkerConfig {
     @std.Json(omit_empty)
     pub provider: str = ""
     @std.Json(omit_empty)
+    pub base_url: str = ""
+    @std.Json(omit_empty)
     pub model: str = ""
     @std.Json(omit_empty)
     pub api_key_env: str = ""
     @std.Json(omit_empty)
     pub output_dir: str = ""
+    @std.Json(omit_empty)
+    pub command: str = ""
+    @std.Json(omit_empty)
+    pub args: Vec<str> = []
 }
 
 /// Root manifest parsed from / written to sweat.yaml.

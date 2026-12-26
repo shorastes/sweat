@@ -71,6 +71,41 @@ pub struct ChatCompletionData {
     pub total_tokens: u64 = 0
 }
 
+/// Payload for `generate_image` op (Gemini Imagen / OpenAI Images / fal.ai).
+@derive(std.Json, Eq, Show)
+pub struct GenerateImageResult {
+    pub provider: str
+    pub model: str
+    pub output_path: str
+    pub mime_type: str
+    pub bytes: u64 = 0
+    pub sha256: str = ""
+}
+
+@derive(std.Json)
+priv struct GenerateImageRequest {
+    pub protocol: u64
+    pub op: str
+    pub provider: str
+    pub base_url: Option<str>
+    pub model: str
+    pub api_key_env: Option<str>
+    pub prompt: str
+    pub aspect_ratio: Option<str>
+    pub output_path: str
+}
+
+@derive(std.Json)
+priv struct GenerateImageEnvelope {
+    pub protocol: u64
+    pub ok: bool
+    pub op: str
+    @std.Json(omit_empty)
+    pub data: Option<GenerateImageResult> = .None
+    @std.Json(omit_empty)
+    pub error: Option<FetcherErrorPayload> = .None
+}
+
 @derive(std.Json)
 priv struct ProbeRouterRequest {
     pub protocol: u64
@@ -621,4 +656,79 @@ pub fn chat_completion(
     })
     let resp = invoke_fetcher_raw(fetcher_path, req)?
     decode_chat_completion_response(resp)?
+}
+
+/// Named parameters for `generate_image`.
+@derive(Show)
+pub struct GenerateImageParams {
+    pub provider: str
+    pub base_url: str = ""
+    pub model: str
+    pub api_key_env: str = ""
+    pub prompt: str
+    pub aspect_ratio: str = "16:9"
+    pub output_path: str
+}
+
+/// Decodes a `generate_image` JSON response line (exported for unit testing).
+pub fn decode_generate_image_response(response_json: str) -> GenerateImageResult fails { CoreError } {
+    let env = std.json.decode<GenerateImageEnvelope>(response_json) catch {
+        std.json.Bad { .. } => {
+            fail .FetcherError {
+                code: "PROTOCOL_ERROR",
+                message: "invalid JSON response from fetcher for 'generate_image'",
+                http_status: 0,
+                retryable: false,
+            }
+        }
+    }
+    if !env.ok {
+        fail raise_payload_error(env.error, "generate_image")
+    }
+    let .Some(data) = env.data else {
+        fail .FetcherError {
+            code: "PROTOCOL_ERROR",
+            message: "missing 'data' field in generate_image response",
+            http_status: 0,
+            retryable: false,
+        }
+    }
+    data
+}
+
+/// Calls `generate_image` on `sweat-fetcher` (provider keys are read strictly from `api_key_env`).
+pub fn generate_image(
+    fetcher_path: str,
+    params: GenerateImageParams,
+) -> GenerateImageResult needs { std.sys.Process, std.sys.Env } fails { CoreError } {
+    let distro = std.sys.Env.var("WSL_DISTRO_NAME") ?? "Ubuntu"
+    let wire_out = translate_path_for_fetcher(fetcher_path, params.output_path, distro)
+    let base_opt: Option<str> = if params.base_url.trim().is_empty() {
+        .None
+    } else {
+        .Some(params.base_url.trim())
+    }
+    let env_opt: Option<str> = if params.api_key_env.trim().is_empty() {
+        .None
+    } else {
+        .Some(params.api_key_env.trim())
+    }
+    let aspect_opt: Option<str> = if params.aspect_ratio.trim().is_empty() {
+        .None
+    } else {
+        .Some(params.aspect_ratio.trim())
+    }
+    let req = std.json.encode(GenerateImageRequest {
+        protocol: 1,
+        op: "generate_image",
+        provider: params.provider.trim(),
+        base_url: base_opt,
+        model: params.model.trim(),
+        api_key_env: env_opt,
+        prompt: params.prompt.clone(),
+        aspect_ratio: aspect_opt,
+        output_path: wire_out,
+    })
+    let resp = invoke_fetcher_raw(fetcher_path, req)?
+    decode_generate_image_response(resp)?
 }

@@ -449,16 +449,22 @@ priv fn parse_image_worker_entry(
     let t_alt = if !t_val.is_empty() { t_val } else { read_opt_str(doc, elem, "worker_type") }
     let worker_type = if t_alt.is_empty() { "api" } else { t_alt }
     let provider = read_opt_str(doc, elem, "provider")
+    let base_url = read_opt_str(doc, elem, "base_url")
     let model = read_opt_str(doc, elem, "model")
     let api_key_env = read_opt_str(doc, elem, "api_key_env")
     let output_dir = read_opt_str(doc, elem, "output_dir")
+    let command = read_opt_str(doc, elem, "command")
+    let args = read_opt_str_list(doc, elem, "args", "image_worker '$id'")?
     sweat.types.ImageWorkerConfig {
         id: id.clone(),
         worker_type,
         provider,
+        base_url,
         model,
         api_key_env,
         output_dir,
+        command,
+        args,
     }
 }
 
@@ -1009,6 +1015,10 @@ priv fn emit_image_workers_section(
             out.push_str("\n    provider: ")
             out.push_str(yaml_scalar(iw.provider))
         }
+        if !iw.base_url.is_empty() {
+            out.push_str("\n    base_url: ")
+            out.push_str(yaml_scalar(iw.base_url))
+        }
         if !iw.model.is_empty() {
             out.push_str("\n    model: ")
             out.push_str(yaml_scalar(iw.model))
@@ -1021,7 +1031,20 @@ priv fn emit_image_workers_section(
             out.push_str("\n    output_dir: ")
             out.push_str(yaml_scalar(iw.output_dir))
         }
-        out.push_str("\n")
+        if !iw.command.is_empty() {
+            out.push_str("\n    command: ")
+            out.push_str(yaml_scalar(iw.command))
+        }
+        if !iw.args.is_empty() {
+            out.push_str("\n    args:\n")
+            for a in iw.args {
+                out.push_str("      - ")
+                out.push_str(yaml_scalar(a))
+                out.push_str("\n")
+            }
+        } else {
+            out.push_str("\n")
+        }
     }
 }
 

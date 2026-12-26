@@ -20,6 +20,7 @@ pub struct ServeOpts {
     pub host: str = "127.0.0.1"
     pub backend: str = "native"
     pub global_scope: bool = false
+    pub enable_image_tool: bool = false
 }
 
 /// Runtime context for the local MCP gateway (`stdio` or `--http`).
@@ -28,6 +29,40 @@ pub struct GatewayContext {
     pub opts: sweat.core.GlobalOpts
     pub global_scope: bool = false
     pub backend: str = "native"
+    pub enable_image_tool: bool = false
+}
+
+/// Parameters for `run_image_worker` (`sweat-mcp-image` and `/api/images/generate`).
+@derive(Eq, Show)
+pub struct ImageWorkerRequest {
+    pub project_dir: str
+    pub fetcher_path: str = ""
+    pub prompt: str
+    pub aspect_ratio: str = "16:9"
+    pub output_path: str = ""
+    pub worker_name: str = ""
+}
+
+priv struct CliImageExec {
+    worker: sweat.types.ImageWorkerConfig
+    project_dir: str
+    prompt: str
+    aspect_ratio: str
+    full_output_path: str
+    relative_path: str
+}
+
+/// Result returned by `run_image_worker` (`sweat-mcp-image` and `/api/images/generate`).
+@derive(std.Json, Eq, Show)
+pub struct ImageWorkerOutput {
+    pub worker_id: str
+    pub provider: str
+    pub model: str
+    pub output_path: str
+    pub relative_path: str
+    pub mime_type: str
+    pub bytes: u64
+    pub sha256: str
 }
 
 /// Decoded JSON-RPC 2.0 request (or notification when `has_id == false`).
@@ -1230,6 +1265,354 @@ priv fn push_gateway_tool_def(
     out.push_str("}")
 }
 
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..32u64 {
+        let b = digest[i]
+        out.push_byte(hex_nibble(b / 16u8))
+        out.push_byte(hex_nibble(b % 16u8))
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+}
+
+priv fn sniff_image_mime(data: [u8], path: str) -> str {
+    if data.len >= 4u64 && data[0] == 137u8 && data[1] == 80u8 && data[2] == 78u8 && data[3] == 71u8 {
+        return "image/png"
+    }
+    if data.len >= 3u64 && data[0] == 255u8 && data[1] == 216u8 && data[2] == 255u8 {
+        return "image/jpeg"
+    }
+    if data.len >= 12u64
+        && data[0] == 82u8 && data[1] == 73u8 && data[2] == 70u8 && data[3] == 70u8
+        && data[8] == 87u8 && data[9] == 69u8 && data[10] == 66u8 && data[11] == 80u8
+    {
+        return "image/webp"
+    }
+    if (try std.text.from_utf8_slice(data)) is .Ok(txt) {
+        let trimmed = sweat.core.to_ascii_lower(txt.trim())
+        if trimmed.starts_with("<svg") || (trimmed.starts_with("<?xml") && trimmed.contains("<svg")) {
+            return "image/svg+xml"
+        }
+    }
+    let lower = sweat.core.to_ascii_lower(path)
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        return "image/jpeg"
+    }
+    if lower.ends_with(".webp") {
+        return "image/webp"
+    }
+    if lower.ends_with(".svg") {
+        return "image/svg+xml"
+    }
+    "image/png"
+}
+
+/// Validates and normalizes a relative path strictly inside `project_dir`.
+/// Rejects absolute paths, Windows drives, backslashes, `..` segments, NUL/control bytes,
+/// and URL-encoded traversal sequences. Allows a single leading `./` prefix.
+pub fn sanitize_project_rel_path(raw: str, allow_trailing_slash: bool) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if trimmed.starts_with("/") || trimmed.starts_with("\\") {
+        return .None
+    }
+    let lower = sweat.core.to_ascii_lower(trimmed)
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") || lower.contains("%00") {
+        return .None
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 0u8 || b == 92u8 || b == 58u8 || b < 32u8 {
+            return .None
+        }
+    }
+    let work = trimmed.clone()
+    while work.starts_with("./") {
+        work = work[2..work.len()].clone()
+    }
+    if allow_trailing_slash {
+        while work.ends_with("/") && work.len() > 1u64 {
+            work = work[0..(work.len() - 1u64)].clone()
+        }
+    }
+    if work.is_empty() || work == "." || work == ".." || work.starts_with("/") || work.ends_with("/") {
+        return .None
+    }
+    let parts: Vec<str> = []
+    for seg in work.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return .None
+        }
+        parts.push(seg.clone())
+    }
+    if parts.is_empty() {
+        return .None
+    }
+    .Some(std.text.join(parts, "/"))
+}
+
+priv fn has_allowed_image_ext(path: str) -> bool {
+    let lower = sweat.core.to_ascii_lower(path)
+    lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".svg")
+}
+
+priv fn resolve_image_worker(
+    manifest: sweat.types.Manifest,
+    worker_name: str,
+) -> sweat.types.ImageWorkerConfig fails { sweat.core.CoreError } {
+    let target = worker_name.trim()
+    if !target.is_empty() {
+        for iw in manifest.image_workers {
+            if iw.id == target {
+                return iw.clone()
+            }
+        }
+        fail .NotFound {
+            message: "image worker '$target' not found in sweat.yaml 'image_workers:' section",
+        }
+    }
+    let def_id = manifest.image_workers_default.trim()
+    if !def_id.is_empty() {
+        for iw in manifest.image_workers {
+            if iw.id == def_id {
+                return iw.clone()
+            }
+        }
+        fail .ManifestError {
+            message: "image_workers.default references unknown image worker '$def_id'",
+        }
+    }
+    if !manifest.image_workers.is_empty() {
+        return manifest.image_workers[0].clone()
+    }
+    fail .ManifestError {
+        message: "no image_workers configured in sweat.yaml (add an 'image_workers:' section)",
+    }
+}
+
+priv fn make_default_image_filename(prompt: str) -> str needs { std.sys.Clock } {
+    let wall_ns = std.sys.Clock.wall().ns
+    let slug = sweat.core.sanitize_slug(prompt)
+    let short_slug = if slug.len() > 24u64 { slug[0..24u64].clone() } else { slug }
+    "img-${wall_ns}-${short_slug}.png"
+}
+
+priv fn ensure_parent_dir(full_path: str) needs { std.sys.Fs } fails { sweat.core.CoreError } {
+    let parent_opt: Option<str> = try { .Some(std.path.parent(full_path)?) } catch { NotFound { .. } => .None }
+    if parent_opt is .Some(parent) {
+        if !parent.trim().is_empty() && parent.trim() != "." {
+            std.sys.Fs.make_dir_all(parent) catch {
+                std.sys.IoError { .. } => {
+                    fail .Io { message: "failed to create image output directory '$parent'" }
+                }
+            }
+        }
+    }
+}
+
+priv fn run_cli_image_worker(
+    exec: CliImageExec,
+) -> ImageWorkerOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { sweat.core.CoreError } {
+    let worker = exec.worker
+    let project_dir = exec.project_dir
+    let prompt = exec.prompt
+    let aspect_ratio = exec.aspect_ratio
+    let full_output_path = exec.full_output_path
+    let relative_path = exec.relative_path
+    let program = worker.command.trim()
+    if program.is_empty() {
+        fail .ManifestError {
+            message: "cli-bridge image worker '${worker.id}' is missing required 'command'",
+        }
+    }
+    let cmd = std.sys.command(program)
+    if !project_dir.trim().is_empty() && project_dir.trim() != "." {
+        cmd.cwd = project_dir.trim()
+    }
+    if worker.args.is_empty() {
+        cmd.args.push(prompt.clone())
+        cmd.args.push(full_output_path.clone())
+    } else {
+        for raw_arg in worker.args {
+            let expanded = raw_arg
+                .replace("{prompt}", prompt)
+                .replace("{output_path}", full_output_path)
+                .replace("{aspect_ratio}", aspect_ratio)
+            cmd.args.push(expanded)
+        }
+    }
+    let extra_env: Vec<sweat.types.EnvVar> = [
+        sweat.types.EnvVar { key: "SWEAT_IMAGE_PROMPT", value: prompt.clone() },
+        sweat.types.EnvVar { key: "SWEAT_IMAGE_OUTPUT_PATH", value: full_output_path.clone() },
+        sweat.types.EnvVar { key: "SWEAT_IMAGE_RELATIVE_PATH", value: relative_path.clone() },
+        sweat.types.EnvVar { key: "SWEAT_IMAGE_ASPECT_RATIO", value: aspect_ratio.clone() },
+    ]
+    cmd.env = .Some(build_merged_env(extra_env))
+
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => {
+            fail .Io {
+                message: "failed to spawn cli-bridge image worker '${worker.id}' (command '$program')",
+            }
+        }
+    }
+    if !(out.status is .Code { code: 0u8 }) {
+        let err_detail = if !out.stderr.trim().is_empty() {
+            out.stderr.trim()
+        } else if !out.stdout.trim().is_empty() {
+            out.stdout.trim()
+        } else {
+            "cli-bridge image worker '${worker.id}' exited with non-zero status"
+        }
+        fail .FetcherError {
+            code: "IMAGE_WORKER_FAILED",
+            message: err_detail,
+            http_status: 0u64,
+            retryable: false,
+        }
+    }
+    let exists = std.sys.Fs.exists(full_output_path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        fail .Io {
+            message: "cli-bridge image worker '${worker.id}' exited 0 but did not write '$relative_path'",
+        }
+    }
+    let data = std.sys.Fs.read(full_output_path) catch {
+        std.sys.IoError { .. } => {
+            fail .Io { message: "failed to read generated image '$full_output_path'" }
+        }
+    }
+    let mime = sniff_image_mime(data.view_of(), full_output_path)
+    let digest = sha256_hex(data.view_of())
+    let provider_name = if worker.provider.trim().is_empty() { "cli-bridge" } else { worker.provider.trim() }
+    let model_name = if worker.model.trim().is_empty() { program } else { worker.model.trim() }
+
+    ImageWorkerOutput {
+        worker_id: worker.id.clone(),
+        provider: provider_name,
+        model: model_name,
+        output_path: full_output_path.clone(),
+        relative_path: relative_path.clone(),
+        mime_type: mime,
+        bytes: data.len(),
+        sha256: digest,
+    }
+}
+
+/// Routes a multimodal image generation request to a configured `image_workers` entry
+/// (`api` via `sweat-fetcher` or `cli-bridge`), strictly confining output inside `project_dir`.
+pub fn run_image_worker(
+    manifest: sweat.types.Manifest,
+    req: ImageWorkerRequest,
+) -> ImageWorkerOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { sweat.core.CoreError } {
+    let clean_prompt = req.prompt.trim()
+    if clean_prompt.is_empty() {
+        fail .InvalidArgs { message: "generate_image requires a non-empty 'prompt'" }
+    }
+    let worker = resolve_image_worker(manifest, req.worker_name)?
+    let eff_aspect = if req.aspect_ratio.trim().is_empty() { "16:9" } else { req.aspect_ratio.trim() }
+
+    let relative_path = if !req.output_path.trim().is_empty() {
+        let .Some(clean_rel) = sanitize_project_rel_path(req.output_path, false) else {
+            fail .InvalidArgs {
+                message: "unsafe output_path '${req.output_path}': must be a relative path inside the project workspace without '..' or absolute prefixes",
+            }
+        }
+        if has_allowed_image_ext(clean_rel) {
+            clean_rel
+        } else {
+            "$clean_rel.png"
+        }
+    } else {
+        let raw_dir = if !worker.output_dir.trim().is_empty() { worker.output_dir.trim() } else { "assets/images" }
+        let .Some(clean_dir) = sanitize_project_rel_path(raw_dir, true) else {
+            fail .ManifestError {
+                message: "unsafe output_dir '$raw_dir' on image worker '${worker.id}'",
+            }
+        }
+        let fname = make_default_image_filename(clean_prompt)
+        "$clean_dir/$fname"
+    }
+
+    let base_dir = if req.project_dir.trim().is_empty() { "." } else { req.project_dir.trim() }
+    let full_output_path = std.path.join(base_dir, relative_path)
+    ensure_parent_dir(full_output_path)?
+
+    let wtype = sweat.core.to_ascii_lower(worker.worker_type.trim())
+    if wtype == "cli-bridge" {
+        return run_cli_image_worker(CliImageExec {
+            worker,
+            project_dir: base_dir,
+            prompt: clean_prompt,
+            aspect_ratio: eff_aspect,
+            full_output_path,
+            relative_path,
+        })?
+    }
+    if wtype == "api" || wtype.is_empty() {
+        if worker.provider.trim().is_empty() {
+            fail .ManifestError {
+                message: "api image worker '${worker.id}' is missing required 'provider' (gemini, openai, or fal-ai)",
+            }
+        }
+        if worker.model.trim().is_empty() {
+            fail .ManifestError {
+                message: "api image worker '${worker.id}' is missing required 'model'",
+            }
+        }
+        let fetcher = sweat.core.resolve_fetcher_path(req.fetcher_path)?
+        let res = sweat.core.generate_image(
+            fetcher,
+            sweat.core.GenerateImageParams {
+                provider: worker.provider.trim(),
+                base_url: worker.base_url.trim(),
+                model: worker.model.trim(),
+                api_key_env: worker.api_key_env.trim(),
+                prompt: clean_prompt,
+                aspect_ratio: eff_aspect,
+                output_path: full_output_path.clone(),
+            },
+        )?
+        return ImageWorkerOutput {
+            worker_id: worker.id.clone(),
+            provider: res.provider,
+            model: res.model,
+            output_path: full_output_path,
+            relative_path,
+            mime_type: res.mime_type,
+            bytes: res.bytes,
+            sha256: res.sha256,
+        }
+    }
+
+    fail .ManifestError {
+        message: "unsupported image worker type '${worker.worker_type}' on '${worker.id}' (expected 'api' or 'cli-bridge')",
+    }
+}
+
+priv fn is_image_tool_enabled(ctx: GatewayContext, manifest: sweat.types.Manifest) -> bool {
+    if ctx.enable_image_tool {
+        return true
+    }
+    if manifest.mcp_gateway is .Some(gw) {
+        return gw.enable_image_tool
+    }
+    false
+}
+
 priv fn build_gateway_tools_list_json(
     ctx: GatewayContext,
 ) -> str needs { std.sys.Fs, std.sys.Env } fails { sweat.core.CoreError } {
@@ -1257,11 +1640,21 @@ priv fn build_gateway_tools_list_json(
         "{\"type\":\"object\",\"properties\":{\"tool\":{\"type\":\"string\",\"description\":\"Tool identifier as <server>/<tool> or unique <tool>\"},\"arguments\":{\"type\":\"object\",\"description\":\"JSON arguments object passed to the tool\"}},\"required\":[\"tool\"]}",
     )
 
+    let manifest = load_mcp_manifest(ctx.opts, ctx.global_scope)?
+    if is_image_tool_enabled(ctx, manifest) {
+        out.push_str(",")
+        push_gateway_tool_def(
+            mut out,
+            "generate_image",
+            "Generate an image using configured Sweat image_workers (Gemini, OpenAI, fal.ai, or cli-bridge) and save it inside the project workspace.",
+            "{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\",\"description\":\"Text prompt describing the image to generate\"},\"aspect_ratio\":{\"type\":\"string\",\"description\":\"Optional aspect ratio (e.g. 16:9, 1:1, 9:16, 4:3)\"},\"output_path\":{\"type\":\"string\",\"description\":\"Optional safe relative path inside the project directory\"},\"worker\":{\"type\":\"string\",\"description\":\"Optional image worker ID from sweat.yaml\"}},\"required\":[\"prompt\"]}",
+        )
+    }
+
     // Append all cached upstream tools for currently enabled servers prefixed as `<server>__<tool>`.
     let home = sweat.core.resolve_home_dir(ctx.opts)?
     let db_path = std.path.join(home, "index.db")
     if sweat.core.fs_exists(db_path) {
-        let manifest = load_mcp_manifest(ctx.opts, ctx.global_scope)?
         let servers = enabled_mcp_servers(manifest)
         for srv in servers {
             let cached_res = try sweat.core.list_cached_mcp_tools(db_path, srv.id)
@@ -1413,6 +1806,55 @@ priv fn dispatch_gateway_tools_call(
         let res = try call_mcp_tool(ctx.opts, ctx.global_scope, spec, inner_args)
         return match res {
             .Ok(call_out) => encode_jsonrpc_result(id_raw, format_upstream_call_result(call_out)),
+            .Err(err) => encode_jsonrpc_result(id_raw, wrap_mcp_text_result(sweat.core.format_error(err), true)),
+        }
+    }
+
+    if tool_name == "generate_image" {
+        let manifest_res = try load_mcp_manifest(ctx.opts, ctx.global_scope)
+        let .Ok(manifest) = manifest_res else {
+            return encode_jsonrpc_result(id_raw, wrap_mcp_text_result("failed to load manifest for generate_image", true))
+        }
+        if !is_image_tool_enabled(ctx, manifest) {
+            return encode_jsonrpc_error(
+                id_raw,
+                -32602,
+                "generate_image tool is disabled (enable mcp_gateway.enable_image_tool or pass --enable-image-tool)",
+            )
+        }
+        let prompt = ""
+        let aspect_ratio = ""
+        let output_path = ""
+        let worker_name = ""
+        if args_val.get_view("prompt") is .Some(pv) {
+            if pv.as_str() is .Some(s) { prompt = s.trim() }
+        }
+        if args_val.get_view("aspect_ratio") is .Some(av) {
+            if av.as_str() is .Some(s) { aspect_ratio = s.trim() }
+        }
+        if args_val.get_view("output_path") is .Some(ov) {
+            if ov.as_str() is .Some(s) { output_path = s.trim() }
+        }
+        if args_val.get_view("worker") is .Some(wv) {
+            if wv.as_str() is .Some(s) { worker_name = s.trim() }
+        }
+        if prompt.is_empty() {
+            return encode_jsonrpc_error(id_raw, -32602, "generate_image requires a non-empty 'prompt' argument")
+        }
+        let project_dir = sweat.core.project_dir_for_manifest(ctx.opts.manifest_path)
+        let res = try run_image_worker(
+            manifest,
+            ImageWorkerRequest {
+                project_dir,
+                fetcher_path: ctx.opts.fetcher_path.clone(),
+                prompt,
+                aspect_ratio,
+                output_path,
+                worker_name,
+            },
+        )
+        return match res {
+            .Ok(img_out) => encode_jsonrpc_result(id_raw, wrap_mcp_text_result(std.json.encode(img_out), false)),
             .Err(err) => encode_jsonrpc_result(id_raw, wrap_mcp_text_result(sweat.core.format_error(err), true)),
         }
     }
@@ -1712,6 +2154,7 @@ pub fn run_serve(
         opts: opts.clone(),
         global_scope: serve_opts.global_scope,
         backend: "native",
+        enable_image_tool: serve_opts.enable_image_tool,
     }
 
     if serve_opts.http_mode {

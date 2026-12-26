@@ -1,0 +1,585 @@
+namespace sweat.harness
+
+/// Input options for `sweat harness swarm`.
+@derive(Eq, Show)
+pub struct SwarmRunOpts {
+    pub goal: str
+    pub tasks_raw: str = ""
+    pub keep_worktrees: bool = false
+    pub dry_run: bool = false
+    pub proxy_url: str = ""
+}
+
+/// Execution summary for one subtask in a Swarm run.
+@derive(std.Json, Eq, Show)
+pub struct SwarmTaskResult {
+    pub index: u64
+    pub task: str
+    pub assigned_worker: str
+    pub winner_worker: str
+    pub status: str
+    pub worktree_path: str
+    @std.Json(omit_empty)
+    pub branch: str = ""
+    pub attempts: Vec<WorkerAttempt>
+    pub timeline: str
+    @std.Json(omit_empty)
+    pub git_diff: str = ""
+    @std.Json(omit_empty)
+    pub output: str = ""
+}
+
+/// Full multi-worker Swarm execution result persisted to SQLite `harness_runs`.
+@derive(std.Json, Eq, Show)
+pub struct SwarmRunResult {
+    pub run_id: str
+    pub goal: str
+    pub orchestrator: str
+    pub isolation: str
+    pub status: str
+    pub keep_worktrees: bool
+    pub dry_run: bool
+    pub cleaned_up: bool
+    pub tasks: Vec<SwarmTaskResult>
+    @std.Json(omit_empty)
+    pub combined_diff: str = ""
+    pub created_at: str
+}
+
+/// Splits `--tasks "t1;;t2"` into trimmed non-empty subtask strings.
+pub fn split_swarm_tasks(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.trim().is_empty() {
+        return out
+    }
+    for part in raw.split(";;") {
+        let clean = part.trim()
+        if !clean.is_empty() {
+            out.push(clean)
+        }
+    }
+    out
+}
+
+priv fn strip_list_prefix(line: str) -> str {
+    let t = line.trim()
+    if t.starts_with("- ") || t.starts_with("* ") {
+        return t[2..t.len()].trim()
+    }
+    // Strip leading digits + "." or ")" (e.g. "1. Do X" or "2) Do Y")
+    let idx: u64 = 0u64
+    while idx < t.len() && t.byte(idx) >= 48u8 && t.byte(idx) <= 57u8 {
+        idx += 1u64
+    }
+    if idx > 0u64 && idx + 1u64 < t.len() {
+        let sep = t.byte(idx)
+        if sep == 46u8 || sep == 41u8 {
+            return t[(idx + 1u64)..t.len()].trim()
+        }
+    }
+    t
+}
+
+/// Parses subtasks returned by an orchestrator worker (`;;`-delimited or numbered/bulleted lines).
+pub fn parse_orchestrator_tasks(raw_output: str, fallback_goal: str) -> Vec<str> {
+    let trimmed = raw_output.trim()
+    if trimmed.is_empty() {
+        return [fallback_goal.trim()]
+    }
+    if trimmed.contains(";;") {
+        let split = split_swarm_tasks(trimmed)
+        if !split.is_empty() {
+            return split
+        }
+    }
+    let out: Vec<str> = []
+    for raw_line in trimmed.split("\n") {
+        let clean = strip_list_prefix(raw_line)
+        if clean.is_empty() || clean.starts_with("#") {
+            continue
+        }
+        out.push(clean)
+        if out.len() >= 8u64 {
+            break
+        }
+    }
+    if out.is_empty() {
+        return [fallback_goal.trim()]
+    }
+    out
+}
+
+priv fn run_git(args: Vec<str>, cwd: str) -> std.sys.Output needs { std.sys.Process } fails { sweat.core.CoreError } {
+    let cmd = std.sys.command("git")
+    cmd.args = args.clone()
+    if !cwd.trim().is_empty() && cwd.trim() != "." {
+        cmd.cwd = cwd.trim()
+    }
+    std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => {
+            fail .Io { message: "failed to execute git command in '$cwd'" }
+        }
+    }
+}
+
+/// Returns true when `dir` is inside a git work tree with a valid `HEAD` commit.
+pub fn is_git_repo_with_head(dir: str) -> bool needs { std.sys.Process } {
+    let wt_res = try run_git(["rev-parse", "--is-inside-work-tree"], dir)
+    let .Ok(wt_out) = wt_res else { return false }
+    if !(wt_out.status is .Code { code: 0u8 }) || wt_out.stdout.trim() != "true" {
+        return false
+    }
+    let head_res = try run_git(["rev-parse", "--verify", "HEAD"], dir)
+    let .Ok(head_out) = head_res else { return false }
+    head_out.status is .Code { code: 0u8 }
+}
+
+priv fn capture_worktree_diff(wt_dir: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    let base_diff = capture_git_diff(wt_dir)
+    let untracked_res = try run_git(["ls-files", "--others", "--exclude-standard"], wt_dir)
+    let .Ok(untracked_out) = untracked_res else { return base_diff }
+    if !(untracked_out.status is .Code { code: 0u8 }) || untracked_out.stdout.trim().is_empty() {
+        return base_diff
+    }
+
+    let buf = std.bytes.Bytes.new()
+    if !base_diff.trim().is_empty() {
+        buf.push_str(base_diff.trim())
+        buf.push_str("\n")
+    }
+    for rel_raw in untracked_out.stdout.split("\n") {
+        let rel = rel_raw.trim()
+        if rel.is_empty() { continue }
+        let full = std.path.join(wt_dir, rel)
+        buf.push_str("diff --git a/$rel b/$rel\nnew file\n--- /dev/null\n+++ b/$rel\n")
+        let txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text(full)?) } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        if txt_opt is .Some(txt) {
+            let preview = if txt.len() > 2048u64 { txt[0..2048u64].clone() } else { txt }
+            for ln in preview.split("\n") {
+                buf.push_str("+$ln\n")
+            }
+        }
+    }
+    buf.to_str() catch { std.Malformed { .. } => base_diff }
+}
+
+priv fn push_unique_worker_cfg(
+    mut list: Vec<sweat.types.WorkerConfig>,
+    w: sweat.types.WorkerConfig,
+) {
+    for existing in list {
+        if existing.id == w.id {
+            return
+        }
+    }
+    list.push(w.clone())
+}
+
+priv fn lookup_worker_cfg(
+    manifest: sweat.types.Manifest,
+    id: str,
+) -> Option<sweat.types.WorkerConfig> {
+    for w in manifest.workers {
+        if w.id == id {
+            return .Some(w.clone())
+        }
+    }
+    .None
+}
+
+priv fn resolve_swarm_worker_pool(
+    manifest: sweat.types.Manifest,
+    swarm_cfg: Option<sweat.types.SwarmConfig>,
+) -> Vec<str> {
+    let pool: Vec<str> = []
+    if swarm_cfg is .Some(sc) {
+        for wid in sc.workers {
+            let clean = wid.trim()
+            if !clean.is_empty() {
+                pool.push(clean)
+            }
+        }
+    }
+    if pool.is_empty() {
+        if manifest.routing is .Some(rt) {
+            for wid in rt.default_chain {
+                let clean = wid.trim()
+                if !clean.is_empty() {
+                    pool.push(clean)
+                }
+            }
+        }
+    }
+    if pool.is_empty() {
+        for w in manifest.workers {
+            pool.push(w.id.clone())
+        }
+    }
+    pool
+}
+
+priv fn build_subtask_failover_chain(
+    manifest: sweat.types.Manifest,
+    primary_worker_id: str,
+) -> Vec<sweat.types.WorkerConfig> fails { sweat.core.CoreError } {
+    let chain: Vec<sweat.types.WorkerConfig> = []
+    let .Some(primary) = lookup_worker_cfg(manifest, primary_worker_id) else {
+        fail .ManifestError {
+            message: "swarm references unknown worker '$primary_worker_id' (check sweat.yaml 'workers:')",
+        }
+    }
+    push_unique_worker_cfg(mut chain, primary)
+
+    if manifest.routing is .Some(rt) {
+        for wid in rt.default_chain {
+            if lookup_worker_cfg(manifest, wid) is .Some(fb) {
+                push_unique_worker_cfg(mut chain, fb)
+            }
+        }
+    }
+    chain
+}
+
+priv fn plan_subtasks_with_orchestrator(
+    manifest: sweat.types.Manifest,
+    orchestrator_id: str,
+    goal: str,
+    worker_count: u64,
+    fetcher_path: str,
+    project_dir: str,
+    proxy_url: str,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let .Some(orch) = lookup_worker_cfg(manifest, orchestrator_id) else {
+        return [goal.clone()]
+    }
+    let count_hint = if worker_count > 1u64 { worker_count } else { 2u64 }
+    let plan_prompt = "Decompose the following goal into at most $count_hint independent, concrete subtasks separated by ';;' on a single line (no extra commentary):\n$goal"
+    let outcome = execute_worker_chain(ChainExecRequest {
+        prompt: plan_prompt,
+        system_prompt: "You are a Sweat Swarm orchestrator. Output only concise subtasks separated by ';;'.",
+        workers: [orch],
+        routers: manifest.routers.clone(),
+        fetcher_path: fetcher_path.clone(),
+        workdir: project_dir.clone(),
+        include_git_diff: false,
+        proxy_url: proxy_url.clone(),
+        max_tokens: .Some(512u64),
+        temperature: .None,
+    })
+    if !outcome.succeeded {
+        return [goal.clone()]
+    }
+    parse_orchestrator_tasks(outcome.output, goal)
+}
+
+priv fn cleanup_worktree(project_dir: str, wt_path: str, branch: str, use_git_worktree: bool) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let ok = true
+    if use_git_worktree {
+        let rm_wt = try run_git(["worktree", "remove", "--force", wt_path.clone()], project_dir)
+        if rm_wt is .Err(_) {
+            ok = false
+        }
+        if !branch.is_empty() {
+            let rm_br = try run_git(["branch", "-D", branch.clone()], project_dir)
+            if rm_br is .Err(_) {
+                ok = false
+            }
+        }
+    }
+    let rm_dir = try std.sys.Fs.remove_tree(wt_path)
+    if rm_dir is .Err(_) {
+        ok = false
+    }
+    ok
+}
+
+priv fn cleanup_swarm_root(project_dir: str, run_root: str, use_git_worktree: bool) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let ok = true
+    let rm_root = try std.sys.Fs.remove_tree(run_root)
+    if rm_root is .Err(_) {
+        ok = false
+    }
+    if use_git_worktree {
+        let pruned = try run_git(["worktree", "prune"], project_dir)
+        if pruned is .Err(_) {
+            ok = false
+        }
+    }
+    let base = std.path.join(project_dir, ".sweat-worktrees")
+    if (try std.sys.Fs.list(base)) is .Ok(entries) {
+        if entries.is_empty() {
+            let rm_base = try std.sys.Fs.remove_tree(base)
+            if rm_base is .Err(_) {
+                ok = false
+            }
+        }
+    }
+    ok
+}
+
+/// Runs a multi-worker Swarm with `git worktree` isolation (or directory fallback outside git),
+/// per-task Auto-Failover through `routing.default_chain`, diff capture, cleanup, and SQLite recording.
+pub fn run_swarm(
+    opts: sweat.core.GlobalOpts,
+    swarm_opts: SwarmRunOpts,
+) -> SwarmRunResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { sweat.core.CoreError } {
+    let goal = swarm_opts.goal.trim()
+    if goal.is_empty() {
+        fail .InvalidArgs {
+            message: "usage: sweat harness swarm <goal> [--tasks \"t1;;t2\"] [--keep-worktrees] [--dry-run]",
+        }
+    }
+
+    let home = sweat.core.resolve_home_dir(opts)?
+    let db_path = sweat.core.ensure_home_layout(home)?
+    let manifest = sweat.core.read_manifest_file(opts.manifest_path)?
+    let project_dir = sweat.core.project_dir_for_manifest(opts.manifest_path)
+
+    let orchestrator = if manifest.swarm is .Some(sc) { sc.orchestrator.trim() } else { "" }
+    let requested_iso = if manifest.swarm is .Some(sc) {
+        let raw_i = sweat.core.to_ascii_lower(sc.isolation.trim())
+        if raw_i.is_empty() { "git-worktree" } else { raw_i }
+    } else {
+        "git-worktree"
+    }
+
+    let worker_pool = resolve_swarm_worker_pool(manifest, manifest.swarm)
+    if worker_pool.is_empty() {
+        fail .ManifestError {
+            message: "no workers configured in sweat.yaml for Swarm execution (configure 'swarm.workers' or 'workers')",
+        }
+    }
+
+    let subtasks: Vec<str> = if !swarm_opts.tasks_raw.trim().is_empty() {
+        let parsed = split_swarm_tasks(swarm_opts.tasks_raw)
+        if parsed.is_empty() { [goal.clone()] } else { parsed }
+    } else if !orchestrator.is_empty() && !swarm_opts.dry_run {
+        plan_subtasks_with_orchestrator(
+            manifest,
+            orchestrator,
+            goal,
+            worker_pool.len(),
+            opts.fetcher_path,
+            project_dir,
+            swarm_opts.proxy_url,
+        )
+    } else {
+        [goal.clone()]
+    }
+
+    let use_git_worktree = requested_iso == "git-worktree" && is_git_repo_with_head(project_dir)
+    let effective_isolation = if use_git_worktree { "git-worktree" } else { "directory" }
+
+    let run_id = make_harness_run_id("swarm")
+    let created_at = sweat.core.now_rfc3339()
+    let run_root = std.path.join(std.path.join(project_dir, ".sweat-worktrees"), run_id)
+
+    if swarm_opts.dry_run {
+        let planned_tasks: Vec<SwarmTaskResult> = []
+        for idx in 0u64..subtasks.len() {
+            let assigned = worker_pool[idx % worker_pool.len()].clone()
+            let w_slug = sweat.core.sanitize_slug(assigned)
+            let wt_path = std.path.join(run_root, "${idx}-${w_slug}")
+            let branch = if use_git_worktree { "sweat-swarm/$run_id/$idx" } else { "" }
+            planned_tasks.push(SwarmTaskResult {
+                index: idx,
+                task: subtasks[idx].clone(),
+                assigned_worker: assigned,
+                winner_worker: "",
+                status: "planned",
+                worktree_path: wt_path,
+                branch,
+                attempts: [],
+                timeline: "",
+                git_diff: "",
+                output: "",
+            })
+        }
+        return SwarmRunResult {
+            run_id,
+            goal,
+            orchestrator,
+            isolation: effective_isolation,
+            status: "dry_run",
+            keep_worktrees: swarm_opts.keep_worktrees,
+            dry_run: true,
+            cleaned_up: true,
+            tasks: planned_tasks,
+            combined_diff: "",
+            created_at,
+        }
+    }
+
+    std.sys.Fs.make_dir_all(run_root) catch {
+        std.sys.IoError { .. } => {
+            fail .Io { message: "failed to create swarm worktrees root '$run_root'" }
+        }
+    }
+
+    let include_git_diff = if manifest.routing is .Some(rt) { rt.include_git_diff } else { true }
+    let task_results: Vec<SwarmTaskResult> = []
+    let all_attempts: Vec<WorkerAttempt> = []
+    let diff_parts: Vec<str> = []
+    let output_parts: Vec<str> = []
+    let winner_ids: Vec<str> = []
+    let succeeded_count: u64 = 0u64
+    let saw_rate_limit = false
+    let last_err = ""
+
+    for idx in 0u64..subtasks.len() {
+        let subtask = subtasks[idx].clone()
+        let assigned = worker_pool[idx % worker_pool.len()].clone()
+        let chain = build_subtask_failover_chain(manifest, assigned)?
+        let w_slug = sweat.core.sanitize_slug(assigned)
+        let wt_path = std.path.join(run_root, "${idx}-${w_slug}")
+        let branch = if use_git_worktree { "sweat-swarm/$run_id/$idx" } else { "" }
+
+        if use_git_worktree {
+            let add_out = run_git(["worktree", "add", "-b", branch.clone(), wt_path.clone(), "HEAD"], project_dir)?
+            if !(add_out.status is .Code { code: 0u8 }) {
+                if !swarm_opts.keep_worktrees {
+                    let _ = cleanup_swarm_root(project_dir, run_root, use_git_worktree)
+                }
+                fail .Io {
+                    message: "git worktree add failed for '$wt_path': ${add_out.stderr.trim()}",
+                }
+            }
+        } else {
+            std.sys.Fs.make_dir_all(wt_path) catch {
+                std.sys.IoError { .. } => {
+                    fail .Io { message: "failed to create isolated swarm directory '$wt_path'" }
+                }
+            }
+        }
+
+        let exec = execute_worker_chain(ChainExecRequest {
+            prompt: subtask.clone(),
+            system_prompt: "",
+            workers: chain,
+            routers: manifest.routers.clone(),
+            fetcher_path: opts.fetcher_path.clone(),
+            workdir: wt_path.clone(),
+            include_git_diff,
+            proxy_url: swarm_opts.proxy_url.clone(),
+            max_tokens: .None,
+            temperature: .None,
+        })
+
+        let task_diff = if use_git_worktree {
+            capture_worktree_diff(wt_path)
+        } else {
+            exec.git_diff.clone()
+        }
+
+        if !swarm_opts.keep_worktrees {
+            let _ = cleanup_worktree(project_dir, wt_path, branch, use_git_worktree)
+        }
+
+        for a in exec.attempts {
+            all_attempts.push(a.clone())
+        }
+
+        let t_status = if exec.succeeded { "completed" } else { "failed" }
+        if exec.succeeded {
+            succeeded_count += 1u64
+            winner_ids.push(exec.winner_worker.clone())
+        } else {
+            if exec.saw_rate_limit {
+                saw_rate_limit = true
+            }
+            last_err = exec.last_error_message.clone()
+        }
+
+        if !task_diff.trim().is_empty() {
+            diff_parts.push("=== Task ${idx} (${assigned}): ${subtask} ===\n${task_diff.trim()}")
+        }
+        if !exec.output.trim().is_empty() {
+            output_parts.push("=== Task ${idx} (${assigned}) [${t_status}] ===\n${exec.output.trim()}")
+        }
+
+        task_results.push(SwarmTaskResult {
+            index: idx,
+            task: subtask,
+            assigned_worker: assigned,
+            winner_worker: exec.winner_worker,
+            status: t_status,
+            worktree_path: wt_path,
+            branch,
+            attempts: exec.attempts,
+            timeline: exec.timeline,
+            git_diff: task_diff,
+            output: exec.output,
+        })
+    }
+
+    let cleaned_up = if !swarm_opts.keep_worktrees {
+        cleanup_swarm_root(project_dir, run_root, use_git_worktree)
+    } else {
+        false
+    }
+
+    let total_tasks = subtasks.len()
+    let overall_status = if succeeded_count == total_tasks {
+        "completed"
+    } else if succeeded_count > 0u64 {
+        "partial"
+    } else {
+        "failed"
+    }
+    let combined_diff = std.text.join(diff_parts, "\n\n")
+    let combined_output = std.text.join(output_parts, "\n\n")
+    let winner_summary = if winner_ids.is_empty() {
+        ""
+    } else {
+        std.text.join(winner_ids, ", ")
+    }
+
+    sweat.core.record_harness_run(
+        db_path,
+        sweat.core.HarnessRunRecord {
+            id: run_id.clone(),
+            prompt: "[swarm] $goal",
+            status: overall_status.clone(),
+            winner_worker: winner_summary,
+            attempts_json: std.json.encode(all_attempts),
+            git_diff: combined_diff.clone(),
+            output: combined_output,
+            created_at: created_at.clone(),
+        },
+    )?
+
+    if succeeded_count == 0u64 {
+        let msg = "all ${total_tasks} swarm subtask(s) failed: $last_err"
+        if saw_rate_limit {
+            fail .FetcherError {
+                code: "RATE_LIMITED",
+                message: msg,
+                http_status: 429u64,
+                retryable: true,
+            }
+        }
+        fail .FetcherError {
+            code: "SWARM_FAILED",
+            message: msg,
+            http_status: 0u64,
+            retryable: false,
+        }
+    }
+
+    SwarmRunResult {
+        run_id,
+        goal,
+        orchestrator,
+        isolation: effective_isolation,
+        status: overall_status,
+        keep_worktrees: swarm_opts.keep_worktrees,
+        dry_run: false,
+        cleaned_up,
+        tasks: task_results,
+        combined_diff,
+        created_at,
+    }
+}

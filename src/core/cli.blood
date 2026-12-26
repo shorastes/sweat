@@ -51,6 +51,7 @@ pub enum Command {
         host: str
         backend: str
         global_scope: bool
+        enable_image_tool: bool
     }
     HarnessHelp
     HarnessProbe {
@@ -62,6 +63,18 @@ pub enum Command {
         prompt: str
         worker_id: str
         profile: str
+        proxy_url: str
+    }
+    HarnessProxy {
+        port: u16
+        host: str
+    }
+    HarnessSwarm {
+        goal: str
+        tasks_raw: str
+        keep_worktrees: bool
+        dry_run: bool
+        proxy_url: str
     }
     HarnessProfiles
     HarnessForge {
@@ -205,10 +218,12 @@ COMMANDS:
   mcp inspect <server>/<tool> Inspect full description and JSON inputSchema of an MCP tool
   mcp call <server>/<tool>   Invoke an upstream MCP tool (pass JSON object via --args '<json>')
   serve [SERVE_OPTIONS]      Start the local multiplexed MCP gateway (stdio default, or --http :3334)
-  ui [UI_OPTIONS]            Launch the local Sweat Hub dark-mode Web UI (default :3333)
+  ui [UI_OPTIONS]            Launch the local Sweat Hub dark-mode Web UI + /v1 proxy (default :3333)
   run <prompt>               Shortcut for 'sweat harness run <prompt>'
   harness probe [router_id]  Probe router models at zero token cost (cache in SQLite router_models)
   harness run <prompt>       Run prompt across hybrid workers with Auto-Failover & git diff handoff
+  harness proxy [NET_OPTS]   Start standalone local OpenAI + Anthropic /v1 proxy (default :3333)
+  harness swarm <goal>       Run multi-worker Swarm with git worktree isolation & Auto-Failover
   harness profiles           List built-in templates and ~/.sweat/profiles/*.md profiles
   harness forge <name>       Generate an Instruction Forge profile in ~/.sweat/profiles/<name>.md
   harness runs [--limit N]   List recent Harness runs and failover timelines from SQLite
@@ -227,14 +242,19 @@ OPTIONS:
   --args <json>              JSON arguments object for 'mcp call' (default: '{}')
   --http                     Expose 'sweat serve' over HTTP (POST /mcp, GET /health)
   --backend <native|mcpfs>   MCP gateway backend for 'sweat serve' (default: native)
-  --port <port>              Port for 'sweat ui' (default: 3333) or 'sweat serve --http' (default: 3334)
-  --host <addr>              Bind address for 'sweat ui' or 'sweat serve --http' (default: 127.0.0.1)
+  --enable-image-tool        Expose native MCP 'generate_image' tool in 'sweat serve'
+  --port <port>              Port for 'sweat ui'/'harness proxy' (3333) or 'serve --http' (3334)
+  --host <addr>              Bind address for 'sweat ui', 'harness proxy', or 'serve --http' (127.0.0.1)
   --ui-dir <dir>             Static UI assets directory for 'sweat ui' (default: auto)
   --no-open                  Do not attempt to auto-open a browser for 'sweat ui'
   --url <url>                Ad-hoc router base URL for 'harness probe'
   --api-key-env <ENV>        API key env var name for 'harness probe'
   --worker <id>              Target a specific worker ID for 'harness run' / 'run'
   --profile <name>           Apply a Harness profile for 'harness run' / 'run'
+  --proxy-url <url>          Inject OPENAI_BASE_URL & ANTHROPIC_BASE_URL into cli-bridge workers
+  --tasks <t1;;t2>           Explicit ';;'-separated subtasks for 'harness swarm'
+  --keep-worktrees           Keep temporary Swarm git worktrees/branches after completion
+  --dry-run                  Plan Swarm task assignments and worktree paths without executing
   --area <area>              Target specialization area for 'harness forge'
   --description <desc>       Custom description for 'harness forge'
   --limit <N>                Maximum runs to list for 'harness runs' (default: 20)
@@ -263,6 +283,7 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
     let saw_ui_only_flag = false
     let serve_http = false
     let serve_backend = "native"
+    let serve_enable_image_tool = false
     let saw_serve_only_flag = false
     let mcp_refresh = false
     let mcp_args = "{}"
@@ -275,6 +296,12 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
     let saw_harness_worker = false
     let harness_profile = ""
     let saw_harness_profile = false
+    let harness_proxy_url = ""
+    let saw_harness_proxy_url = false
+    let harness_tasks = ""
+    let saw_harness_tasks = false
+    let harness_keep_worktrees = false
+    let harness_dry_run = false
     let harness_area = ""
     let saw_harness_area = false
     let harness_description = ""
@@ -406,6 +433,12 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
             i += 1
             continue
         }
+        if arg == "--enable-image-tool" {
+            serve_enable_image_tool = true
+            saw_serve_only_flag = true
+            i += 1
+            continue
+        }
         if arg == "--backend" {
             if i + 1 >= args.len() {
                 fail .InvalidArgs { message: "--backend requires 'native' or 'mcpfs'" }
@@ -466,6 +499,37 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
             harness_profile = args[i + 1].trim()
             saw_harness_profile = true
             i += 2
+            continue
+        }
+        if arg == "--proxy-url" {
+            if i + 1 >= args.len() {
+                fail .InvalidArgs { message: "--proxy-url requires a URL (e.g. http://127.0.0.1:3333/v1)" }
+            }
+            harness_proxy_url = args[i + 1].trim()
+            if harness_proxy_url.is_empty() {
+                fail .InvalidArgs { message: "--proxy-url cannot be empty" }
+            }
+            saw_harness_proxy_url = true
+            i += 2
+            continue
+        }
+        if arg == "--tasks" {
+            if i + 1 >= args.len() {
+                fail .InvalidArgs { message: "--tasks requires a ';;'-delimited task list" }
+            }
+            harness_tasks = args[i + 1].clone()
+            saw_harness_tasks = true
+            i += 2
+            continue
+        }
+        if arg == "--keep-worktrees" {
+            harness_keep_worktrees = true
+            i += 1
+            continue
+        }
+        if arg == "--dry-run" {
+            harness_dry_run = true
+            i += 1
             continue
         }
         if arg == "--area" {
@@ -541,14 +605,15 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
     let saw_net_flag = port_explicit || host_explicit
     let saw_probe_flag = saw_harness_url || saw_harness_api_key_env
     let saw_run_flag = saw_harness_worker || saw_harness_profile
+    let saw_swarm_flag = saw_harness_tasks || harness_keep_worktrees || harness_dry_run
     let saw_forge_flag = saw_harness_area || saw_harness_description
-    let saw_any_harness_flag = saw_probe_flag || saw_run_flag || saw_forge_flag || saw_harness_limit
+    let saw_any_harness_flag = saw_probe_flag || saw_run_flag || saw_harness_proxy_url || saw_swarm_flag || saw_forge_flag || saw_harness_limit
     if positionals.is_empty() {
         if saw_ui_only_flag || saw_net_flag {
-            fail .InvalidArgs { message: "UI/server options (--port/--host/--ui-dir/--no-open) require 'ui' or 'serve'" }
+            fail .InvalidArgs { message: "UI/server options (--port/--host/--ui-dir/--no-open) require 'ui', 'serve', or 'harness proxy'" }
         }
         if saw_serve_only_flag {
-            fail .InvalidArgs { message: "gateway options (--http/--backend) require the 'serve' subcommand" }
+            fail .InvalidArgs { message: "gateway options (--http/--backend/--enable-image-tool) require the 'serve' subcommand" }
         }
         if mcp_refresh || saw_mcp_args {
             fail .InvalidArgs { message: "MCP options (--refresh/--args) require the 'mcp' subcommand" }
@@ -571,7 +636,7 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
             fail .InvalidArgs { message: "'sweat ui' takes no positional arguments" }
         }
         if saw_serve_only_flag || mcp_refresh || saw_mcp_args || global_flag || saw_any_harness_flag {
-            fail .InvalidArgs { message: "'sweat ui' does not accept --http/--backend/--refresh/--args/--global or harness flags" }
+            fail .InvalidArgs { message: "'sweat ui' does not accept --http/--backend/--enable-image-tool/--refresh/--args/--global or harness flags" }
         }
         return ParsedCli {
             opts,
@@ -599,14 +664,19 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
                 host: ui_host,
                 backend: serve_backend,
                 global_scope: global_flag,
+                enable_image_tool: serve_enable_image_tool,
             },
         }
     }
-    if saw_ui_only_flag || saw_net_flag {
-        fail .InvalidArgs { message: "UI/server options (--port/--host/--ui-dir/--no-open) are only valid with 'sweat ui' or 'sweat serve'" }
+    if saw_ui_only_flag {
+        fail .InvalidArgs { message: "UI options (--ui-dir/--no-open) are only valid with 'sweat ui'" }
+    }
+    let is_harness_proxy = sub == "harness" && positionals.len() >= 2 && positionals[1] == "proxy"
+    if saw_net_flag && !is_harness_proxy {
+        fail .InvalidArgs { message: "server options (--port/--host) are only valid with 'sweat ui', 'sweat serve', or 'sweat harness proxy'" }
     }
     if saw_serve_only_flag {
-        fail .InvalidArgs { message: "gateway options (--http/--backend) are only valid with 'sweat serve'" }
+        fail .InvalidArgs { message: "gateway options (--http/--backend/--enable-image-tool) are only valid with 'sweat serve'" }
     }
     if sub == "mcp" {
         if saw_any_harness_flag {
@@ -678,11 +748,11 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
         return ParsedCli { opts, cmd: .Version }
     }
     if sub == "run" {
-        if global_flag || saw_probe_flag || saw_forge_flag || saw_harness_limit {
-            fail .InvalidArgs { message: "'sweat run' only accepts --worker and --profile options" }
+        if global_flag || saw_probe_flag || saw_swarm_flag || saw_forge_flag || saw_harness_limit {
+            fail .InvalidArgs { message: "'sweat run' only accepts --worker, --profile, and --proxy-url options" }
         }
         if positionals.len() < 2 {
-            fail .InvalidArgs { message: "usage: sweat run <prompt> [--worker <id>] [--profile <name>]" }
+            fail .InvalidArgs { message: "usage: sweat run <prompt> [--worker <id>] [--profile <name>] [--proxy-url <url>]" }
         }
         let prompt = std.text.join(positionals.slice(1, positionals.len()), " ")
         return ParsedCli {
@@ -691,6 +761,7 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
                 prompt,
                 worker_id: harness_worker,
                 profile: harness_profile,
+                proxy_url: harness_proxy_url,
             },
         }
     }
@@ -706,7 +777,7 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
         }
         let hsub = positionals[1].clone()
         if hsub == "probe" {
-            if saw_run_flag || saw_forge_flag || saw_harness_limit {
+            if saw_run_flag || saw_harness_proxy_url || saw_swarm_flag || saw_forge_flag || saw_harness_limit {
                 fail .InvalidArgs { message: "'sweat harness probe' only accepts --url and --api-key-env" }
             }
             if positionals.len() > 3 {
@@ -723,11 +794,11 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
             }
         }
         if hsub == "run" {
-            if saw_probe_flag || saw_forge_flag || saw_harness_limit {
-                fail .InvalidArgs { message: "'sweat harness run' only accepts --worker and --profile" }
+            if saw_probe_flag || saw_swarm_flag || saw_forge_flag || saw_harness_limit {
+                fail .InvalidArgs { message: "'sweat harness run' only accepts --worker, --profile, and --proxy-url" }
             }
             if positionals.len() < 3 {
-                fail .InvalidArgs { message: "usage: sweat harness run <prompt> [--worker <id>] [--profile <name>]" }
+                fail .InvalidArgs { message: "usage: sweat harness run <prompt> [--worker <id>] [--profile <name>] [--proxy-url <url>]" }
             }
             let prompt = std.text.join(positionals.slice(2, positionals.len()), " ")
             return ParsedCli {
@@ -736,6 +807,42 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
                     prompt,
                     worker_id: harness_worker,
                     profile: harness_profile,
+                    proxy_url: harness_proxy_url,
+                },
+            }
+        }
+        if hsub == "proxy" {
+            if saw_any_harness_flag {
+                fail .InvalidArgs { message: "'sweat harness proxy' only accepts --port and --host" }
+            }
+            if positionals.len() > 2 {
+                fail .InvalidArgs { message: "'sweat harness proxy' takes no positional arguments" }
+            }
+            let proxy_port = if port_explicit { ui_port } else { sweat.harness.DEFAULT_PROXY_PORT }
+            return ParsedCli {
+                opts,
+                cmd: .HarnessProxy {
+                    port: proxy_port,
+                    host: ui_host,
+                },
+            }
+        }
+        if hsub == "swarm" {
+            if saw_probe_flag || saw_run_flag || saw_forge_flag || saw_harness_limit {
+                fail .InvalidArgs { message: "'sweat harness swarm' only accepts --tasks, --keep-worktrees, --dry-run, and --proxy-url" }
+            }
+            if positionals.len() < 3 {
+                fail .InvalidArgs { message: "usage: sweat harness swarm <goal> [--tasks \"t1;;t2\"] [--keep-worktrees] [--dry-run]" }
+            }
+            let goal = std.text.join(positionals.slice(2, positionals.len()), " ")
+            return ParsedCli {
+                opts,
+                cmd: .HarnessSwarm {
+                    goal,
+                    tasks_raw: harness_tasks,
+                    keep_worktrees: harness_keep_worktrees,
+                    dry_run: harness_dry_run,
+                    proxy_url: harness_proxy_url,
                 },
             }
         }
@@ -749,7 +856,7 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
             return ParsedCli { opts, cmd: .HarnessProfiles }
         }
         if hsub == "forge" {
-            if saw_probe_flag || saw_run_flag || saw_harness_limit {
+            if saw_probe_flag || saw_run_flag || saw_harness_proxy_url || saw_swarm_flag || saw_harness_limit {
                 fail .InvalidArgs { message: "'sweat harness forge' only accepts --area and --description" }
             }
             if positionals.len() != 3 {
@@ -765,7 +872,7 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
             }
         }
         if hsub == "runs" {
-            if saw_probe_flag || saw_run_flag || saw_forge_flag {
+            if saw_probe_flag || saw_run_flag || saw_harness_proxy_url || saw_swarm_flag || saw_forge_flag {
                 fail .InvalidArgs { message: "'sweat harness runs' only accepts --limit <N>" }
             }
             if positionals.len() > 3 {
@@ -778,7 +885,7 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
             }
         }
         fail .InvalidArgs {
-            message: "unknown 'harness' subcommand '$hsub' (expected: probe, run, profiles, forge, runs, help)",
+            message: "unknown 'harness' subcommand '$hsub' (expected: probe, run, proxy, swarm, profiles, forge, runs, help)",
         }
     }
     if saw_any_harness_flag {
@@ -1727,6 +1834,28 @@ priv fn cmd_harness_run(
     }
 }
 
+priv fn cmd_harness_swarm(
+    opts: GlobalOpts,
+    swarm_opts: sweat.harness.SwarmRunOpts,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { CoreError } {
+    let res = sweat.harness.run_swarm(opts, swarm_opts)?
+    if opts.json {
+        write_json_envelope("harness swarm", std.json.encode(res))?
+        return
+    }
+    write_stdout("Swarm ${res.run_id} [${res.status}] isolation=${res.isolation} tasks=${res.tasks.len()}\n")?
+    for t in res.tasks {
+        let win = if t.winner_worker.is_empty() { t.assigned_worker } else { t.winner_worker }
+        write_stdout("  [${t.index}] (${t.status}) worker=$win — ${t.task}\n")?
+        if !t.worktree_path.is_empty() && (res.keep_worktrees || res.dry_run) {
+            write_stdout("      worktree: ${t.worktree_path}\n")?
+        }
+        if !t.output.trim().is_empty() {
+            write_stdout("      output:   ${t.output.trim()}\n")?
+        }
+    }
+}
+
 priv fn cmd_harness_profiles(opts: GlobalOpts) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { CoreError } {
     let home = resolve_home_dir(opts)?
     let out = sweat.harness.list_profiles(home)?
@@ -1831,7 +1960,7 @@ priv fn dispatch(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Proces
         .McpSearch { query, refresh, global_scope } => cmd_mcp_search(opts, query, refresh, global_scope)?,
         .McpInspect { spec, refresh, global_scope } => cmd_mcp_inspect(opts, spec, refresh, global_scope)?,
         .McpCall { spec, args_json, global_scope } => cmd_mcp_call(opts, spec, args_json, global_scope)?,
-        .Serve { http_mode, port, host, backend, global_scope } => {
+        .Serve { http_mode, port, host, backend, global_scope, enable_image_tool } => {
             sweat.mcp.run_serve(
                 opts,
                 sweat.mcp.ServeOpts {
@@ -1840,6 +1969,7 @@ priv fn dispatch(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Proces
                     host,
                     backend,
                     global_scope,
+                    enable_image_tool,
                 },
             )?
         },
@@ -1854,13 +1984,29 @@ priv fn dispatch(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Proces
                 },
             )?
         },
-        .HarnessRun { prompt, worker_id, profile } => {
+        .HarnessRun { prompt, worker_id, profile, proxy_url } => {
             cmd_harness_run(
                 opts,
                 sweat.harness.HarnessRunOpts {
                     prompt,
                     worker_id,
                     profile,
+                    proxy_url,
+                },
+            )?
+        },
+        .HarnessProxy { port, host } => {
+            sweat.harness.serve_proxy(opts, host, port)?
+        },
+        .HarnessSwarm { goal, tasks_raw, keep_worktrees, dry_run, proxy_url } => {
+            cmd_harness_swarm(
+                opts,
+                sweat.harness.SwarmRunOpts {
+                    goal,
+                    tasks_raw,
+                    keep_worktrees,
+                    dry_run,
+                    proxy_url,
                 },
             )?
         },

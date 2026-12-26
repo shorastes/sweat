@@ -1,5 +1,13 @@
 namespace sweat.harness
 
+priv fn proxy_response_text(resp: http.Response) -> str fails { std.Malformed } {
+    match resp.body {
+        .Text(s) => s.clone(),
+        .Bytes(v) => std.text.from_utf8_slice(v.view_of())?,
+        _ => "",
+    }
+}
+
 priv fn run_cmd_ok(program: str, args: Vec<str>, cwd: str) needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command(program)
     cmd.args = args.clone()
@@ -469,6 +477,7 @@ test "harness cli parsing for probe run profiles forge runs and shortcut" {
         prompt: "fix tests",
         worker_id: "claude-sub",
         profile: "blood-sqlite",
+        proxy_url: "",
     }
 
     let p_shortcut = sweat.core.parse_cli(["--json", "--yes", "--no-tty", "run", "build feature", "--profile", "backend"])?
@@ -476,6 +485,7 @@ test "harness cli parsing for probe run profiles forge runs and shortcut" {
         prompt: "build feature",
         worker_id: "",
         profile: "backend",
+        proxy_url: "",
     }
     assert p_shortcut.opts.json
     assert p_shortcut.opts.yes
@@ -819,5 +829,430 @@ elif op == "chat_completion":
             "http://localhost:11434",
         ]) == 0u8
         assert sweat.core.list_router_models(db_path, "ad-hoc")?.len() == 2u64
+    }
+}
+
+test "fetcher generate_image decoding and cli parsing for proxy swarm and proxy-url" {
+    let ok_img_json = """
+{"protocol":1,"ok":true,"op":"generate_image","data":{"provider":"gemini","model":"imagen-3.0-generate-002","output_path":"assets/images/out.png","mime_type":"image/png","bytes":2048,"sha256":"abcd"},"error":null}
+"""
+    let img = sweat.core.decode_generate_image_response(ok_img_json)?
+    assert img.provider == "gemini"
+    assert img.model == "imagen-3.0-generate-002"
+    assert img.mime_type == "image/png"
+    assert img.bytes == 2048u64
+
+    let err_img = try sweat.core.decode_generate_image_response(
+        "{\"protocol\":1,\"ok\":false,\"op\":\"generate_image\",\"data\":null,\"error\":{\"code\":\"RATE_LIMITED\",\"message\":\"HTTP 429\",\"http_status\":429,\"retryable\":true}}",
+    )
+    assert err_img is .Err(sweat.core.CoreError.FetcherError { code: "RATE_LIMITED", http_status: 429u64, .. })
+
+    let p_proxy = sweat.core.parse_cli(["harness", "proxy", "--port", "4010", "--host", "127.0.0.1"])?
+    assert p_proxy.cmd == .HarnessProxy { port: 4010u16, host: "127.0.0.1" }
+
+    let p_proxy_def = sweat.core.parse_cli(["harness", "proxy"])?
+    assert p_proxy_def.cmd == .HarnessProxy { port: 3333u16, host: "127.0.0.1" }
+
+    let p_swarm = sweat.core.parse_cli([
+        "harness",
+        "swarm",
+        "Build",
+        "API",
+        "--tasks",
+        "task1;;task2",
+        "--keep-worktrees",
+        "--dry-run",
+        "--proxy-url",
+        "http://127.0.0.1:3333/v1",
+    ])?
+    assert p_swarm.cmd == .HarnessSwarm {
+        goal: "Build API",
+        tasks_raw: "task1;;task2",
+        keep_worktrees: true,
+        dry_run: true,
+        proxy_url: "http://127.0.0.1:3333/v1",
+    }
+
+    let p_run_proxy = sweat.core.parse_cli([
+        "run",
+        "inspect",
+        "--proxy-url",
+        "http://127.0.0.1:3333/v1",
+    ])?
+    assert p_run_proxy.cmd == .HarnessRun {
+        prompt: "inspect",
+        worker_id: "",
+        profile: "",
+        proxy_url: "http://127.0.0.1:3333/v1",
+    }
+
+    assert (try sweat.core.parse_cli(["list", "--tasks", "a;;b"])).is_err()
+    assert (try sweat.core.parse_cli(["harness", "probe", "--dry-run"])).is_err()
+}
+
+test "harness proxy v1 models openai chat anthropic messages dynamic context and proxy-url env injection" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-harness-proxy-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let home = std.path.join(root, "home")
+        let proj = std.path.join(root, "proj")
+        std.sys.Fs.make_dir_all(proj)?
+        let db_path = sweat.core.ensure_home_layout(home)?
+
+        // Seed cached router_models and registry_entries for /v1/models and Dynamic Context Injection
+        sweat.core.replace_router_models(
+            db_path,
+            "openrouter",
+            [
+                sweat.core.CachedRouterModel {
+                    router_id: "openrouter",
+                    model_id: "deepseek/deepseek-chat",
+                    provider_format: "openai",
+                    endpoint_used: "https://router.test/v1/models",
+                    probed_at: "2026-12-26T00:00:00Z",
+                },
+            ],
+        )?
+        sweat.core.replace_registry_entries(
+            db_path,
+            [
+                sweat.core.RegistryEntry {
+                    id: "sqlite-optimizer",
+                    kind: "skill",
+                    name: "SQLite Query Optimizer",
+                    description: "Use WAL mode and parameterized bsqlite statements for fast transactions",
+                    source: "github:acme/sqlite-opt",
+                    tags: ["sqlite", "bsqlite", "performance"],
+                },
+            ],
+            "2026-12-26T00:00:00Z",
+        )?
+
+        // Install local enabled skill file so Dynamic Context includes its snippet
+        let skill_dir = sweat.core.package_install_dir(std.path.join(home, "packages"), "blood", "dev")
+        std.sys.Fs.make_dir_all(skill_dir)?
+        std.sys.write_text(std.path.join(skill_dir, "SKILL.md"), "Always verify Blood stdlib with blood show.")?
+
+        // Primary worker fails with 429; fallback worker echoes received prompt & proxy env vars
+        let fail_sh = std.path.join(root, "fail_w.sh")
+        std.sys.write_text(fail_sh, "#!/bin/sh\necho 'HTTP 429 rate limit' >&2\nexit 1\n")?
+
+        let capture_file = std.path.join(root, "proxy_received.txt")
+        let env_capture = std.path.join(root, "proxy_env.txt")
+        let ok_sh = std.path.join(root, "ok_w.sh")
+        std.sys.write_text(
+            ok_sh,
+            "#!/bin/sh\nprintf '%s' \"$1\" > '$capture_file'\nprintf 'OPENAI=%s|ANTHROPIC=%s' \"$$OPENAI_BASE_URL\" \"$$ANTHROPIC_BASE_URL\" > '$env_capture'\necho 'PROXY_REPLY_OK'\nexit 0\n",
+        )?
+
+        let manifest_path = std.path.join(proj, "sweat.yaml")
+        let manifest = sweat.types.Manifest {
+            version: 1,
+            registry_url: sweat.core.DEFAULT_REGISTRY_URL,
+            instructions: [],
+            skills: [
+                sweat.types.PackageItem {
+                    id: "blood",
+                    kind: "skill",
+                    source: "github:anomalyco/blood@dev/skills/blood",
+                    git_ref: "dev",
+                    path: "skills/blood",
+                    entrypoint: "SKILL.md",
+                    enabled: true,
+                    description: "Official Blood programming skill",
+                },
+            ],
+            plugins: [],
+            mcp_servers: [],
+            workers: [
+                sweat.types.WorkerConfig {
+                    id: "primary-limit",
+                    worker_type: "cli-bridge",
+                    model: "claude-sonnet-4",
+                    command: "sh",
+                    args: [fail_sh.clone(), "{prompt}"],
+                },
+                sweat.types.WorkerConfig {
+                    id: "local-worker",
+                    worker_type: "cli-bridge",
+                    model: "qwen2.5-coder",
+                    command: "sh",
+                    args: [ok_sh.clone(), "{prompt}"],
+                },
+            ],
+            routing: .Some(sweat.types.RoutingConfig {
+                default_chain: ["primary-limit", "local-worker"],
+                include_git_diff: false,
+                max_retries: 1u64,
+            }),
+        }
+        sweat.core.write_manifest_file(manifest_path, manifest)?
+
+        let opts = sweat.core.GlobalOpts {
+            manifest_path: manifest_path.clone(),
+            home_dir: home.clone(),
+            fetcher_path: "",
+        }
+
+        // 1. Verify --proxy-url injects OPENAI_BASE_URL & ANTHROPIC_BASE_URL into cli-bridge child process
+        let env_run = run_harness(
+            opts,
+            HarnessRunOpts {
+                prompt: "check proxy env",
+                worker_id: "local-worker",
+                profile: "",
+                proxy_url: "http://127.0.0.1:3333/v1",
+            },
+        )?
+        assert env_run.status == "completed"
+        let env_recorded = std.sys.Fs.read_text(env_capture)?
+        assert env_recorded == "OPENAI=http://127.0.0.1:3333/v1|ANTHROPIC=http://127.0.0.1:3333/v1"
+
+        // 2. Verify Dynamic Context Injection directly
+        let dyn_ctx = build_dynamic_context(opts, manifest, "Optimize Blood sqlite query performance")
+        assert dyn_ctx.contains("[SWEAT DYNAMIC CONTEXT]")
+        assert dyn_ctx.contains("[skill:blood]")
+        assert dyn_ctx.contains("blood show")
+        assert dyn_ctx.contains("sqlite-optimizer")
+
+        // 3. Exercise SweatProxyApp endpoints via http.call
+        provide { SweatProxyApp(opts) } {
+            // GET /v1/models
+            let r_models = http.call(.Get, "/v1/models")
+            assert r_models.status == 200u16
+            let models = std.json.decode<OpenAiModelsList>(proxy_response_text(r_models)?)?
+            assert models.object == "list"
+            let saw_worker = false
+            let saw_probed = false
+            for m_item in models.data {
+                assert m_item.object == "model"
+                assert m_item.owned_by == "sweat"
+                if m_item.id == "local-worker" { saw_worker = true }
+                if m_item.id == "deepseek/deepseek-chat" { saw_probed = true }
+            }
+            assert saw_worker
+            assert saw_probed
+
+            // POST /v1/chat/completions (OpenAI format + Dynamic Context + Auto-Failover)
+            let oai_req = """
+{"model":"primary-limit","messages":[{"role":"system","content":"Be concise."},{"role":"user","content":"Help with Blood sqlite queries"}]}
+"""
+            let r_oai = http.call(.Post, "/v1/chat/completions", "Content-Type: application/json", oai_req)
+            assert r_oai.status == 200u16
+            let oai_resp = std.json.decode<OpenAiChatCompletionResponse>(proxy_response_text(r_oai)?)?
+            assert oai_resp.id.starts_with("chatcmpl-")
+            assert oai_resp.object == "chat.completion"
+            assert oai_resp.model == "qwen2.5-coder"
+            assert oai_resp.choices.len() == 1u64
+            assert oai_resp.choices[0].message.role == "assistant"
+            assert oai_resp.choices[0].message.content.contains("PROXY_REPLY_OK")
+            assert oai_resp.choices[0].finish_reason == "stop"
+            assert oai_resp.usage.prompt_tokens > 0u64
+            assert oai_resp.usage.completion_tokens > 0u64
+            assert oai_resp.usage.total_tokens == oai_resp.usage.prompt_tokens + oai_resp.usage.completion_tokens
+
+            let rec_oai = std.sys.Fs.read_text(capture_file)?
+            assert rec_oai.contains("[SWEAT DYNAMIC CONTEXT]")
+            assert rec_oai.contains("sqlite-optimizer")
+            assert rec_oai.contains("[SWEAT HARNESS HANDOFF]")
+
+            // POST /v1/messages (Anthropic Messages API -> translated + Dynamic Context + Failover)
+            let anth_req = """
+{"model":"claude-sonnet-4","max_tokens":256,"system":"You are a Blood assistant.","messages":[{"role":"user","content":[{"type":"text","text":"Explain Blood sqlite transactions"}]}]}
+"""
+            let r_anth = http.call(.Post, "/v1/messages", "Content-Type: application/json", anth_req)
+            assert r_anth.status == 200u16
+            let anth_resp = std.json.decode<AnthropicMessageResponse>(proxy_response_text(r_anth)?)?
+            assert anth_resp.id.starts_with("msg_")
+            assert anth_resp.msg_type == "message"
+            assert anth_resp.role == "assistant"
+            assert anth_resp.model == "qwen2.5-coder"
+            assert anth_resp.stop_reason == "end_turn"
+            assert anth_resp.content.len() == 1u64
+            assert anth_resp.content[0].block_type == "text"
+            assert anth_resp.content[0].text.contains("PROXY_REPLY_OK")
+            assert anth_resp.usage.input_tokens > 0u64
+            assert anth_resp.usage.output_tokens > 0u64
+
+            let rec_anth = std.sys.Fs.read_text(capture_file)?
+            assert rec_anth.contains("You are a Blood assistant.")
+            assert rec_anth.contains("[SWEAT DYNAMIC CONTEXT]")
+            assert rec_anth.contains("[skill:blood]")
+        }
+
+        // Verify both proxy calls were recorded in SQLite harness_runs
+        let recorded_runs = sweat.core.list_harness_runs(db_path, 10)?
+        assert recorded_runs.len() >= 3u64
+    }
+}
+
+test "harness swarm git worktree isolation failover diff capture and cleanup" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-harness-swarm-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let home = std.path.join(root, "home")
+        let proj = std.path.join(root, "proj")
+        std.sys.Fs.make_dir_all(proj)?
+
+        // Real git repo with initial commit
+        run_cmd_ok("git", ["init"], proj)?
+        run_cmd_ok("git", ["config", "user.email", "swarm@sweat.local"], proj)?
+        run_cmd_ok("git", ["config", "user.name", "Sweat Swarm"], proj)?
+        let base_file = std.path.join(proj, "base.txt")
+        std.sys.write_text(base_file, "initial-line\n")?
+        run_cmd_ok("git", ["add", "base.txt"], proj)?
+        run_cmd_ok("git", ["commit", "-m", "init"], proj)?
+
+        // Worker alpha edits base.txt inside its isolated worktree
+        let alpha_sh = std.path.join(root, "alpha.sh")
+        std.sys.write_text(
+            alpha_sh,
+            "#!/bin/sh\necho 'alpha-worktree-edit' >> base.txt\necho \"ALPHA_DONE pwd=$(pwd) task=$1\"\nexit 0\n",
+        )?
+
+        // Worker beta hits 429 rate limit to test failover inside worktree
+        let beta_fail_sh = std.path.join(root, "beta_fail.sh")
+        std.sys.write_text(
+            beta_fail_sh,
+            "#!/bin/sh\necho 'HTTP 429 rate limit' >&2\nexit 1\n",
+        )?
+
+        // Fallback worker succeeds inside beta's isolated worktree and adds a new file
+        let fb_sh = std.path.join(root, "fallback.sh")
+        std.sys.write_text(
+            fb_sh,
+            "#!/bin/sh\necho 'beta-fallback-edit' >> base.txt\necho 'created-by-fallback' > extra.txt\necho \"FALLBACK_DONE pwd=$(pwd)\"\nexit 0\n",
+        )?
+
+        let manifest_path = std.path.join(proj, "sweat.yaml")
+        let manifest = sweat.types.Manifest {
+            version: 1,
+            registry_url: sweat.core.DEFAULT_REGISTRY_URL,
+            instructions: [],
+            skills: [],
+            plugins: [],
+            mcp_servers: [],
+            workers: [
+                sweat.types.WorkerConfig {
+                    id: "w-alpha",
+                    worker_type: "cli-bridge",
+                    command: "sh",
+                    args: [alpha_sh.clone(), "{prompt}"],
+                },
+                sweat.types.WorkerConfig {
+                    id: "w-beta",
+                    worker_type: "cli-bridge",
+                    command: "sh",
+                    args: [beta_fail_sh.clone(), "{prompt}"],
+                },
+                sweat.types.WorkerConfig {
+                    id: "w-fallback",
+                    worker_type: "cli-bridge",
+                    command: "sh",
+                    args: [fb_sh.clone(), "{prompt}"],
+                },
+            ],
+            swarm: .Some(sweat.types.SwarmConfig {
+                orchestrator: "",
+                isolation: "git-worktree",
+                workers: ["w-alpha", "w-beta"],
+            }),
+            routing: .Some(sweat.types.RoutingConfig {
+                default_chain: ["w-fallback"],
+                include_git_diff: true,
+                max_retries: 1u64,
+            }),
+        }
+        sweat.core.write_manifest_file(manifest_path, manifest)?
+
+        let opts = sweat.core.GlobalOpts {
+            manifest_path: manifest_path.clone(),
+            home_dir: home.clone(),
+            fetcher_path: "",
+        }
+
+        // 1. --dry-run plans tasks & worktrees without creating them on disk
+        let dry = run_swarm(
+            opts,
+            SwarmRunOpts {
+                goal: "Ship multi-worker feature",
+                tasks_raw: "Build alpha;;Build beta",
+                keep_worktrees: false,
+                dry_run: true,
+                proxy_url: "",
+            },
+        )?
+        assert dry.status == "dry_run"
+        assert dry.isolation == "git-worktree"
+        assert dry.tasks.len() == 2u64
+        assert dry.tasks[0].branch.starts_with("sweat-swarm/")
+        assert !std.sys.Fs.exists(std.path.join(proj, ".sweat-worktrees"))?
+
+        // 2. Full git worktree execution with failover, diff capture, SQLite persistence, and cleanup
+        let res = run_swarm(
+            opts,
+            SwarmRunOpts {
+                goal: "Ship multi-worker feature",
+                tasks_raw: "Build alpha;;Build beta",
+                keep_worktrees: false,
+                dry_run: false,
+                proxy_url: "",
+            },
+        )?
+        assert res.status == "completed"
+        assert res.isolation == "git-worktree"
+        assert res.cleaned_up
+        assert res.tasks.len() == 2u64
+
+        assert res.tasks[0].assigned_worker == "w-alpha"
+        assert res.tasks[0].winner_worker == "w-alpha"
+        assert res.tasks[0].output.contains(".sweat-worktrees")
+        assert res.tasks[0].git_diff.contains("alpha-worktree-edit")
+
+        assert res.tasks[1].assigned_worker == "w-beta"
+        assert res.tasks[1].winner_worker == "w-fallback"
+        assert res.tasks[1].timeline == "w-beta [rate_limited] -> w-fallback [completed]"
+        assert res.tasks[1].output.contains(".sweat-worktrees")
+        assert res.tasks[1].git_diff.contains("beta-fallback-edit")
+        assert res.tasks[1].git_diff.contains("extra.txt")
+        assert res.combined_diff.contains("alpha-worktree-edit")
+        assert res.combined_diff.contains("beta-fallback-edit")
+
+        // Verify temporary worktrees and branches were completely cleaned up
+        assert !std.sys.Fs.exists(std.path.join(proj, ".sweat-worktrees"))?
+        let br_cmd = std.sys.command("git")
+        br_cmd.args = ["branch", "--list", "sweat-swarm/*"]
+        br_cmd.cwd = proj.clone()
+        let br_out = std.sys.Process.run_status(br_cmd)?
+        assert br_out.stdout.trim().is_empty()
+
+        // Verify main repo working tree stayed completely untouched
+        assert std.sys.Fs.read_text(base_file)? == "initial-line\n"
+        assert !std.sys.Fs.exists(std.path.join(proj, "extra.txt"))?
+
+        // Verify SQLite harness_runs recorded the swarm run
+        let db_path = std.path.join(home, "index.db")
+        let .Some(stored) = sweat.core.get_harness_run(db_path, res.run_id)? else { assert false }
+        assert stored.status == "completed"
+        assert stored.git_diff.contains("alpha-worktree-edit")
+        assert stored.git_diff.contains("beta-fallback-edit")
+
+        // 3. CLI end-to-end `sweat harness swarm --json`
+        assert sweat.core.run_cli([
+            "--home",
+            home.clone(),
+            "--manifest",
+            manifest_path.clone(),
+            "--json",
+            "harness",
+            "swarm",
+            "CLI swarm check",
+            "--tasks",
+            "part one",
+        ]) == 0u8
     }
 }

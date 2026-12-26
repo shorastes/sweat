@@ -1,0 +1,1021 @@
+namespace sweat.harness
+
+pub const DEFAULT_PROXY_PORT: u16 = 3333u16
+
+priv const ROUTE_PROXY_HEALTH: u32 = 1u32
+priv const ROUTE_PROXY_V1_MODELS: u32 = 2u32
+priv const ROUTE_PROXY_V1_CHAT: u32 = 3u32
+priv const ROUTE_PROXY_V1_MESSAGES: u32 = 4u32
+
+priv const MAX_DYNAMIC_SNIPPET_BYTES: u64 = 240u64
+priv const MAX_DYNAMIC_CONTEXT_BYTES: u64 = 1600u64
+
+/// OpenAI `/v1/models` single model descriptor.
+@derive(std.Json, Eq, Show)
+pub struct OpenAiModelEntry {
+    pub id: str
+    pub object: str
+    pub owned_by: str
+}
+
+/// OpenAI `/v1/models` list envelope.
+@derive(std.Json, Eq, Show)
+pub struct OpenAiModelsList {
+    pub object: str
+    pub data: Vec<OpenAiModelEntry>
+}
+
+/// OpenAI `/v1/chat/completions` assistant message payload.
+@derive(std.Json, Eq, Show)
+pub struct OpenAiChatMessage {
+    pub role: str
+    pub content: str
+}
+
+/// OpenAI `/v1/chat/completions` choice entry.
+@derive(std.Json, Eq, Show)
+pub struct OpenAiChatChoice {
+    pub index: u64
+    pub message: OpenAiChatMessage
+    pub finish_reason: str
+}
+
+/// OpenAI token usage object.
+@derive(std.Json, Eq, Show, Copy)
+pub struct OpenAiUsage {
+    pub prompt_tokens: u64
+    pub completion_tokens: u64
+    pub total_tokens: u64
+}
+
+/// OpenAI `/v1/chat/completions` response payload.
+@derive(std.Json, Eq, Show)
+pub struct OpenAiChatCompletionResponse {
+    pub id: str
+    pub object: str
+    pub created: u64
+    pub model: str
+    pub choices: Vec<OpenAiChatChoice>
+    pub usage: OpenAiUsage
+}
+
+/// Anthropic `/v1/messages` content block.
+@derive(std.Json, Eq, Show)
+pub struct AnthropicContentBlock {
+    @std.Json(rename: "type")
+    pub block_type: str
+    pub text: str
+}
+
+/// Anthropic `/v1/messages` usage object.
+@derive(std.Json, Eq, Show, Copy)
+pub struct AnthropicUsage {
+    pub input_tokens: u64
+    pub output_tokens: u64
+}
+
+/// Anthropic `/v1/messages` response payload.
+@derive(std.Json, Eq, Show)
+pub struct AnthropicMessageResponse {
+    pub id: str
+    @std.Json(rename: "type")
+    pub msg_type: str
+    pub role: str
+    pub model: str
+    pub content: Vec<AnthropicContentBlock>
+    pub stop_reason: str
+    pub usage: AnthropicUsage
+}
+
+@derive(std.Json)
+priv struct OpenAiErrorInner {
+    pub message: str
+    @std.Json(rename: "type")
+    pub err_type: str
+    pub code: str
+}
+
+@derive(std.Json)
+priv struct OpenAiErrorEnvelope {
+    pub error: OpenAiErrorInner
+}
+
+@derive(std.Json)
+priv struct AnthropicErrorInner {
+    @std.Json(rename: "type")
+    pub err_type: str
+    pub message: str
+}
+
+@derive(std.Json)
+priv struct AnthropicErrorEnvelope {
+    @std.Json(rename: "type")
+    pub env_type: str
+    pub error: AnthropicErrorInner
+}
+
+@derive(std.Json)
+priv struct ProxyHealthPayload {
+    pub ok: bool
+    pub service: str
+    pub version: str
+    pub endpoints: Vec<str>
+}
+
+priv struct ParsedPromptTurn {
+    model: str
+    system_prompt: str
+    user_prompt: str
+    max_tokens: Option<u64>
+    temperature: Option<f64>
+}
+
+priv struct ProxyExecResult {
+    run_id: str
+    model_used: str
+    output: str
+    input_tokens: u64
+    output_tokens: u64
+    total_tokens: u64
+}
+
+priv fn proxy_json_response(status: u16, body: str) -> http.Response {
+    http.Response {
+        status,
+        content_type: "application/json; charset=utf-8",
+        headers: "Cache-Control: no-store\r\n",
+        body: http.Body.Text(body.clone()),
+    }
+}
+
+priv fn openai_error_response(status: u16, err_type: str, code: str, message: str) -> http.Response {
+    let env = OpenAiErrorEnvelope {
+        error: OpenAiErrorInner {
+            message: message.clone(),
+            err_type: err_type.clone(),
+            code: code.clone(),
+        },
+    }
+    proxy_json_response(status, std.json.encode(env))
+}
+
+priv fn anthropic_error_response(status: u16, err_type: str, message: str) -> http.Response {
+    let env = AnthropicErrorEnvelope {
+        env_type: "error",
+        error: AnthropicErrorInner {
+            err_type: err_type.clone(),
+            message: message.clone(),
+        },
+    }
+    proxy_json_response(status, std.json.encode(env))
+}
+
+priv fn is_stopword(word: str) -> bool {
+    word == "the" || word == "and" || word == "for" || word == "with"
+        || word == "that" || word == "this" || word == "from" || word == "have"
+        || word == "your" || word == "into" || word == "about" || word == "what"
+        || word == "when" || word == "where" || word == "which" || word == "please"
+        || word == "make" || word == "need" || word == "want" || word == "help"
+        || word == "com" || word == "para" || word == "uma" || word == "que"
+}
+
+priv fn is_kw_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 45u8
+        || b == 95u8
+}
+
+/// Extracts deduplicated lowercase keywords (>= 3 chars, non-stopwords) from a user prompt.
+pub fn extract_prompt_keywords(prompt: str) -> Vec<str> {
+    let lower = sweat.core.to_ascii_lower(prompt)
+    let keywords: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+
+    for i in 0u64..lower.len() {
+        let b = lower.byte(i)
+        if is_kw_byte(b) {
+            cur.push_byte(b)
+        } else if !cur.is_empty() {
+            if (try cur.to_str()) is .Ok(tok) {
+                push_keyword_if_useful(mut keywords, tok)
+            }
+            cur.clear()
+        }
+    }
+    if !cur.is_empty() {
+        if (try cur.to_str()) is .Ok(tok) {
+            push_keyword_if_useful(mut keywords, tok)
+        }
+    }
+    keywords
+}
+
+priv fn push_keyword_if_useful(mut list: Vec<str>, tok: str) {
+    let trimmed = tok.trim()
+    if trimmed.len() < 3u64 || is_stopword(trimmed) || list.len() >= 16u64 {
+        return
+    }
+    for existing in list {
+        if existing == trimmed {
+            return
+        }
+    }
+    list.push(trimmed)
+}
+
+priv fn text_matches_keywords(haystack: str, keywords: Vec<str>) -> bool {
+    if keywords.is_empty() || haystack.trim().is_empty() {
+        return false
+    }
+    let lower = sweat.core.to_ascii_lower(haystack)
+    for kw in keywords {
+        if lower.contains(kw) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn truncate_snippet(raw: str, max_bytes: u64) -> str {
+    let clean = raw.trim().replace("\r\n", " ").replace("\n", " ")
+    if clean.len() <= max_bytes {
+        return clean
+    }
+    let cut = clean[0..max_bytes].trim()
+    "$cut..."
+}
+
+priv fn read_item_compact_snippet(
+    home_dir: str,
+    project_dir: str,
+    item: sweat.types.PackageItem,
+) -> str needs { std.sys.Fs } {
+    let candidates: Vec<str> = []
+    if !home_dir.trim().is_empty() {
+        let pkgs_dir = std.path.join(home_dir, "packages")
+        let pkg_dir = if !item.git_ref.is_empty() {
+            sweat.core.package_install_dir(pkgs_dir, item.id, item.git_ref)
+        } else {
+            std.path.join(pkgs_dir, item.id)
+        }
+        if !item.entrypoint.is_empty() {
+            candidates.push(std.path.join(pkg_dir, item.entrypoint))
+        }
+        candidates.push(std.path.join(pkg_dir, "SKILL.md"))
+        candidates.push(std.path.join(pkg_dir, "AGENTS.md"))
+    }
+    if !item.path.is_empty() && !project_dir.trim().is_empty() {
+        candidates.push(std.path.join(project_dir, item.path))
+    }
+
+    for cand in candidates {
+        if sweat.core.fs_exists(cand) {
+            let content_opt: Option<str> = try { .Some(std.sys.Fs.read_text(cand)?) } catch {
+                std.sys.IoError { .. } => .None
+                std.Malformed { .. } => .None
+            }
+            if content_opt is .Some(content) {
+                if !content.trim().is_empty() {
+                    return truncate_snippet(content, MAX_DYNAMIC_SNIPPET_BYTES)
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn format_package_context_line(
+    home_dir: str,
+    project_dir: str,
+    item: sweat.types.PackageItem,
+) -> str needs { std.sys.Fs } {
+    let snippet = read_item_compact_snippet(home_dir, project_dir, item)
+    if !snippet.is_empty() {
+        return "- [${item.kind}:${item.id}] ${item.description} | $snippet\n"
+    }
+    if !item.description.is_empty() {
+        return "- [${item.kind}:${item.id}] ${item.description} (${item.source})\n"
+    }
+    "- [${item.kind}:${item.id}] ${item.source}\n"
+}
+
+/// Performs Dynamic Context Injection: matches prompt keywords against enabled instructions/skills
+/// in `sweat.yaml` and cached `registry_entries` in SQLite, returning a compact context snippet.
+pub fn build_dynamic_context(
+    opts: sweat.core.GlobalOpts,
+    manifest: sweat.types.Manifest,
+    prompt: str,
+) -> str needs { std.sys.Fs, std.sys.Env } {
+    let keywords = extract_prompt_keywords(prompt)
+    if keywords.is_empty() {
+        return ""
+    }
+    let home_dir = (try sweat.core.resolve_home_dir(opts)).ok() ?? ""
+    let project_dir = sweat.core.project_dir_for_manifest(opts.manifest_path)
+
+    let matched_lines: Vec<str> = []
+    let seen_ids: Vec<str> = []
+
+    for instr in manifest.instructions {
+        if !instr.enabled { continue }
+        let hay = "${instr.id} ${instr.description} ${instr.path} ${instr.source}"
+        if text_matches_keywords(hay, keywords) {
+            matched_lines.push(format_package_context_line(home_dir, project_dir, instr))
+            seen_ids.push(instr.id.clone())
+        }
+    }
+    for sk in manifest.skills {
+        if !sk.enabled { continue }
+        let hay = "${sk.id} ${sk.description} ${sk.path} ${sk.source}"
+        if text_matches_keywords(hay, keywords) {
+            matched_lines.push(format_package_context_line(home_dir, project_dir, sk))
+            seen_ids.push(sk.id.clone())
+        }
+    }
+
+    if !home_dir.is_empty() {
+        let db_path = std.path.join(home_dir, "index.db")
+        if sweat.core.fs_exists(db_path) {
+            if (try sweat.core.search_registry(db_path, "")) is .Ok(entries) {
+                let reg_added: u64 = 0u64
+                for entry in entries {
+                    if reg_added >= 4u64 { break }
+                    let already = for sid in seen_ids {
+                        if sid == entry.id {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if already { continue }
+                    let tags_s = std.text.join(entry.tags, " ")
+                    let hay = "${entry.id} ${entry.name} ${entry.description} $tags_s"
+                    if text_matches_keywords(hay, keywords) {
+                        let desc = if !entry.description.is_empty() {
+                            truncate_snippet(entry.description, 160u64)
+                        } else {
+                            entry.name.clone()
+                        }
+                        matched_lines.push("- [registry:${entry.kind}:${entry.id}] $desc\n")
+                        seen_ids.push(entry.id.clone())
+                        reg_added += 1u64
+                    }
+                }
+            }
+        }
+    }
+
+    if matched_lines.is_empty() {
+        return ""
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("[SWEAT DYNAMIC CONTEXT]\n")
+    for line in matched_lines {
+        if out.len() + line.len() > MAX_DYNAMIC_CONTEXT_BYTES {
+            break
+        }
+        out.push_str(line)
+    }
+    out.to_str() catch { std.Malformed { .. } => "[SWEAT DYNAMIC CONTEXT]\n" }
+}
+
+priv fn push_unique_model(mut out: Vec<OpenAiModelEntry>, id: str) {
+    let clean = id.trim()
+    if clean.is_empty() {
+        return
+    }
+    for existing in out {
+        if existing.id == clean {
+            return
+        }
+    }
+    out.push(OpenAiModelEntry {
+        id: clean,
+        object: "model",
+        owned_by: "sweat",
+    })
+}
+
+/// Builds the OpenAI-compatible `/v1/models` list from `sweat.yaml` workers + SQLite `router_models`.
+pub fn list_proxy_models(
+    opts: sweat.core.GlobalOpts,
+) -> OpenAiModelsList needs { std.sys.Fs, std.sys.Env } fails { sweat.core.CoreError } {
+    let data: Vec<OpenAiModelEntry> = []
+    if sweat.core.fs_exists(opts.manifest_path) {
+        let m = sweat.core.read_manifest_file(opts.manifest_path)?
+        for w in m.workers {
+            push_unique_model(mut data, w.id)
+            if !w.model.trim().is_empty() {
+                push_unique_model(mut data, w.model)
+            }
+        }
+    }
+    let home = (try sweat.core.resolve_home_dir(opts)).ok() ?? ""
+    if !home.is_empty() {
+        let db_path = std.path.join(home, "index.db")
+        if sweat.core.fs_exists(db_path) {
+            if (try sweat.core.list_router_models(db_path, "")) is .Ok(cached) {
+                for rm in cached {
+                    push_unique_model(mut data, rm.model_id)
+                }
+            }
+        }
+    }
+    OpenAiModelsList {
+        object: "list",
+        data,
+    }
+}
+
+priv fn extract_content_text(v: view std.json.Value) -> str {
+    if v.as_str() is .Some(s) {
+        return s
+    }
+    if v.is_array() {
+        let parts: Vec<str> = []
+        for i in 0u64..v.len() {
+            if v.at_view(i) is .Some(el) {
+                if el.as_str() is .Some(s) {
+                    parts.push(s)
+                } else if el.get_view("text") is .Some(tv) {
+                    if tv.as_str() is .Some(t) {
+                        parts.push(t)
+                    }
+                }
+            }
+        }
+        return std.text.join(parts, "\n")
+    }
+    ""
+}
+
+priv fn parse_openai_chat_request(body_str: str) -> ParsedPromptTurn fails { sweat.core.CoreError } {
+    let root = std.json.Value.parse(body_str) catch {
+        std.json.Bad { .. } => fail .InvalidArgs { message: "invalid JSON body for /v1/chat/completions" }
+    }
+    if !root.is_object() {
+        fail .InvalidArgs { message: "request body for /v1/chat/completions must be a JSON object" }
+    }
+    let model = ""
+    if root.get_view("model") is .Some(mv) {
+        if mv.as_str() is .Some(s) { model = s.trim() }
+    }
+    let max_tokens: Option<u64> = if root.get_view("max_tokens") is .Some(mt) {
+        mt.as_u64()
+    } else {
+        .None
+    }
+    let temperature: Option<f64> = if root.get_view("temperature") is .Some(tv) {
+        tv.as_f64()
+    } else {
+        .None
+    }
+
+    let .Some(msgs_v) = root.get_view("messages") else {
+        fail .InvalidArgs { message: "field 'messages' is required" }
+    }
+    if !msgs_v.is_array() || msgs_v.len() == 0u64 {
+        fail .InvalidArgs { message: "field 'messages' must be a non-empty array" }
+    }
+
+    let sys_parts: Vec<str> = []
+    let turn_parts: Vec<str> = []
+    let single_user_text = ""
+    let non_sys_count: u64 = 0u64
+
+    for i in 0u64..msgs_v.len() {
+        let .Some(msg) = msgs_v.at_view(i) else { continue }
+        let role = ""
+        if msg.get_view("role") is .Some(rv) {
+            if rv.as_str() is .Some(s) { role = sweat.core.to_ascii_lower(s.trim()) }
+        }
+        let text = if msg.get_view("content") is .Some(cv) {
+            extract_content_text(cv).trim()
+        } else {
+            ""
+        }
+        if text.is_empty() { continue }
+        if role == "system" || role == "developer" {
+            sys_parts.push(text)
+        } else {
+            non_sys_count += 1u64
+            if role == "user" {
+                single_user_text = text.clone()
+            }
+            turn_parts.push("$role: $text")
+        }
+    }
+
+    let user_prompt = if non_sys_count == 1u64 && !single_user_text.is_empty() {
+        single_user_text
+    } else {
+        std.text.join(turn_parts, "\n")
+    }
+    if user_prompt.trim().is_empty() {
+        fail .InvalidArgs { message: "no non-empty user/conversation messages provided" }
+    }
+
+    ParsedPromptTurn {
+        model,
+        system_prompt: std.text.join(sys_parts, "\n\n"),
+        user_prompt,
+        max_tokens,
+        temperature,
+    }
+}
+
+priv fn parse_anthropic_messages_request(body_str: str) -> ParsedPromptTurn fails { sweat.core.CoreError } {
+    let root = std.json.Value.parse(body_str) catch {
+        std.json.Bad { .. } => fail .InvalidArgs { message: "invalid JSON body for /v1/messages" }
+    }
+    if !root.is_object() {
+        fail .InvalidArgs { message: "request body for /v1/messages must be a JSON object" }
+    }
+    let model = ""
+    if root.get_view("model") is .Some(mv) {
+        if mv.as_str() is .Some(s) { model = s.trim() }
+    }
+    let system_prompt = if root.get_view("system") is .Some(sv) {
+        extract_content_text(sv).trim()
+    } else {
+        ""
+    }
+    let max_tokens: Option<u64> = if root.get_view("max_tokens") is .Some(mt) {
+        mt.as_u64()
+    } else {
+        .None
+    }
+    let temperature: Option<f64> = if root.get_view("temperature") is .Some(tv) {
+        tv.as_f64()
+    } else {
+        .None
+    }
+
+    let .Some(msgs_v) = root.get_view("messages") else {
+        fail .InvalidArgs { message: "field 'messages' is required" }
+    }
+    if !msgs_v.is_array() || msgs_v.len() == 0u64 {
+        fail .InvalidArgs { message: "field 'messages' must be a non-empty array" }
+    }
+
+    let turn_parts: Vec<str> = []
+    let single_user_text = ""
+    let count: u64 = 0u64
+
+    for i in 0u64..msgs_v.len() {
+        let .Some(msg) = msgs_v.at_view(i) else { continue }
+        let role = "user"
+        if msg.get_view("role") is .Some(rv) {
+            if rv.as_str() is .Some(s) { role = sweat.core.to_ascii_lower(s.trim()) }
+        }
+        let text = if msg.get_view("content") is .Some(cv) {
+            extract_content_text(cv).trim()
+        } else {
+            ""
+        }
+        if text.is_empty() { continue }
+        count += 1u64
+        if role == "user" {
+            single_user_text = text.clone()
+        }
+        turn_parts.push("$role: $text")
+    }
+
+    let user_prompt = if count == 1u64 && !single_user_text.is_empty() {
+        single_user_text
+    } else {
+        std.text.join(turn_parts, "\n")
+    }
+    if user_prompt.trim().is_empty() {
+        fail .InvalidArgs { message: "no non-empty messages provided" }
+    }
+
+    ParsedPromptTurn {
+        model,
+        system_prompt,
+        user_prompt,
+        max_tokens,
+        temperature,
+    }
+}
+
+priv fn push_unique_worker(
+    mut list: Vec<sweat.types.WorkerConfig>,
+    worker: sweat.types.WorkerConfig,
+) {
+    for existing in list {
+        if existing.id == worker.id {
+            return
+        }
+    }
+    list.push(worker.clone())
+}
+
+priv fn resolve_proxy_worker_chain(
+    manifest: sweat.types.Manifest,
+    requested_model: str,
+) -> Vec<sweat.types.WorkerConfig> fails { sweat.core.CoreError } {
+    let chain: Vec<sweat.types.WorkerConfig> = []
+    let req_m = requested_model.trim()
+    let lower_m = sweat.core.to_ascii_lower(req_m)
+
+    if !req_m.is_empty() && lower_m != "auto" && lower_m != "default" {
+        for w in manifest.workers {
+            if w.id == req_m {
+                push_unique_worker(mut chain, w)
+            }
+        }
+        for w in manifest.workers {
+            if !w.model.trim().is_empty() && w.model.trim() == req_m {
+                push_unique_worker(mut chain, w)
+            }
+        }
+    }
+
+    if manifest.routing is .Some(rt) {
+        for wid in rt.default_chain {
+            for w in manifest.workers {
+                if w.id == wid {
+                    push_unique_worker(mut chain, w)
+                }
+            }
+        }
+    }
+
+    if chain.is_empty() {
+        for w in manifest.workers {
+            push_unique_worker(mut chain, w)
+        }
+    }
+
+    if chain.is_empty() {
+        fail .ManifestError {
+            message: "no workers configured in sweat.yaml for local /v1 proxy",
+        }
+    }
+    chain
+}
+
+priv fn estimate_tokens(text: str) -> u64 {
+    if text.trim().is_empty() {
+        return 0u64
+    }
+    (text.len() + 3u64) / 4u64
+}
+
+priv fn execute_proxy_turn(
+    opts: sweat.core.GlobalOpts,
+    turn: ParsedPromptTurn,
+) -> ProxyExecResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { sweat.core.CoreError } {
+    let home = sweat.core.resolve_home_dir(opts)?
+    let db_path = sweat.core.ensure_home_layout(home)?
+    let manifest = sweat.core.read_manifest_file(opts.manifest_path)?
+    let project_dir = sweat.core.project_dir_for_manifest(opts.manifest_path)
+
+    let dyn_ctx = build_dynamic_context(opts, manifest, turn.user_prompt)
+    let combined_system = if !turn.system_prompt.is_empty() && !dyn_ctx.is_empty() {
+        "${turn.system_prompt}\n\n$dyn_ctx"
+    } else if !dyn_ctx.is_empty() {
+        dyn_ctx
+    } else {
+        turn.system_prompt.clone()
+    }
+
+    let workers = resolve_proxy_worker_chain(manifest, turn.model)?
+    let include_git_diff = if manifest.routing is .Some(rt) { rt.include_git_diff } else { true }
+
+    let run_id = make_harness_run_id("proxy")
+    let created_at = sweat.core.now_rfc3339()
+
+    let exec = execute_worker_chain(ChainExecRequest {
+        prompt: turn.user_prompt.clone(),
+        system_prompt: combined_system.clone(),
+        workers,
+        routers: manifest.routers.clone(),
+        fetcher_path: opts.fetcher_path.clone(),
+        workdir: project_dir,
+        include_git_diff,
+        proxy_url: "",
+        max_tokens: turn.max_tokens,
+        temperature: turn.temperature,
+    })
+
+    let in_tokens = if exec.prompt_tokens > 0u64 {
+        exec.prompt_tokens
+    } else {
+        estimate_tokens(combined_system) + estimate_tokens(turn.user_prompt)
+    }
+    let out_tokens = if exec.completion_tokens > 0u64 {
+        exec.completion_tokens
+    } else {
+        estimate_tokens(exec.output)
+    }
+    let tot_tokens = if exec.total_tokens > 0u64 {
+        exec.total_tokens
+    } else {
+        in_tokens + out_tokens
+    }
+
+    // Store normalized token counts in winning attempt if worker was cli-bridge (reported 0).
+    let stored_attempts = exec.attempts.clone()
+    for i in 0u64..stored_attempts.len() {
+        if stored_attempts[i].status == "completed" && stored_attempts[i].total_tokens == 0u64 {
+            stored_attempts[i].prompt_tokens = in_tokens
+            stored_attempts[i].completion_tokens = out_tokens
+            stored_attempts[i].total_tokens = tot_tokens
+        }
+    }
+
+    let final_status = if exec.succeeded { "completed" } else { "failed" }
+    sweat.core.record_harness_run(
+        db_path,
+        sweat.core.HarnessRunRecord {
+            id: run_id.clone(),
+            prompt: turn.user_prompt.clone(),
+            status: final_status,
+            winner_worker: exec.winner_worker.clone(),
+            attempts_json: std.json.encode(stored_attempts),
+            git_diff: exec.git_diff.clone(),
+            output: exec.output.clone(),
+            created_at,
+        },
+    )?
+
+    if !exec.succeeded {
+        let msg = "proxy failover exhausted (${exec.timeline}): ${exec.last_error_message}"
+        if exec.saw_rate_limit {
+            fail .FetcherError {
+                code: "RATE_LIMITED",
+                message: msg,
+                http_status: 429u64,
+                retryable: true,
+            }
+        }
+        fail .FetcherError {
+            code: "PROXY_UPSTREAM_FAILED",
+            message: msg,
+            http_status: 502u64,
+            retryable: false,
+        }
+    }
+
+    let model_used = if !exec.winner_model.is_empty() {
+        exec.winner_model
+    } else if !turn.model.is_empty() {
+        turn.model
+    } else {
+        exec.winner_worker
+    }
+
+    ProxyExecResult {
+        run_id,
+        model_used,
+        output: exec.output,
+        input_tokens: in_tokens,
+        output_tokens: out_tokens,
+        total_tokens: tot_tokens,
+    }
+}
+
+/// HTTP handler for `GET /v1/models` (OpenAI-compatible models list).
+pub fn handle_proxy_models(
+    opts: sweat.core.GlobalOpts,
+) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let list = list_proxy_models(opts) catch {
+        err => return openai_error_response(500u16, "server_error", "models_error", sweat.core.format_error(err))
+    }
+    proxy_json_response(200u16, std.json.encode(list))
+}
+
+/// HTTP handler for `POST /v1/chat/completions` (OpenAI Chat Completions API).
+pub fn handle_proxy_chat_completions(
+    opts: sweat.core.GlobalOpts,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let body_str = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => {
+            return openai_error_response(400u16, "invalid_request_error", "invalid_utf8", "request body must be valid UTF-8")
+        }
+    }
+    let turn = parse_openai_chat_request(body_str) catch {
+        err => return openai_error_response(400u16, "invalid_request_error", "invalid_request", sweat.core.format_error(err))
+    }
+    let result = execute_proxy_turn(opts, turn) catch {
+        err => {
+            let status: u16 = match err {
+                .InvalidArgs { .. } => 400u16,
+                .ManifestError { .. } => 400u16,
+                .FetcherError { http_status: 429u64, .. } => 429u16,
+                _ => 502u16,
+            }
+            let etype = if status == 429u16 {
+                "rate_limit_error"
+            } else if status == 400u16 {
+                "invalid_request_error"
+            } else {
+                "upstream_error"
+            }
+            return openai_error_response(status, etype, sweat.core.error_kind(err), sweat.core.format_error(err))
+        }
+    }
+
+    let ns_val = std.sys.Clock.wall().ns
+    let created_secs: u64 = if ns_val > 0 { (ns_val / 1_000_000_000).to_u64() } else { 0u64 }
+    let resp = OpenAiChatCompletionResponse {
+        id: "chatcmpl-${result.run_id}",
+        object: "chat.completion",
+        created: created_secs,
+        model: result.model_used,
+        choices: [
+            OpenAiChatChoice {
+                index: 0u64,
+                message: OpenAiChatMessage {
+                    role: "assistant",
+                    content: result.output,
+                },
+                finish_reason: "stop",
+            },
+        ],
+        usage: OpenAiUsage {
+            prompt_tokens: result.input_tokens,
+            completion_tokens: result.output_tokens,
+            total_tokens: result.total_tokens,
+        },
+    }
+    proxy_json_response(200u16, std.json.encode(resp))
+}
+
+/// HTTP handler for `POST /v1/messages` (Anthropic Messages API translated to Harness pipeline).
+pub fn handle_proxy_messages(
+    opts: sweat.core.GlobalOpts,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let body_str = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => {
+            return anthropic_error_response(400u16, "invalid_request_error", "request body must be valid UTF-8")
+        }
+    }
+    let turn = parse_anthropic_messages_request(body_str) catch {
+        err => return anthropic_error_response(400u16, "invalid_request_error", sweat.core.format_error(err))
+    }
+    let result = execute_proxy_turn(opts, turn) catch {
+        err => {
+            let status: u16 = match err {
+                .InvalidArgs { .. } => 400u16,
+                .ManifestError { .. } => 400u16,
+                .FetcherError { http_status: 429u64, .. } => 429u16,
+                _ => 502u16,
+            }
+            let etype = if status == 429u16 {
+                "rate_limit_error"
+            } else if status == 400u16 {
+                "invalid_request_error"
+            } else {
+                "api_error"
+            }
+            return anthropic_error_response(status, etype, sweat.core.format_error(err))
+        }
+    }
+
+    let resp = AnthropicMessageResponse {
+        id: "msg_${result.run_id}",
+        msg_type: "message",
+        role: "assistant",
+        model: result.model_used,
+        content: [
+            AnthropicContentBlock {
+                block_type: "text",
+                text: result.output,
+            },
+        ],
+        stop_reason: "end_turn",
+        usage: AnthropicUsage {
+            input_tokens: result.input_tokens,
+            output_tokens: result.output_tokens,
+        },
+    }
+    proxy_json_response(200u16, std.json.encode(resp))
+}
+
+/// Registers standalone local proxy routes (`GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/messages`).
+pub fn register_proxy_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/health", ROUTE_PROXY_HEALTH)?
+    b.add(.Get, "/v1/models", ROUTE_PROXY_V1_MODELS)?
+    b.add(.Post, "/v1/chat/completions", ROUTE_PROXY_V1_CHAT)?
+    b.add(.Post, "/v1/messages", ROUTE_PROXY_V1_MESSAGES)?
+}
+
+/// Dispatches one HTTP request for standalone `sweat harness proxy`.
+pub fn handle_proxy_request(
+    opts: sweat.core.GlobalOpts,
+    mut req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if req.match_status == 405u16 {
+        return openai_error_response(405u16, "invalid_request_error", "method_not_allowed", "method not allowed")
+    }
+    if req.match_status != 200u16 || req.route_id == http.NO_ROUTE {
+        return openai_error_response(404u16, "invalid_request_error", "not_found", "endpoint not found (supported: GET /v1/models, POST /v1/chat/completions, POST /v1/messages)")
+    }
+    match req.route_id {
+        ROUTE_PROXY_HEALTH => {
+            let health = ProxyHealthPayload {
+                ok: true,
+                service: "sweat-harness-proxy",
+                version: sweat.core.SWEAT_VERSION,
+                endpoints: ["/v1/models", "/v1/chat/completions", "/v1/messages"],
+            }
+            proxy_json_response(200u16, std.json.encode(health))
+        },
+        ROUTE_PROXY_V1_MODELS => handle_proxy_models(opts),
+        ROUTE_PROXY_V1_CHAT => handle_proxy_chat_completions(opts, req),
+        ROUTE_PROXY_V1_MESSAGES => handle_proxy_messages(opts, req),
+        _ => openai_error_response(404u16, "invalid_request_error", "not_found", "endpoint not found"),
+    }
+}
+
+/// Native Blood `http.App` layer for standalone `sweat harness proxy`.
+pub layer SweatProxyApp(opts: sweat.core.GlobalOpts): http.App needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_proxy_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        handle_proxy_request(opts, mut req)
+    }
+}
+
+priv fn parse_proxy_bind_host(host: str) -> u32 fails { sweat.core.CoreError } {
+    let clean = sweat.core.to_ascii_lower(host.trim())
+    if clean.is_empty() || clean == "localhost" {
+        return http.LOOPBACK
+    }
+    match http.parse_ip(clean) {
+        .Some(.V4 { addr }) => addr,
+        _ => fail .InvalidArgs {
+            message: "unsupported --host '$host' (expected IPv4 address such as 127.0.0.1, 0.0.0.0, or localhost)",
+        },
+    }
+}
+
+/// Starts the standalone local `/v1` OpenAI + Anthropic proxy server until SIGINT/SIGTERM.
+pub fn serve_proxy(
+    opts: sweat.core.GlobalOpts,
+    host: str,
+    port: u16,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals } fails { sweat.core.CoreError } {
+    let bind_addr = parse_proxy_bind_host(host)?
+    let listener = http.listen_on(bind_addr, port) catch {
+        std.sys.IoError { .. } => {
+            fail .Io {
+                message: "failed to bind Harness proxy on $host:$port (port may already be in use)",
+            }
+        }
+    }
+    defer { std.sys.Net.close(move listener) ?? () }
+
+    let signals = std.sys.Signals.open([.Int, .Term]) catch {
+        std.sys.IoError { .. } => {
+            fail .Io { message: "failed to register OS signal handler for sweat harness proxy" }
+        }
+    }
+    defer { signals.close() ?? () }
+
+    let startup_text = if opts.json {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"ok\":true,\"command\":\"harness proxy\",\"data\":{\"host\":")
+        std.json.push_str(mut out, host)
+        out.push_str(",\"port\":")
+        out.push_u64(port.to_u64())
+        out.push_str(",\"base_url\":\"http://")
+        out.push_str(host)
+        out.push_str(":")
+        out.push_u64(port.to_u64())
+        out.push_str("/v1\"}}\n")
+        out.to_str() catch { std.Malformed { .. } => "{}\n" }
+    } else {
+        "Sweat Harness Local Proxy (${sweat.core.SWEAT_VERSION}) — OpenAI & Anthropic compatible\n  Base URL: http://$host:$port/v1\n  Models:   GET  http://$host:$port/v1/models\n  OpenAI:   POST http://$host:$port/v1/chat/completions\n  Anthropic:POST http://$host:$port/v1/messages\nPress Ctrl+C to stop.\n"
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str(startup_text).view_of()) catch {
+        std.sys.IoError { .. } => {
+            fail .Io { message: "failed to write proxy startup banner to stdout" }
+        }
+    }
+
+    provide { SweatProxyApp(opts) } {
+        http.serve_on_signals(
+            listener,
+            signals,
+            http.ServeOptions { addr: bind_addr },
+            { _ => http.TickAction.Continue },
+        ) catch {
+            std.sys.IoError { .. } => {
+                fail .Io { message: "Harness proxy server stopped due to I/O error" }
+            }
+            _ => {
+                fail .Io { message: "failed to compile Harness proxy route table" }
+            }
+        }
+    }
+}

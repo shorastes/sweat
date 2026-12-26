@@ -10,101 +10,93 @@ Este documento registra, de forma honesta e incremental, o que já está impleme
 
 | Fase | Versão | Escopo | Estado |
 | :---- | :---- | :---- | :---- |
-| Fases 1 & 2 | v0.1 | Sweat Agent Hub CLI, fetcher Rust, cache SQLite, Sweat Global, adapters dos 12 targets, contrato `--json`/`--yes`/`--no-tty` e exit codes | **Implementado** (com limitações pontuais abaixo) |
-| Fase 3 | v0.2 | Sweat Desktop App via Tauri, bandeja, auto-update, instaladores nativos | **Não implementado** (apenas o modo web `sweat ui` existe) |
-| Fase 4 | v0.3 | MCP Gateway plugável (`sweat serve`, `sweat mcp search/inspect/call`, backend `mcpfs` opcional) | **Implementado (backend nativo)** (`sweat serve` stdio/HTTP, `sweat mcp search/inspect/call`, cache SQLite `mcp_tools_cache`; backend opcional `mcpfs` cai em fallback para `native`) |
-| Fase 5 | v0.4 | Sweat Harness, workers híbridos, Smart Probing, Swarm, Auto-Failover, Proxy local, Instruction Forge, perfis comunitários, `sweat-mcp-image` | **Implementado (Core Foundation)** (`sweat.yaml` unificado, `sweat harness probe/run/profiles/forge/runs`, `sweat run`, workers `cli-bridge`/`api`, Auto-Failover com `git diff`, SQLite `router_models`/`harness_runs`; proxy local `/v1`, Swarm `git worktree`, `sweat-mcp-image` e telemetria Desktop ainda pendentes) |
+| Fases 1 & 2 | v0.1 | Sweat Agent Hub CLI, fetcher Rust, cache SQLite, Sweat Global, adapters dos 12 targets, binários `sweat`/`sweat-hub`/`sweat-harness`, `import --no-sync`, CI/Release workflows, contrato `--json`/`--yes`/`--no-tty` e exit codes | **Implementado** (com limitações pontuais abaixo) |
+| Fase 3 | v0.2 | Sweat Desktop App via Tauri v2 (`src-tauri/`), janela nativa dark, bandeja do sistema, sidecar `sweat ui`, auto-abertura no browser e Dashboard Web completo | **Implementado (Scaffold Tauri v2 + Web UI completa)** (instaladores nativos `.exe`/`.msi`/`.AppImage`/`.dmg` dependem de SDK nativo ou matriz CI em `.github/workflows/release.yml`) |
+| Fase 4 | v0.3 | MCP Gateway plugável (`sweat serve`, `sweat mcp search/inspect/call`, `sweat-mcp-image`, backend `mcpfs` opcional) | **Implementado (backend nativo + `generate_image`)** (`sweat serve` stdio/HTTP, `sweat mcp search/inspect/call`, cache SQLite `mcp_tools_cache`, `generate_image` com `--enable-image-tool`; backend opcional Linux FUSE `--backend mcpfs` cai em fallback para `native`) |
+| Fase 5 | v0.4 | Sweat Harness completo: workers híbridos, Smart Probing, Auto-Failover com handoff `git diff`, proxy local `/v1` OpenAI ↔ Anthropic + Dynamic Context Injection, Swarm `git worktree`, Instruction Forge, `sweat-mcp-image` e telemetria/rollback/Image Studio na Web UI | **Implementado** (com limitações pontuais de streaming SSE, paralelismo real por threads no Swarm e publicação externa no `sweat-registry` descritas abaixo) |
 
 ---
 
 ## 2. Limitações das Fases 1 & 2 (v0.1)
 
-### CLI e contrato agent-friendly
+### Já resolvido nesta entrega
+- Os 3 entrypoints dedicados (`sweat.main` -> `./sweat`, `sweat.hub.main` -> `./sweat-hub`, `sweat.harness.main` -> `./sweat-harness`) estão implementados e validados no CI (`.github/workflows/ci.yml`) e no workflow de Release (`.github/workflows/release.yml`).
+- `sweat import <agent> --no-sync` está implementado, permitindo importar skills e MCPs para `~/.sweat/global.yaml` sem replicação global imediata.
+- `sweat ui` agora abre automaticamente o navegador de forma não bloqueante (`cmd.exe`/`wslview` em WSL, `xdg-open` em Linux gráfico, `open` em macOS, `cmd.exe` no Windows), respeitando `--no-open`, `--no-tty` e `--json` e ignorando falhas silenciosamente em ambientes headless.
 
-- `--yes`/`-y` e `--no-tty` já são aceitos, propagados em `GlobalOpts` e documentados, mas **nenhum comando atual possui prompts interativos**. Portanto, as flags ainda não alteram comportamento observável; servem como contrato estável para comandos futuros.
-- O exit code `2` (rate limit) é derivado de `CoreError.FetcherError` quando `http_status == 429` ou o código contém `rate_limit`/`RATE_LIMITED`. Não foi exercitado contra um 429 real do GitHub; apenas em teste unitário de mapeamento.
-- Existe apenas o binário `sweat` com roteamento `sweat hub <cmd>`. Os binários dedicados opcionais `sweat-hub` e `sweat-harness` citados no roadmap ainda não são gerados.
-- O envelope JSON de sucesso é emitido para todos os comandos de curta duração e para a linha de inicialização do `sweat ui --json`. Eventos posteriores do servidor web não são convertidos para JSON.
-- `sweat ui` não abre navegador automaticamente (`--no-open` é aceito, mas não há abertura de browser implementada); o servidor permanece em primeiro plano até receber atraso/sinal de término.
+### Limitações restantes
+- `--yes`/`-y` e `--no-tty` já são aceitos, propagados em `GlobalOpts` e respeitados (incluindo supressão de abertura de browser em `sweat ui`), mas nenhum comando CLI atual faz prompts interativos de confirmação.
+- O exit code `2` (rate limit) é exercitado em testes unitários/integração locais com mock 429 (`sweat harness run`, `decode_chat_completion_response`, `decode_generate_image_response`), mas não foi exercitado contra um HTTP 429 real do GitHub.
+- O envelope JSON de sucesso é emitido para todos os comandos de curta duração e para a linha de inicialização de `sweat ui --json`, `sweat serve --http --json` e `sweat harness proxy --json`. Eventos HTTP posteriores desses servidores de longa duração não são emitidos como stream JSON em stdout.
 
-### Sweat Global e importação
+### Sweat Global, importação e adaptadores
+- `sweat detect` detecta os 12 targets por marcadores/layouts locais no diretório do projeto (`project_dir`) e na raiz global da máquina (`~` quando `~/.sweat` é usado).
+- A importação lê skills e MCPs (`command`/`args`/`env`/`url`/`enabled`) em JSON, TOML (Codex/Grok) e YAML (Hermes); opções proprietárias fora desses campos não são preservadas.
+- Skills importadas são copiadas para `~/.sweat/packages/<id>` e replicadas por cópia pelos adapters (não há symlinks para `~/.sweat/store/`).
+- O merge de configurações preserva conteúdo fora das seções gerenciadas, mas arquivos JSON/TOML/YAML reescritos podem perder comentários fora dessas seções.
+- `sweat sync` e `sweat sync --global` não fazem rollback transacional multi-arquivo em caso de falha de I/O no meio da escrita.
 
-- `sweat detect` detecta os 12 targets apenas por marcadores/layouts locais em dois escopos: diretório do projeto (`project_dir`) e raiz global da máquina (diretório pai de `--home`; `~` quando o home padrão `~/.sweat` é usado).
-- A importação reconhece skills em diretórios de skills e MCPs em JSON, TOML (Codex/Grok) e YAML (Hermes). Formatos específicos que não sigam esses layouts podem ser ignorados parcialmente (campos desconhecidos são descartados).
-- A importação de MCPs lê `command`/`args`/`env`/`url`/`enabled`; opções específicas de cada cliente que não estejam nesses campos não são preservadas.
-- Skills importadas são **copiadas** para `~/.sweat/packages/<id>` e replicadas por cópia pelos adapters. Não há uso de symlinks para `~/.sweat/store/` (o diretório `store/` também não é criado).
-- `sweat import` executa sincronização global automática para todos os agentes detectados; não existe ainda um modo de importação sem replicação imediata.
-- Configurações remotas de MCP (`url`) são sincronizadas como HTTP nos adapters e agora suportadas pelo gateway nativo via transporte HTTP JSON-RPC 2.0 + extração SSE `data:` (ver limitações pontuais na Seção 4).
-
-### Adaptadores e sync
-
-- Os 12 adapters cobrem os caminhos de instruções, skills, plugins e MCPs descritos no roadmap, incluindo seções gerenciadas em Markdown/TOML/YAML e merge JSON.
-- O merge de configurações é textual e determinístico; formatação/comentários fora das seções gerenciadas em JSON/TOML/YAML podem ser reformatados ou perder comentários em arquivos reescritos.
-- `sweat sync` e `sweat sync --global` não fazem rollback transacional de múltiplos arquivos: uma falha no meio da escrita pode deixar parte dos arquivos já gravados.
-
-### Testes e ambiente
-
-- A suíte Blood foi executada e validada em WSL Ubuntu (`blood 0.0.23`): `blood check` (`ok: check`), `blood lint` (`ok: 0 lint findings`), `blood test` (`47 passed, 0 failed`) e `blood build sweat.main -o ./sweat`, além dos smoke tests do binário `./sweat` (incluindo `sweat serve`, `sweat mcp`, `sweat harness` e `--help`/`--version --json`). Não foi executado um `sweat.exe` nativo do Windows nesta rodada.
-- Os testes Rust do fetcher e a integração real com o GitHub não foram executados nesta rodada.
-- A licença OSI MIT (`LICENSE`) e o `README.md` em inglês estão presentes na raiz do repositório; workflows automatizados de release e a publicação da tag `v0.1.0` ainda estão pendentes.
+### Testes, CI e ambiente
+- **Blood (`blood 0.0.23` em WSL2 Ubuntu)**: validado com `blood check` (`ok: check`), `blood lint` (`ok: 0 lint findings`), `blood test` (**54 passed, 0 failed**) e `blood build sweat.main -o ./sweat` + smoke tests de CLI.
+- **Rust fetcher (`sweat-fetcher`)**: validado com `cargo test` (**54/54 passed**, 0 warnings, incluindo `generate_image` para Gemini/OpenAI/fal.ai) e binário release `fetcher/target/release/sweat-fetcher.exe`.
+- **Web UI (`ui/`)**: validado com `node --check ui/app.js` (0 erros), checagem de IDs DOM/CSS balanceado e suíte mock-DOM cobrindo todos os fluxos de Hub e Harness.
+- **Publicação de release**: `.github/workflows/ci.yml` e `.github/workflows/release.yml` já estão versionados, mas a publicação da tag `v0.1.0`/`v0.4.0` no GitHub remoto e a publicação de perfis comunitários no repositório externo `sweat-registry` dependem de ação manual de release.
 
 ---
 
-## 3. Limitações da Fase 3 (v0.2 — Desktop App)
+## 3. Limitações da Fase 3 (v0.2 — Desktop App & Web UI)
 
-- Não existe diretório `src-tauri/` nem aplicativo Tauri; portanto não há:
-  - janela nativa desktop;
-  - bandeja do sistema (*system tray*);
-  - auto-update nativo;
-  - instaladores `.exe`/`.msi`/`.AppImage`/`.dmg`.
-- O modo web local (`sweat ui`) existe e agora inclui a aba de Agentes Detectados com importação em 1 clique e sincronização global via endpoints `GET /api/detect`, `POST /api/import` e `POST /api/sync/global`, mas o empacotamento desktop nativo (Tauri) continua pendente.
+### Já resolvido
+- Existe o projeto nativo **Tauri v2** completo em `src-tauri/` (`Cargo.toml`, `tauri.conf.json`, `capabilities/default.json`, ícones, `src-tauri/src/lib.rs` com janela dark `#0A0A0B`, system tray `Open Sweat Hub`/`Quit`, gerenciamento automático do sidecar `sweat ui --port 3333 --no-open` e encerramento limpo sem processos órfãos).
+- O workflow `.github/workflows/release.yml` inclui o job matricial `desktop-release` (`linux-x86_64`, `windows-x86_64`, `macos-arm64`) para empacotamento dos instaladores nativos.
+- A Web UI (`ui/`) inclui as views **Installed**, **Explore**, **MCPs**, **Agents** (detect/import/sync global em 1 clique), **Sync** (12 targets) e **Harness** (Timeline & Run com Failover visual e Rollback em 2 cliques, Routers & Models com Smart Probing, Instruction Forge e Image Studio).
+
+### Limitações restantes
+- **Builds locais de instaladores nativos (`.exe`/`.msi`/`.AppImage`/`.dmg`)**: exigem SDKs nativos do sistema operacional (no Windows, Microsoft C++ Build Tools / MSVC + WebView2; no Linux, WebKitGTK 4.1 + `libayatana-appindicator3-dev`; no macOS, Xcode Command Line Tools). Em ambientes Windows apenas com MinGW/WSL2 (sem MSVC SDK), a compilação dos instaladores Tauri deve ser feita via CI (`release.yml`) ou em máquina com MSVC Build Tools instalado.
+- **Auto-update nativo assinado**: o updater Tauri requer chaves privadas de assinatura e endpoint de manifestos de release publicados, ainda não configurados.
 
 ---
 
 ## 4. Limitações da Fase 4 (v0.3 — MCP Gateway)
 
-O **backend nativo** do MCP Gateway está implementado (`src/mcp/gateway.blood`):
-- `sweat serve` (modo `stdio` padrão e modo `--http --port 3334 --host 127.0.0.1` com `POST /mcp` e `GET /health`), expondo as 3 meta-ferramentas economizadoras de tokens (`sweat_mcp_search`, `sweat_mcp_inspect`, `sweat_mcp_call`) e as ferramentas em cache dos servidores habilitados com prefixo `<server>__<tool>`.
-- Comandos sob demanda `sweat mcp search [query] [--refresh]`, `sweat mcp inspect <server>/<tool>` (ou `<tool>` único) e `sweat mcp call <server>/<tool> [--args '<json>']` com suporte a `--json`, `--yes`, `--no-tty` e `--global`.
-- Cache persistente de schemas em SQLite na tabela `mcp_tools_cache` (`~/.sweat/index.db`).
-- Cliente upstream JSON-RPC 2.0 real para servidores `stdio` (com injeção de `McpServer.env` sobre o ambiente herdado) e servidores remotos HTTP (`url`, suportando `application/json`, `text/event-stream` via linhas `data:` e propagação de `Mcp-Session-Id`).
+O **backend nativo** do MCP Gateway (`src/mcp/gateway.blood`) e a ponte multimodal **`sweat-mcp-image`** estão implementados:
+- `sweat serve` (`stdio` padrão e `--http --port 3334 --host 127.0.0.1` com `POST /mcp` e `GET /health`), expondo `sweat_mcp_search`, `sweat_mcp_inspect`, `sweat_mcp_call`, ferramentas upstream `<server>__<tool>` e a ferramenta nativa **`generate_image`** quando `mcp_gateway.enable_image_tool: true` ou `--enable-image-tool` está ativo.
+- Comandos sob demanda `sweat mcp search [query] [--refresh]`, `sweat mcp inspect <server>/<tool>` e `sweat mcp call <server>/<tool> [--args '<json>']` com cache SQLite (`mcp_tools_cache`) e cliente upstream JSON-RPC 2.0 real (`stdio` + HTTP/SSE).
 
-Limitações restantes da Fase 4:
-- O backend opcional `--backend mcpfs` (FUSE 3 / `virtio-fs`, Linux-only) não está implementado; ao passar `--backend mcpfs`, o gateway emite um aviso não fatal em `stderr` e faz fallback automático para o backend `native`.
-- Servidores MCP `stdio` upstream são iniciados sob demanda a cada chamada `tools/list` ou `tools/call` (sem pool persistente de processos filhos entre chamadas), o que adiciona latência de spawn/handshake em chamadas frequentes.
-- O transporte remoto HTTP/SSE cobre troca requisição/resposta JSON e extração de frames `data:` em respostas `text/event-stream` com `Mcp-Session-Id`, mas não mantém streams SSE persistentes bidirecionais (notificações proativas do servidor, sampling/elicitation) nem fluxos OAuth 2.1/headers customizados de autenticação.
-- `enable_image_tool` / `sweat-mcp-image` pertencem à Fase 5 e não estão disponíveis.
+### Limitações restantes da Fase 4
+- **Backend opcional `--backend mcpfs` (Linux FUSE 3 / `virtio-fs`)**: não implementado por depender de suporte kernel/FUSE exclusivo de Linux; ao passar `--backend mcpfs`, o gateway emite um aviso não fatal em `stderr` e faz fallback automático para o backend `native`.
+- Servidores MCP `stdio` upstream são iniciados sob demanda por chamada `tools/list` ou `tools/call` (sem pool persistente de processos filhos entre chamadas).
+- O transporte remoto HTTP/SSE cobre troca requisição/resposta JSON, extração de frames `data:` em `text/event-stream` e `Mcp-Session-Id`, mas não mantém streams SSE persistentes bidirecionais (notificações proativas/sampling/elicitation) nem fluxos OAuth 2.1.
 
 ---
 
 ## 5. Limitações da Fase 5 (v0.4 — Sweat Harness)
 
-O **Core Foundation** do Sweat Harness está implementado (`/src/harness/engine.blood`, `/src/harness/profiles.blood`, `/src/core/manifest.blood`, `/src/core/store.blood`, `/src/core/fetcher.blood`, `/src/core/cli.blood`):
+Toda a arquitetura core e avançada da Fase 5 está implementada (`/src/harness/{engine,profiles,proxy,swarm}.blood`, `/src/mcp/gateway.blood`, `/src/core/fetcher.blood`, `/src/ui/server.blood`, `fetcher/src/image.rs`, `ui/`):
 
-- Schema unificado de `sweat.yaml` com parsing e emissão determinística retrocompatível para `routers`, `workers`, `swarm`, `routing`, `mcp_gateway` e `image_workers` (`default` + workers).
-- Persistência em SQLite (`~/.sweat/index.db`) com as tabelas `router_models` e `harness_runs`.
-- Wrappers IPC Protocol v1 `probe_router` e `chat_completion` integrados ao `sweat-fetcher` (sem envio de segredos em JSON; apenas `api_key_env`).
-- **Smart Probing a custo zero** (`sweat harness probe [router_id] [--url <url>] [--api-key-env <ENV>]`), gravando os modelos descobertos em `router_models`.
-- **Workers híbridos + Auto-Failover com Handoff** (`sweat harness run <prompt> [--worker <id>] [--profile <name>]` e atalho `sweat run <prompt>`): executa `cli-bridge` (com substituição de `{prompt}`) e `api` (OpenAI-compatible / Ollama), detecta rate-limit/429, payment/402, overloaded/529/503 ou código de saída diferente de zero, captura `git diff` (quando `include_git_diff: true` em repositório Git), monta o contexto de handoff com saída parcial + diff, avança na `default_chain` e grava toda a linha do tempo em `harness_runs`.
-- **Instruction Forge e templates open source** (`sweat harness profiles`, `sweat harness forge <name> [--area <area>] [--description <desc>]`): 5 templates nativos inspirados nas melhores práticas MIT do OpenCode (`backend`, `frontend`, `devops`, `security`, `blood-sqlite`) + geração de perfis `.md` em `~/.sweat/profiles/` enriquecidos pelo cache local do registry.
-- **Histórico de execuções** (`sweat harness runs [run_id] [--limit N]`) com suporte a `--json`, `--yes`, `--no-tty` e exit code `2` quando a cadeia se esgota por rate limit.
+- **Schema unificado `sweat.yaml`** com round-trip determinístico (`routers`, `workers`, `swarm`, `routing`, `mcp_gateway`, `image_workers` para `api` e `cli-bridge`).
+- **Smart Probing a custo zero** (`sweat harness probe` e `POST /api/harness/probe`), persistindo em SQLite `router_models`.
+- **Workers híbridos + Auto-Failover com Handoff `git diff`** (`sweat harness run` / `sweat run` / `POST /api/harness/run`) com suporte a `--proxy-url <url>` injetando `OPENAI_BASE_URL` e `ANTHROPIC_BASE_URL` nos processos filhos `cli-bridge`, persistido em SQLite `harness_runs`.
+- **Proxy local de modelos (`/v1`) com tradução OpenAI ↔ Anthropic e Dynamic Context Injection**: montado automaticamente em `sweat ui` (`http://127.0.0.1:3333/v1`) e disponível standalone via `sweat harness proxy [--port 3333 --host 127.0.0.1]`:
+  - `GET /v1/models` (combina `manifest.workers` + SQLite `router_models`);
+  - `POST /v1/chat/completions` (OpenAI Chat Completions + injeção dinâmica de skills/instructions ativas e `registry_entries` + Auto-Failover + gravação em `harness_runs`);
+  - `POST /v1/messages` (Anthropic Messages API traduzida para o mesmo pipeline e retornada no formato nativo Anthropic).
+- **Motor Universal de Swarm com isolamento `git worktree`** (`sweat harness swarm <goal> [--tasks "t1;;t2"] [--keep-worktrees] [--dry-run]`): decompõe via `--tasks` ou `orchestrator`, cria worktrees isoladas em `.sweat-worktrees/<run-id>/<idx>-<worker>` na branch temporária `sweat-swarm/<run-id>/<idx>` (com fallback automático para diretórios isolados fora de repositórios Git), executa com failover em `routing.default_chain`, captura `git diff` por tarefa, persiste em `harness_runs` e remove worktrees/branches temporárias automaticamente (exceto com `--keep-worktrees`).
+- **Ponte multimodal `sweat-mcp-image`**: `generate_image` no `sweat-fetcher` (`gemini`, `openai`, `fal-ai`) + `run_image_worker` (`api` e `cli-bridge`) com proteção estrita contra path traversal dentro de `project_dir`, exposto tanto via MCP (`tools/list` / `tools/call`) quanto via REST (`POST /api/images/generate`, `GET /api/images/view?path=...`) e na aba **Image Studio** da UI.
+- **Instruction Forge & Telemetria/Rollback na Web UI**: 5 templates MIT nativos (`backend`, `frontend`, `devops`, `security`, `blood-sqlite`), geração em `~/.sweat/profiles/<name>.md`, endpoints REST completos (`/api/harness/runs|routers|probe|run|profiles|forge|rollback`, `/api/images/generate|view`) e rollback protegido por confirmação explícita (`git checkout -- .`).
 
-Limitações restantes da Fase 5:
-
-- **Proxy local de modelos (`/v1`)**: ainda não implementado (sem tradução OpenAI ↔ Anthropic em `http://localhost:3333/v1`, sem injeção automática de `OPENAI_BASE_URL`/`ANTHROPIC_BASE_URL` e sem carregamento dinâmico automático de contexto por turno).
-- **Swarm multi-agente em paralelo (`git worktree`)**: a seção `swarm:` já é validada e preservada em round-trip no `sweat.yaml`, mas a execução concorrente com isolamento por `git worktree` e revisão/merge pelo orquestrador ainda não está implementada.
-- **Ponte multimodal (`sweat-mcp-image` e `image_workers`)**: as seções `mcp_gateway.enable_image_tool` e `image_workers:` já são validadas e preservadas no `sweat.yaml`, mas o servidor MCP `generate_image` e o roteamento para provedores visuais ainda não estão implementados.
-- **Telemetria em tempo real no Desktop App (Tauri) / Web UI**: o histórico de runs já está no SQLite (`harness_runs`) e acessível via CLI (`sweat harness runs --json`), porém o painel ao vivo de telemetria, linha do tempo interativa de failover e rollback visual na UI/Tauri ainda estão pendentes.
-- **Publicação de perfis comunitários no `sweat-registry`** e geração do binário dedicado `sweat-harness` (atualmente apenas o binário unificado `sweat` com `sweat harness ...` / `sweat run ...` é gerado).
+### Limitações restantes da Fase 5
+- **Streaming SSE (`stream: true`) no proxy local `/v1`**: `/v1/chat/completions` e `/v1/messages` atualmente retornam respostas JSON completas (não-streaming); streaming chunked SSE (`text/event-stream`) fica para uma iteração futura.
+- **Execução sequencial das worktrees no Swarm**: cada subtarefa do Swarm roda em sua própria `git worktree` e branch temporária isolada com failover e captura de diff independentes, mas as subtarefas são executadas em sequência pelo runtime atual (ainda sem pool paralelo de OS threads nem merge automático multi-branch pelo orquestrador).
+- **Publicação de perfis comunitários no `sweat-registry`**: o Instruction Forge consome o índice local do `sweat-registry` em SQLite e grava perfis em `~/.sweat/profiles/`, mas o fluxo de publicação/PR automático para o repositório externo `sweat-registry` não existe na CLI.
 
 ---
 
 ## 6. Riscos e lacunas transversais
 
-- **Sem segredos nos testes**: chaves de API nunca são gravadas em logs nem passadas via JSON IPC (`sweat-fetcher` lê apenas o nome da variável de ambiente via `api_key_env`); ainda não existe um cofre dedicado de segredos além de variáveis de ambiente.
-- **Windows nativo**: o código Blood usa caminhos POSIX/Windows via `std.path`/`std.sys`, mas a validação desta rodada foi feita em WSL. Comportamentos de pipes/processos do gateway MCP e de `chmod`/scripts de teste merecem validação nativa no Windows.
-- **Rede**: operações de rede (registry e futuros routers/MCPs remotos) não foram testadas com proxies corporativos, TLS customizado ou ambientes offline hostis.
-- **Compatibilidade de manifesto**: novas seções do `sweat.yaml` (Harness/MCP Gateway) exigirão evolução compatível do schema e testes de round-trip para não descartar configurações do usuário.
+- **Segredos**: chaves de API nunca são gravadas em logs nem serializadas em JSON IPC (`sweat-fetcher` lê apenas o nome da variável de ambiente via `api_key_env` ou `GITHUB_TOKEN` diretamente do ambiente do processo); ainda não existe integração com cofre nativo do sistema operacional (Keychain / Credential Manager / Secret Service).
+- **Binário Windows nativo do CLI Blood**: o `sweat-fetcher.exe` foi compilado e testado nativamente no Windows, enquanto o binário CLI Blood (`./sweat`) foi compilado e validado em WSL2 Ubuntu (`blood 0.0.23`), que invoca `sweat-fetcher.exe` com tradução automática de caminhos `/mnt/<drive>/...`. Um `sweat.exe` nativo Windows depende de toolchain LLVM/MSVC Windows para Blood.
+- **Ambientes de rede restritos**: proxies corporativos com interceptação TLS/CA customizada não foram testados em laboratório.
 
 ---
 

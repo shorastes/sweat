@@ -453,6 +453,7 @@ test "mcp cli parsing for serve and mcp subcommands" {
         host: "127.0.0.1",
         backend: "native",
         global_scope: false,
+        enable_image_tool: false,
     }
 
     let p_serve_http = sweat.core.parse_cli([
@@ -465,6 +466,7 @@ test "mcp cli parsing for serve and mcp subcommands" {
         "--backend",
         "mcpfs",
         "--global",
+        "--enable-image-tool",
     ])?
     assert p_serve_http.cmd == .Serve {
         http_mode: true,
@@ -472,6 +474,7 @@ test "mcp cli parsing for serve and mcp subcommands" {
         host: "127.0.0.1",
         backend: "mcpfs",
         global_scope: true,
+        enable_image_tool: true,
     }
 
     let p_mcp_search = sweat.core.parse_cli(["mcp", "search", "read", "--refresh", "--global", "--json"])?
@@ -568,5 +571,214 @@ test "mcp serve stdio loop and mcpfs backend fallback" {
             assert lines[2].contains("\"sweat_mcp_inspect\"")
             assert lines[2].contains("\"sweat_mcp_call\"")
         }
+    }
+}
+
+test "mcp image bridge tools list injection cli-bridge dispatch api dispatch and path traversal rejection" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-mcp-image-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let home_dir = std.path.join(root, "home")
+        let proj_dir = std.path.join(root, "proj")
+        std.sys.Fs.make_dir_all(proj_dir)?
+
+        // Mock cli-bridge image worker writing a real minimal PNG header + payload
+        let img_script = std.path.join(root, "mock_img_cli.py")
+        let img_py = """
+import os, sys
+prompt = sys.argv[1]
+out_path = sys.argv[2]
+aspect = sys.argv[3] if len(sys.argv) > 3 else os.environ.get("SWEAT_IMAGE_ASPECT_RATIO", "16:9")
+png_bytes = b"\\x89PNG\\r\\n\\x1a\\n" + f"mock:{prompt}|{aspect}".encode("utf-8")
+with open(out_path, "wb") as f:
+    f.write(png_bytes)
+"""
+        std.sys.write_text(img_script, img_py)?
+
+        // Mock sweat-fetcher binary for api image worker verification
+        let mock_fetcher = std.path.join(root, "mock_img_fetcher.py")
+        let fetcher_py = """
+#!/usr/bin/env python3
+import hashlib, json, os, sys
+req = json.loads(sys.stdin.read().strip())
+assert req["op"] == "generate_image"
+out_path = req["output_path"]
+os.makedirs(os.path.dirname(out_path), exist_ok=True)
+data = b"\\x89PNG\\r\\n\\x1a\\nAPI_MOCK_" + req["prompt"].encode("utf-8")
+with open(out_path, "wb") as f:
+    f.write(data)
+resp = {
+    "protocol": 1,
+    "ok": True,
+    "op": "generate_image",
+    "data": {
+        "provider": req["provider"],
+        "model": req["model"],
+        "output_path": out_path,
+        "mime_type": "image/png",
+        "bytes": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
+    },
+    "error": None,
+}
+print(json.dumps(resp))
+"""
+        std.sys.write_text(mock_fetcher, fetcher_py)?
+        let chmod_cmd = std.sys.command("chmod")
+        chmod_cmd.args = ["+x", mock_fetcher.clone()]
+        let chmod_out = std.sys.Process.run_status(chmod_cmd)?
+        assert chmod_out.status is .Code { code: 0u8 }
+
+        let manifest_path = std.path.join(proj_dir, "sweat.yaml")
+        let manifest = sweat.types.Manifest {
+            version: 1,
+            registry_url: sweat.core.DEFAULT_REGISTRY_URL,
+            instructions: [],
+            skills: [],
+            plugins: [],
+            mcp_servers: [],
+            mcp_gateway: .Some(sweat.types.McpGatewayConfig {
+                backend: "native",
+                mount_dir: "",
+                enable_image_tool: false,
+            }),
+            image_workers_default: "local-cli",
+            image_workers: [
+                sweat.types.ImageWorkerConfig {
+                    id: "local-cli",
+                    worker_type: "cli-bridge",
+                    provider: "mock-cli",
+                    model: "cli-art-v1",
+                    output_dir: "./assets/images",
+                    command: "python3",
+                    args: [img_script.clone(), "{prompt}", "{output_path}", "{aspect_ratio}"],
+                },
+                sweat.types.ImageWorkerConfig {
+                    id: "gemini-api",
+                    worker_type: "api",
+                    provider: "gemini",
+                    model: "imagen-3.0-generate-002",
+                    api_key_env: "GEMINI_API_KEY",
+                    output_dir: "assets/api-images",
+                },
+            ],
+        }
+        sweat.core.write_manifest_file(manifest_path, manifest)?
+
+        let opts = sweat.core.GlobalOpts {
+            manifest_path: manifest_path.clone(),
+            home_dir: home_dir.clone(),
+            fetcher_path: mock_fetcher.clone(),
+        }
+
+        // 1. When disabled in manifest and CLI flag, generate_image is NOT in tools/list
+        let ctx_disabled = GatewayContext {
+            opts: opts.clone(),
+            global_scope: false,
+            backend: "native",
+            enable_image_tool: false,
+        }
+        let .Some(list_off) = handle_gateway_message(
+            ctx_disabled,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}",
+        ) else { assert false }
+        assert !list_off.contains("\"generate_image\"")
+
+        // 2. Enabling via --enable-image-tool exposes generate_image in tools/list
+        let ctx_flag = GatewayContext {
+            opts: opts.clone(),
+            global_scope: false,
+            backend: "native",
+            enable_image_tool: true,
+        }
+        let .Some(list_on) = handle_gateway_message(
+            ctx_flag,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}",
+        ) else { assert false }
+        assert list_on.contains("\"generate_image\"")
+        assert list_on.contains("\"aspect_ratio\"")
+        assert list_on.contains("\"output_path\"")
+
+        // 3. Also exposed automatically when manifest.mcp_gateway.enable_image_tool == true
+        let m_enabled = manifest.clone()
+        m_enabled.mcp_gateway = .Some(sweat.types.McpGatewayConfig {
+            backend: "native",
+            mount_dir: "",
+            enable_image_tool: true,
+        })
+        sweat.core.write_manifest_file(manifest_path, m_enabled)?
+        let .Some(list_manifest_on) = handle_gateway_message(
+            ctx_disabled,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{}}",
+        ) else { assert false }
+        assert list_manifest_on.contains("\"generate_image\"")
+
+        // 4. Dispatch mock cli-bridge generate_image through MCP tools/call
+        let .Some(call_cli) = handle_gateway_message(
+            ctx_disabled,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"generate_image\",\"arguments\":{\"prompt\":\"crimson mountain\",\"aspect_ratio\":\"16:9\",\"output_path\":\"assets/images/hero.png\"}}}",
+        ) else { assert false }
+        assert call_cli.contains("\"isError\":false")
+        assert call_cli.contains("assets/images/hero.png")
+        assert call_cli.contains("image/png")
+        let written_file = std.path.join(proj_dir, "assets/images/hero.png")
+        assert std.sys.Fs.exists(written_file)?
+        let written_bytes = std.sys.Fs.read(written_file)?
+        assert written_bytes.len() > 8u64
+        assert written_bytes[0] == 137u8
+        assert written_bytes[1] == 80u8
+
+        // 5. Dispatch named api worker via run_image_worker -> mock sweat-fetcher
+        let api_out = run_image_worker(
+            m_enabled,
+            ImageWorkerRequest {
+                project_dir: proj_dir.clone(),
+                fetcher_path: mock_fetcher.clone(),
+                prompt: "neon skyline",
+                aspect_ratio: "1:1",
+                output_path: "assets/api-images/skyline.png",
+                worker_name: "gemini-api",
+            },
+        )?
+        assert api_out.provider == "gemini"
+        assert api_out.model == "imagen-3.0-generate-002"
+        assert api_out.relative_path == "assets/api-images/skyline.png"
+        assert api_out.mime_type == "image/png"
+        assert api_out.bytes > 0u64
+        assert api_out.sha256.len() == 64u64
+        assert std.sys.Fs.exists(api_out.output_path)?
+
+        // 6. Strict path-traversal rejection in both run_image_worker and MCP tools/call
+        let bad_paths: Vec<str> = [
+            "../escape.png",
+            "assets/../../escape.png",
+            "/etc/passwd.png",
+            "C:/Windows/win.png",
+            "assets\\evil.png",
+            "%2e%2e/escape.png",
+        ]
+        for bp in bad_paths {
+            let rej = try run_image_worker(
+                m_enabled,
+                ImageWorkerRequest {
+                    project_dir: proj_dir.clone(),
+                    fetcher_path: mock_fetcher.clone(),
+                    prompt: "escape test",
+                    aspect_ratio: "1:1",
+                    output_path: bp.clone(),
+                    worker_name: "local-cli",
+                },
+            )
+            assert rej.is_err()
+        }
+
+        let .Some(call_trav) = handle_gateway_message(
+            ctx_disabled,
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"generate_image\",\"arguments\":{\"prompt\":\"escape\",\"output_path\":\"../../outside.png\"}}}",
+        ) else { assert false }
+        assert call_trav.contains("\"isError\":true")
+        assert !std.sys.Fs.exists(std.path.join(root, "outside.png"))?
     }
 }

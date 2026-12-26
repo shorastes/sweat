@@ -61,6 +61,54 @@ priv struct SyncGlobalApiResp {
 }
 
 @derive(std.Json)
+priv struct HarnessRunsApiResp {
+    pub ok: bool
+    pub data: HarnessRunsApiData
+}
+
+@derive(std.Json)
+priv struct HarnessRoutersApiResp {
+    pub ok: bool
+    pub data: HarnessRoutersApiData
+}
+
+@derive(std.Json)
+priv struct HarnessProbeApiResp {
+    pub ok: bool
+    pub data: HarnessProbeApiData
+}
+
+@derive(std.Json)
+priv struct HarnessRunApiResp {
+    pub ok: bool
+    pub data: HarnessRunApiData
+}
+
+@derive(std.Json)
+priv struct HarnessProfilesApiResp {
+    pub ok: bool
+    pub data: HarnessProfilesApiData
+}
+
+@derive(std.Json)
+priv struct HarnessForgeApiResp {
+    pub ok: bool
+    pub data: HarnessForgeApiData
+}
+
+@derive(std.Json)
+priv struct HarnessRollbackApiResp {
+    pub ok: bool
+    pub data: HarnessRollbackApiData
+}
+
+@derive(std.Json)
+priv struct ImageGenerateApiResp {
+    pub ok: bool
+    pub data: ImageGenerateApiData
+}
+
+@derive(std.Json)
 priv struct ErrorDetail {
     pub code: str
     pub message: str
@@ -633,6 +681,301 @@ test "ui api detect import and sync global endpoints" {
                 }
             }
             assert saw_claude_sync
+        }
+    }
+}
+
+priv fn run_git_ok(args: Vec<str>, cwd: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    let out = std.sys.Process.run_status(cmd)?
+    assert out.status is .Code { code: 0u8 }
+}
+
+test "ui api harness telemetry probe run profiles forge rollback images and mounted v1 proxy" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-ui-harness-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let home_dir = std.path.join(root, "home")
+        let proj_dir = std.path.join(root, "proj")
+        let ui_dir = std.path.join(root, "ui")
+        std.sys.Fs.make_dir_all(proj_dir)?
+        std.sys.Fs.make_dir_all(ui_dir)?
+        std.sys.write_text(std.path.join(ui_dir, "index.html"), "<html></html>")?
+        std.sys.write_text(std.path.join(root, "outside.png"), "NOT_FOR_VIEW")?
+
+        // Initialize real git repo in proj_dir for rollback & git diff tests
+        run_git_ok(["init"], proj_dir)?
+        run_git_ok(["config", "user.email", "ui@sweat.local"], proj_dir)?
+        run_git_ok(["config", "user.name", "Sweat UI"], proj_dir)?
+        let tracked = std.path.join(proj_dir, "demo.txt")
+        std.sys.write_text(tracked, "clean-v1\n")?
+        run_git_ok(["add", "demo.txt"], proj_dir)?
+        run_git_ok(["commit", "-m", "init"], proj_dir)?
+        std.sys.write_text(tracked, "dirty-v2\n")?
+
+        // Mock sweat-fetcher for POST /api/harness/probe
+        let mock_fetcher = std.path.join(root, "mock-fetcher.py")
+        let fetcher_code = """
+#!/usr/bin/env python3
+import json, sys
+req = json.loads(sys.stdin.read().strip())
+if req["op"] == "probe_router":
+    print(json.dumps({
+        "protocol": 1,
+        "ok": True,
+        "op": "probe_router",
+        "data": {
+            "base_url": req["base_url"],
+            "endpoint_used": req["base_url"].rstrip("/") + "/v1/models",
+            "provider_format": "openai",
+            "model_count": 2,
+            "models": ["deepseek/deepseek-chat", "anthropic/claude-sonnet-4"],
+        },
+        "error": None,
+    }))
+"""
+        std.sys.write_text(mock_fetcher, fetcher_code)?
+        let ch = std.sys.command("chmod")
+        ch.args = ["+x", mock_fetcher.clone()]
+        let ch_out = std.sys.Process.run_status(ch)?
+        assert ch_out.status is .Code { code: 0u8 }
+
+        // Mock workers for failover (w1 429 -> w2 ok) and cli-bridge image worker
+        let w1_sh = std.path.join(root, "w1.sh")
+        std.sys.write_text(w1_sh, "#!/bin/sh\necho 'HTTP 429 Too Many Requests' >&2\nexit 1\n")?
+        let w2_sh = std.path.join(root, "w2.sh")
+        std.sys.write_text(w2_sh, "#!/bin/sh\necho 'UI_HARNESS_OK'\nexit 0\n")?
+
+        let img_py = std.path.join(root, "img.py")
+        std.sys.write_text(
+            img_py,
+            "import sys\nwith open(sys.argv[2], 'wb') as f:\n    f.write(b'\\x89PNG\\r\\n\\x1a\\nUI_PNG_DATA')\n",
+        )?
+
+        let manifest_path = std.path.join(proj_dir, "sweat.yaml")
+        let manifest = sweat.types.Manifest {
+            version: 1,
+            registry_url: sweat.core.DEFAULT_REGISTRY_URL,
+            instructions: [],
+            skills: [],
+            plugins: [],
+            mcp_servers: [],
+            routers: [
+                sweat.types.RouterConfig {
+                    id: "main-router",
+                    base_url: "https://router.local",
+                    api_key_env: "MAIN_ROUTER_KEY",
+                    auto_discover_models: true,
+                },
+            ],
+            workers: [
+                sweat.types.WorkerConfig {
+                    id: "w-primary",
+                    worker_type: "cli-bridge",
+                    model: "claude-sonnet-4",
+                    command: "sh",
+                    args: [w1_sh.clone(), "{prompt}"],
+                },
+                sweat.types.WorkerConfig {
+                    id: "w-backup",
+                    worker_type: "cli-bridge",
+                    model: "qwen2.5-coder",
+                    command: "sh",
+                    args: [w2_sh.clone(), "{prompt}"],
+                },
+            ],
+            routing: .Some(sweat.types.RoutingConfig {
+                default_chain: ["w-primary", "w-backup"],
+                include_git_diff: true,
+                max_retries: 1u64,
+            }),
+            mcp_gateway: .Some(sweat.types.McpGatewayConfig {
+                backend: "native",
+                mount_dir: "",
+                enable_image_tool: true,
+            }),
+            image_workers_default: "studio-cli",
+            image_workers: [
+                sweat.types.ImageWorkerConfig {
+                    id: "studio-cli",
+                    worker_type: "cli-bridge",
+                    provider: "cli-studio",
+                    model: "studio-v1",
+                    output_dir: "./assets/images",
+                    command: "python3",
+                    args: [img_py.clone(), "{prompt}", "{output_path}"],
+                },
+            ],
+        }
+        sweat.core.write_manifest_file(manifest_path, manifest)?
+
+        let cfg = UiConfig {
+            opts: sweat.core.GlobalOpts {
+                manifest_path,
+                home_dir,
+                fetcher_path: mock_fetcher,
+            },
+            ui_dir,
+        }
+
+        provide { SweatUiApp(cfg) } {
+            // 1. POST /api/harness/probe
+            let r_probe = http.call(.Post, "/api/harness/probe", "Content-Type: application/json", "{}")
+            assert r_probe.status == 200u16
+            let probe = std.json.decode<HarnessProbeApiResp>(response_body_text(r_probe)?)?
+            assert probe.ok
+            assert probe.data.results.len() == 1u64
+            assert probe.data.results[0].router_id == "main-router"
+            assert probe.data.results[0].model_count == 2u64
+
+            // 2. GET /api/harness/routers (now includes cached probed models)
+            let r_routers = http.call(.Get, "/api/harness/routers")
+            assert r_routers.status == 200u16
+            let routers = std.json.decode<HarnessRoutersApiResp>(response_body_text(r_routers)?)?
+            assert routers.ok
+            assert routers.data.routers.len() == 1u64
+            assert routers.data.routers[0].models.len() == 2u64
+            assert routers.data.workers.len() == 2u64
+            assert routers.data.image_workers.len() == 1u64
+            assert routers.data.default_image_worker == "studio-cli"
+            assert routers.data.enable_image_tool
+            assert routers.data.default_chain.len() == 2u64
+
+            // 3. POST /api/harness/run
+            let r_run = http.call(
+                .Post,
+                "/api/harness/run",
+                "Content-Type: application/json",
+                "{\"prompt\":\"check harness ui\",\"worker\":\"\",\"profile\":\"backend\"}",
+            )
+            assert r_run.status == 200u16
+            let run = std.json.decode<HarnessRunApiResp>(response_body_text(r_run)?)?
+            assert run.ok
+            assert run.data.status == "completed"
+            assert run.data.winner_worker == "w-backup"
+            assert run.data.attempts_json.contains("w-primary")
+            assert run.data.attempts_json.contains("w-backup")
+            assert run.data.git_diff.contains("dirty-v2")
+            assert run.data.output.contains("UI_HARNESS_OK")
+
+            // 4. GET /api/harness/runs?limit=20
+            let r_runs = http.call(.Get, "/api/harness/runs?limit=20")
+            assert r_runs.status == 200u16
+            let runs = std.json.decode<HarnessRunsApiResp>(response_body_text(r_runs)?)?
+            assert runs.ok
+            assert runs.data.runs.len() == 1u64
+            assert runs.data.runs[0].id == run.data.run_id
+            assert runs.data.runs[0].winner_worker == "w-backup"
+
+            // 5. GET /api/harness/profiles & POST /api/harness/forge
+            let r_prof = http.call(.Get, "/api/harness/profiles")
+            assert r_prof.status == 200u16
+            let prof = std.json.decode<HarnessProfilesApiResp>(response_body_text(r_prof)?)?
+            assert prof.ok
+            assert prof.data.profiles.len() == 5u64
+
+            let r_forge = http.call(
+                .Post,
+                "/api/harness/forge",
+                "Content-Type: application/json",
+                "{\"name\":\"ui-forged\",\"area\":\"security\",\"description\":\"UI forged security profile\"}",
+            )
+            assert r_forge.status == 200u16
+            let forged = std.json.decode<HarnessForgeApiResp>(response_body_text(r_forge)?)?
+            assert forged.ok
+            assert forged.data.name == "ui-forged"
+            assert forged.data.content.contains("UI forged security profile")
+            assert std.sys.Fs.exists(forged.data.path)?
+
+            let r_prof2 = http.call(.Get, "/api/harness/profiles")
+            let prof2 = std.json.decode<HarnessProfilesApiResp>(response_body_text(r_prof2)?)?
+            assert prof2.data.profiles.len() == 6u64
+
+            // 6. POST /api/harness/rollback (requires confirm:true, reverts dirty-v2 -> clean-v1)
+            let r_rb_no = http.call(
+                .Post,
+                "/api/harness/rollback",
+                "Content-Type: application/json",
+                "{\"confirm\":false}",
+            )
+            assert r_rb_no.status == 400u16
+            assert std.sys.Fs.read_text(tracked)? == "dirty-v2\n"
+
+            let r_rb_yes = http.call(
+                .Post,
+                "/api/harness/rollback",
+                "Content-Type: application/json",
+                "{\"confirm\":true}",
+            )
+            assert r_rb_yes.status == 200u16
+            let rb = std.json.decode<HarnessRollbackApiResp>(response_body_text(r_rb_yes)?)?
+            assert rb.ok
+            assert rb.data.rolled_back
+            assert std.sys.Fs.read_text(tracked)? == "clean-v1\n"
+
+            // 7. POST /api/images/generate & GET /api/images/view
+            let r_img = http.call(
+                .Post,
+                "/api/images/generate",
+                "Content-Type: application/json",
+                "{\"prompt\":\"crimson logo\",\"aspect_ratio\":\"1:1\",\"output_path\":\"assets/images/logo.png\",\"worker\":\"studio-cli\"}",
+            )
+            assert r_img.status == 200u16
+            let img = std.json.decode<ImageGenerateApiResp>(response_body_text(r_img)?)?
+            assert img.ok
+            assert img.data.provider == "cli-studio"
+            assert img.data.relative_path == "assets/images/logo.png"
+            assert img.data.mime_type == "image/png"
+            assert img.data.bytes > 0u64
+            assert img.data.sha256.len() == 64u64
+
+            let r_view = http.call(.Get, "/api/images/view?path=assets/images/logo.png")
+            assert r_view.status == 200u16
+            assert r_view.content_type == "image/png"
+            match r_view.body {
+                .Bytes(b) => {
+                    assert b.len() == img.data.bytes
+                    assert b[0] == 137u8
+                },
+                _ => assert false,
+            }
+
+            // Strict image view security checks (.. traversal, abs path, non-image file)
+            let r_view_trav = http.call(.Get, "/api/images/view?path=../outside.png")
+            assert r_view_trav.status == 400u16
+            let r_view_abs = http.call(.Get, "/api/images/view?path=/etc/passwd.png")
+            assert r_view_abs.status == 400u16
+            let r_view_ext = http.call(.Get, "/api/images/view?path=sweat.yaml")
+            assert r_view_ext.status == 400u16
+
+            // 8. Mounted /v1 proxy directly inside SweatUiApp
+            let r_v1_models = http.call(.Get, "/v1/models")
+            assert r_v1_models.status == 200u16
+            assert response_body_text(r_v1_models)?.contains("deepseek/deepseek-chat")
+
+            let r_v1_chat = http.call(
+                .Post,
+                "/v1/chat/completions",
+                "Content-Type: application/json",
+                "{\"model\":\"w-backup\",\"messages\":[{\"role\":\"user\",\"content\":\"hello proxy\"}]}",
+            )
+            assert r_v1_chat.status == 200u16
+            assert response_body_text(r_v1_chat)?.contains("UI_HARNESS_OK")
+
+            let r_v1_msg = http.call(
+                .Post,
+                "/v1/messages",
+                "Content-Type: application/json",
+                "{\"model\":\"w-backup\",\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":\"hello claude\"}]}",
+            )
+            assert r_v1_msg.status == 200u16
+            let anth_body = response_body_text(r_v1_msg)?
+            assert anth_body.contains("\"type\":\"message\"")
+            assert anth_body.contains("UI_HARNESS_OK")
         }
     }
 }
