@@ -1,0 +1,10 @@
+/fetcher/target
+*.exe
+sweat
+.blood/
+.blood-cache
+sweat.db
+sweat.db-wal
+sweat.db-shm
+sweat.db-journal
+.DS_Store

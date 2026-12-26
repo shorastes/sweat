@@ -1,0 +1,138 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-03-01T00:00:00Z",
+  "items": [
+    {
+      "id": "blood",
+      "kind": "skill",
+      "name": "Blood Language Skill",
+      "description": "Official skill for writing, checking, testing, and building programs in the Blood programming language.",
+      "source": "github:anomalyco/blood@dev/skills/blood",
+      "repo": "anomalyco/blood",
+      "ref": "dev",
+      "path": "skills/blood",
+      "tags": ["blood", "language", "compiler", "official"],
+      "homepage": "https://github.com/anomalyco/blood"
+    },
+    {
+      "id": "rust-systems",
+      "kind": "skill",
+      "name": "Rust Systems & CLI Patterns",
+      "description": "Best practices for building fast, safe Rust CLIs with structured error handling, async I/O, and zero-copy parsing.",
+      "source": "github:sweat-hub/skills@main/rust-systems/SKILL.md",
+      "repo": "sweat-hub/skills",
+      "ref": "main",
+      "path": "rust-systems/SKILL.md",
+      "tags": ["rust", "cli", "systems", "cargo"],
+      "homepage": "https://github.com/sweat-hub/skills"
+    },
+    {
+      "id": "code-review",
+      "kind": "skill",
+      "name": "Security & Diff Code Review",
+      "description": "Structured diff review workflow checking correctness, edge cases, blast radius, and security boundaries.",
+      "source": "github:sweat-hub/skills@main/code-review",
+      "repo": "sweat-hub/skills",
+      "ref": "main",
+      "path": "code-review",
+      "tags": ["review", "security", "audit", "git"],
+      "homepage": "https://github.com/sweat-hub/skills"
+    },
+    {
+      "id": "test-driven-dev",
+      "kind": "skill",
+      "name": "Test-Driven Development",
+      "description": "Red-green-refactor workflow guiding agents to write minimal failing tests before implementing changes.",
+      "source": "github:sweat-hub/skills@main/test-driven-dev/SKILL.md",
+      "repo": "sweat-hub/skills",
+      "ref": "main",
+      "path": "test-driven-dev/SKILL.md",
+      "tags": ["testing", "tdd", "quality"],
+      "homepage": "https://github.com/sweat-hub/skills"
+    },
+    {
+      "id": "core-engineering",
+      "kind": "instruction",
+      "name": "Core Engineering Guidelines",
+      "description": "Concise repository rules for small diffs, explicit error handling, reproducible builds, and clear commit boundaries.",
+      "source": "github:sweat-hub/instructions@main/core-engineering.md",
+      "repo": "sweat-hub/instructions",
+      "ref": "main",
+      "path": "core-engineering.md",
+      "tags": ["instructions", "guidelines", "engineering"],
+      "homepage": "https://github.com/sweat-hub/instructions"
+    },
+    {
+      "id": "security-baseline",
+      "kind": "instruction",
+      "name": "Security Baseline Rules",
+      "description": "Agent guardrails for secret hygiene, input validation, path traversal prevention, and least-privilege defaults.",
+      "source": "github:sweat-hub/instructions@main/security-baseline.md",
+      "repo": "sweat-hub/instructions",
+      "ref": "main",
+      "path": "security-baseline.md",
+      "tags": ["security", "secrets", "instructions", "appsec"],
+      "homepage": "https://github.com/sweat-hub/instructions"
+    },
+    {
+      "id": "git-guard",
+      "kind": "plugin",
+      "name": "Git Guard",
+      "description": "Safety hooks that prevent destructive force-pushes, accidental secret commits, and unreviewed edits on protected branches.",
+      "source": "github:sweat-hub/plugins@main/git-guard",
+      "repo": "sweat-hub/plugins",
+      "ref": "main",
+      "path": "git-guard",
+      "tags": ["git", "hooks", "safety", "plugin"],
+      "homepage": "https://github.com/sweat-hub/plugins"
+    },
+    {
+      "id": "spec-sync",
+      "kind": "plugin",
+      "name": "Spec Sync",
+      "description": "Detects drift between project specification documents and implementation modules during agent sessions.",
+      "source": "github:sweat-hub/plugins@main/spec-sync",
+      "repo": "sweat-hub/plugins",
+      "ref": "main",
+      "path": "spec-sync",
+      "tags": ["specs", "docs", "drift", "plugin"],
+      "homepage": "https://github.com/sweat-hub/plugins"
+    },
+    {
+      "id": "mcp-filesystem",
+      "kind": "mcp",
+      "name": "Filesystem MCP Server",
+      "description": "Model Context Protocol server providing sandboxed read/write access to the active project workspace.",
+      "source": "github:modelcontextprotocol/servers@main/src/filesystem",
+      "repo": "modelcontextprotocol/servers",
+      "ref": "main",
+      "path": "src/filesystem",
+      "tags": ["mcp", "filesystem", "files", "local"],
+      "homepage": "https://github.com/modelcontextprotocol/servers"
+    },
+    {
+      "id": "mcp-github",
+      "kind": "mcp",
+      "name": "GitHub MCP Server",
+      "description": "Model Context Protocol server for inspecting issues, pull requests, branches, and repository metadata on GitHub.",
+      "source": "github:modelcontextprotocol/servers@main/src/github",
+      "repo": "modelcontextprotocol/servers",
+      "ref": "main",
+      "path": "src/github",
+      "tags": ["mcp", "github", "issues", "pull-requests"],
+      "homepage": "https://github.com/modelcontextprotocol/servers"
+    },
+    {
+      "id": "mcp-sqlite",
+      "kind": "mcp",
+      "name": "SQLite MCP Server",
+      "description": "Model Context Protocol server for querying schemas and inspecting local SQLite databases.",
+      "source": "github:modelcontextprotocol/servers@main/src/sqlite",
+      "repo": "modelcontextprotocol/servers",
+      "ref": "main",
+      "path": "src/sqlite",
+      "tags": ["mcp", "sqlite", "database", "sql"],
+      "homepage": "https://github.com/modelcontextprotocol/servers"
+    }
+  ]
+}

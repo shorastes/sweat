@@ -1,0 +1,830 @@
+namespace sweat.core
+
+pub const SWEAT_VERSION: str = "0.1.0"
+
+/// Global CLI options applicable to every Sweat subcommand.
+@derive(Eq, Show)
+pub struct GlobalOpts {
+    pub manifest_path: str
+    pub home_dir: str
+    pub fetcher_path: str
+}
+
+/// Parsed Sweat subcommand.
+@derive(Eq, Show)
+pub enum Command {
+    Help
+    Version
+    Init
+    Update
+    Search { term: str }
+    Add { source: str }
+    List
+    Sync { target: str }
+    Ui {
+        port: u16
+        host: str
+        ui_dir: str
+        no_open: bool
+    }
+}
+
+/// Result of running the core registry update pipeline.
+@derive(std.Json, Eq, Show)
+pub struct UpdateResult {
+    pub source_url: str
+    pub not_modified: bool
+    pub indexed_count: u64
+}
+
+/// Result of running the core package add pipeline.
+@derive(std.Json, Eq, Show)
+pub struct AddResult {
+    pub id: str
+    pub kind: str
+    pub source: str
+    pub git_ref: str
+    pub file_count: u64
+    pub dest_dir: str
+    pub strategy: str
+}
+
+/// Combined result of CLI argument parsing.
+@derive(Eq, Show)
+pub struct ParsedCli {
+    pub opts: GlobalOpts
+    pub cmd: Command
+}
+
+/// Returns the formatted CLI help text.
+pub fn help_text() -> str {
+    let body = """
+Sweat Hub ($SWEAT_VERSION) — Written in Blood and Sweat
+Local-first, zero-server Agent Hub for OpenCode, Codex, and Claude Code.
+
+USAGE:
+  sweat [OPTIONS] <COMMAND> [ARGS]
+
+COMMANDS:
+  init                       Create sweat.yaml and initialize ~/.sweat/ store
+  update                     Fetch configured registry into ~/.sweat/index.db (ETag cached)
+  search <term>              Search cached registry entries instantaneously offline
+  add <source>               Install a registry ID or github:owner/repo[@ref][/path]
+  list                       List all items in sweat.yaml with active/inactive status
+  sync <opencode|codex|claude>
+                             Export enabled items to the target agent's native config
+  ui [UI_OPTIONS]            Launch the local Sweat Hub dark-mode Web UI (default :3333)
+  help                       Show this help message
+
+OPTIONS:
+  --manifest <path>          Path to sweat.yaml (default: ./sweat.yaml)
+  --home <dir>               Sweat data directory (default: ~/.sweat)
+  --fetcher <path>           Path to sweat-fetcher executable (auto-discovered by default)
+  --port <port>              Port for 'sweat ui' (default: 3333)
+  --host <addr>              Bind address for 'sweat ui' (default: 127.0.0.1)
+  --ui-dir <dir>             Static UI assets directory for 'sweat ui' (default: auto)
+  --no-open                  Do not attempt to auto-open a browser for 'sweat ui'
+  -h, --help                 Show help information
+  -V, --version              Show version
+"""
+    "$body\n"
+}
+
+/// Parses CLI arguments (starting at arg 0, excluding program name).
+pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
+    let manifest_path = "sweat.yaml"
+    let home_dir = ""
+    let fetcher_path = ""
+    let ui_port: u16 = 3333u16
+    let ui_host = "127.0.0.1"
+    let ui_dir = ""
+    let ui_no_open = false
+    let saw_ui_flag = false
+    let positionals: Vec<str> = []
+
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            return ParsedCli {
+                opts: GlobalOpts { manifest_path, home_dir, fetcher_path },
+                cmd: .Help,
+            }
+        }
+        if arg == "-V" || arg == "--version" {
+            return ParsedCli {
+                opts: GlobalOpts { manifest_path, home_dir, fetcher_path },
+                cmd: .Version,
+            }
+        }
+        if arg == "--manifest" {
+            if i + 1 >= args.len() {
+                fail .InvalidArgs { message: "--manifest requires a file path" }
+            }
+            manifest_path = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if arg == "--home" {
+            if i + 1 >= args.len() {
+                fail .InvalidArgs { message: "--home requires a directory path" }
+            }
+            home_dir = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if arg == "--fetcher" {
+            if i + 1 >= args.len() {
+                fail .InvalidArgs { message: "--fetcher requires a binary path" }
+            }
+            fetcher_path = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if arg == "--port" {
+            if i + 1 >= args.len() {
+                fail .InvalidArgs { message: "--port requires a port number (1-65535)" }
+            }
+            let raw_port = args[i + 1].trim()
+            let parsed_port = std.num.parse_u64(raw_port) catch {
+                std.Malformed { .. } => {
+                    fail .InvalidArgs { message: "invalid --port '$raw_port' (expected 1-65535)" }
+                }
+                std.Overflow { .. } => {
+                    fail .InvalidArgs { message: "invalid --port '$raw_port' (expected 1-65535)" }
+                }
+            }
+            if parsed_port == 0u64 || parsed_port > 65535u64 {
+                fail .InvalidArgs { message: "invalid --port '$raw_port' (expected 1-65535)" }
+            }
+            ui_port = parsed_port.to_u16()
+            saw_ui_flag = true
+            i += 2
+            continue
+        }
+        if arg == "--host" {
+            if i + 1 >= args.len() {
+                fail .InvalidArgs { message: "--host requires an IPv4 address or 'localhost'" }
+            }
+            ui_host = args[i + 1].trim()
+            if ui_host.is_empty() {
+                fail .InvalidArgs { message: "--host cannot be empty" }
+            }
+            saw_ui_flag = true
+            i += 2
+            continue
+        }
+        if arg == "--ui-dir" {
+            if i + 1 >= args.len() {
+                fail .InvalidArgs { message: "--ui-dir requires a directory path" }
+            }
+            ui_dir = args[i + 1].trim()
+            saw_ui_flag = true
+            i += 2
+            continue
+        }
+        if arg == "--no-open" {
+            ui_no_open = true
+            saw_ui_flag = true
+            i += 1
+            continue
+        }
+        if arg.starts_with("-") {
+            fail .InvalidArgs { message: "unknown option '$arg' (run 'sweat --help')" }
+        }
+        positionals.push(arg.clone())
+        i += 1
+    }
+
+    let opts = GlobalOpts { manifest_path, home_dir, fetcher_path }
+    if positionals.is_empty() {
+        if saw_ui_flag {
+            fail .InvalidArgs { message: "UI options (--port/--host/--ui-dir/--no-open) require the 'ui' subcommand" }
+        }
+        return ParsedCli { opts, cmd: .Help }
+    }
+
+    let sub = positionals[0].clone()
+    if sub == "ui" {
+        if positionals.len() > 1 {
+            fail .InvalidArgs { message: "'sweat ui' takes no positional arguments" }
+        }
+        return ParsedCli {
+            opts,
+            cmd: .Ui {
+                port: ui_port,
+                host: ui_host,
+                ui_dir,
+                no_open: ui_no_open,
+            },
+        }
+    }
+    if saw_ui_flag {
+        fail .InvalidArgs { message: "UI options (--port/--host/--ui-dir/--no-open) are only valid with 'sweat ui'" }
+    }
+    if sub == "help" {
+        return ParsedCli { opts, cmd: .Help }
+    }
+    if sub == "version" {
+        return ParsedCli { opts, cmd: .Version }
+    }
+    if sub == "init" {
+        if positionals.len() > 1 {
+            fail .InvalidArgs { message: "'sweat init' takes no positional arguments" }
+        }
+        return ParsedCli { opts, cmd: .Init }
+    }
+    if sub == "update" {
+        if positionals.len() > 1 {
+            fail .InvalidArgs { message: "'sweat update' takes no positional arguments" }
+        }
+        return ParsedCli { opts, cmd: .Update }
+    }
+    if sub == "search" {
+        if positionals.len() < 2 {
+            fail .InvalidArgs { message: "usage: sweat search <term>" }
+        }
+        let terms = positionals.slice(1, positionals.len())
+        return ParsedCli { opts, cmd: .Search { term: std.text.join(terms, " ") } }
+    }
+    if sub == "add" {
+        if positionals.len() != 2 {
+            fail .InvalidArgs { message: "usage: sweat add <registry-id | github:owner/repo[@ref][/path]>" }
+        }
+        return ParsedCli { opts, cmd: .Add { source: positionals[1].clone() } }
+    }
+    if sub == "list" {
+        if positionals.len() > 1 {
+            fail .InvalidArgs { message: "'sweat list' takes no positional arguments" }
+        }
+        return ParsedCli { opts, cmd: .List }
+    }
+    if sub == "sync" {
+        if positionals.len() != 2 {
+            fail .InvalidArgs { message: "usage: sweat sync <opencode|codex|claude>" }
+        }
+        let target = to_ascii_lower(positionals[1].trim())
+        if target != "opencode" && target != "codex" && target != "claude" {
+            fail .InvalidArgs {
+                message: "unsupported sync target '${positionals[1]}' (expected opencode, codex, or claude)",
+            }
+        }
+        return ParsedCli { opts, cmd: .Sync { target } }
+    }
+
+    fail .InvalidArgs { message: "unknown command '$sub' (run 'sweat --help')" }
+}
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { CoreError } {
+    std.sys.Stdio.write_out(std.bytes.of_str(text).view_of()) catch {
+        std.sys.IoError { .. } => {
+            fail .Io { message: "failed to write to stdout" }
+        }
+    }
+}
+
+/// Resolves the Sweat home directory from CLI options or environment variables.
+pub fn resolve_home_dir(opts: GlobalOpts) -> str needs { std.sys.Env } fails { CoreError } {
+    if !opts.home_dir.trim().is_empty() {
+        return opts.home_dir.trim()
+    }
+    if std.sys.Env.var("SWEAT_HOME") is .Some(sh) {
+        if !sh.trim().is_empty() {
+            return sh.trim()
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.trim().is_empty() {
+            return std.path.join(home.trim(), ".sweat")
+        }
+    }
+    if std.sys.Env.var("USERPROFILE") is .Some(up) {
+        if !up.trim().is_empty() {
+            return std.path.join(up.trim(), ".sweat")
+        }
+    }
+    fail .Io { message: "unable to determine home directory (set HOME or pass --home <dir>)" }
+}
+
+/// Ensures `<home>/packages`, `<home>/cache`, and `<home>/index.db` exist and returns the DB path.
+pub fn ensure_home_layout(home_dir: str) -> str needs { std.sys.Fs } fails { CoreError } {
+    let pkgs_dir = std.path.join(home_dir, "packages")
+    let cache_dir = std.path.join(home_dir, "cache")
+    let db_path = std.path.join(home_dir, "index.db")
+
+    std.sys.Fs.make_dir_all(home_dir) catch {
+        std.sys.IoError { .. } => {
+            fail .Io { message: "failed to create sweat home directory '$home_dir'" }
+        }
+    }
+    std.sys.Fs.make_dir_all(pkgs_dir) catch {
+        std.sys.IoError { .. } => {
+            fail .Io { message: "failed to create packages directory '$pkgs_dir'" }
+        }
+    }
+    std.sys.Fs.make_dir_all(cache_dir) catch {
+        std.sys.IoError { .. } => {
+            fail .Io { message: "failed to create cache directory '$cache_dir'" }
+        }
+    }
+    init_store(db_path)?
+    db_path
+}
+
+/// Returns the current wall-clock timestamp formatted as RFC 3339.
+pub fn now_rfc3339() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+/// Returns the project directory containing `manifest_path`.
+pub fn project_dir_for_manifest(manifest_path: str) -> str {
+    let parent_opt: Option<str> = try { .Some(std.path.parent(manifest_path)?) } catch { NotFound { .. } => .None }
+    match parent_opt {
+        .Some(p) => if p.is_empty() { "." } else { p },
+        .None => ".",
+    }
+}
+
+/// Returns true if `path` exists on disk, swallowing I/O errors as false.
+pub fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn cmd_init(opts: GlobalOpts) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { CoreError } {
+    let home = resolve_home_dir(opts)?
+    let db_path = ensure_home_layout(home)?
+
+    if fs_exists(opts.manifest_path) {
+        write_stdout("Manifest already exists at ${opts.manifest_path}\n")?
+    } else {
+        write_manifest_file(opts.manifest_path, default_manifest())?
+        write_stdout("Created ${opts.manifest_path}\n")?
+    }
+    write_stdout("Initialized Sweat store at $db_path\n")?
+
+    let fetcher_res = try resolve_fetcher_path(opts.fetcher_path)
+    if fetcher_res is .Ok(fpath) {
+        let ping_res = try fetcher_ping(fpath)
+        if ping_res is .Ok(info) {
+            let token_state = if info.github_token_present { "configured" } else { "not set" }
+            write_stdout("Fetcher ready: $fpath (v${info.fetcher_version}, GITHUB_TOKEN: $token_state)\n")?
+        }
+    }
+}
+
+/// Executes the core registry update pipeline (ETag cached or local file:// path).
+pub fn run_update(
+    opts: GlobalOpts,
+    override_url: str = "",
+) -> UpdateResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { CoreError } {
+    let home = resolve_home_dir(opts)?
+    let db_path = ensure_home_layout(home)?
+    let cache_path = std.path.join(std.path.join(home, "cache"), "registry.json")
+
+    let reg_url = DEFAULT_REGISTRY_URL
+    if !override_url.trim().is_empty() {
+        reg_url = override_url.trim()
+    } else if fs_exists(opts.manifest_path) {
+        let m = read_manifest_file(opts.manifest_path)?
+        if !m.registry_url.is_empty() {
+            reg_url = m.registry_url
+        }
+    }
+
+    // Support local file registry path or file:// URL for offline / test workflows.
+    let local_source = ""
+    if reg_url.starts_with("file://") {
+        local_source = reg_url[7..reg_url.len()].clone()
+    } else if !reg_url.starts_with("http://") && !reg_url.starts_with("https://") {
+        local_source = reg_url.clone()
+    }
+
+    let raw_json = ""
+    let new_etag: Option<str> = .None
+    if !local_source.is_empty() {
+        raw_json = std.sys.Fs.read_text(local_source) catch {
+            std.sys.IoError { .. } => {
+                fail .Io { message: "failed to read local registry '$local_source'" }
+            }
+            std.Malformed { .. } => {
+                fail .StoreError { message: "local registry '$local_source' is not valid UTF-8" }
+            }
+        }
+        std.sys.write_text(cache_path, raw_json) catch {
+            std.sys.IoError { .. } => {
+                fail .Io { message: "failed to write cached registry '$cache_path'" }
+            }
+        }
+    } else {
+        let fetcher = resolve_fetcher_path(opts.fetcher_path)?
+        let prev_etag = get_meta(db_path, "registry_etag")?
+        let prev_url = get_meta(db_path, "registry_url")? ?? ""
+        let send_etag: Option<str> = if prev_url == reg_url { prev_etag } else { .None }
+
+        let fetched = fetcher_fetch_registry(fetcher, reg_url, cache_path, send_etag)?
+        if fetched.not_modified {
+            let cached = search_registry(db_path, "")?
+            return UpdateResult {
+                source_url: reg_url,
+                not_modified: true,
+                indexed_count: cached.len(),
+            }
+        }
+        new_etag = fetched.etag
+        raw_json = std.sys.Fs.read_text(cache_path) catch {
+            std.sys.IoError { .. } => {
+                fail .Io { message: "failed to read fetched registry '$cache_path'" }
+            }
+            std.Malformed { .. } => {
+                fail .StoreError { message: "fetched registry '$cache_path' is not valid UTF-8" }
+            }
+        }
+    }
+
+    let reg_doc = parse_registry_json(raw_json)?
+    let updated_at = if !reg_doc.updated_at.is_empty() { reg_doc.updated_at } else { now_rfc3339() }
+    let count = reg_doc.items.len()
+    replace_registry_entries(db_path, reg_doc.items, updated_at)?
+    set_meta(db_path, "registry_url", reg_url)?
+    set_meta(db_path, "registry_updated_at", updated_at)?
+    if new_etag is .Some(et) {
+        if !et.is_empty() {
+            set_meta(db_path, "registry_etag", et)?
+        }
+    }
+    UpdateResult {
+        source_url: reg_url,
+        not_modified: false,
+        indexed_count: count,
+    }
+}
+
+priv fn cmd_update(opts: GlobalOpts) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { CoreError } {
+    let res = run_update(opts, "")?
+    if res.not_modified {
+        write_stdout("Registry is already up to date (${res.source_url})\n")?
+    } else {
+        write_stdout("Updated registry index: ${res.indexed_count} items from ${res.source_url}\n")?
+    }
+}
+
+priv fn cmd_search(opts: GlobalOpts, term: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { CoreError } {
+    let home = resolve_home_dir(opts)?
+    let db_path = ensure_home_layout(home)?
+    let results = search_registry(db_path, term)?
+
+    if results.is_empty() {
+        write_stdout("No registry packages found matching '$term'. Run 'sweat update' to refresh the index.\n")?
+        return
+    }
+    write_stdout("Found ${results.len()} package(s) matching '$term':\n")?
+    for item in results {
+        let title = if item.name.is_empty() { item.id } else { item.name }
+        write_stdout("  ${item.id}  [${item.kind}]  $title\n")?
+        if !item.description.is_empty() {
+            write_stdout("    ${item.description}\n")?
+        }
+        write_stdout("    source: ${item.source}\n")?
+    }
+}
+
+priv fn copy_dir_recursive(src: str, dst: str) needs { std.sys.Fs } fails { CoreError } {
+    std.sys.Fs.make_dir_all(dst) catch {
+        std.sys.IoError { .. } => {
+            fail .Io { message: "failed to create directory '$dst'" }
+        }
+    }
+    let entries = std.sys.Fs.list(src) catch {
+        std.sys.IoError { .. } => {
+            fail .Io { message: "failed to list directory '$src'" }
+        }
+    }
+    for e in entries {
+        let s_path = std.path.join(src, e.name)
+        let d_path = std.path.join(dst, e.name)
+        match e.kind {
+            .Dir => copy_dir_recursive(s_path, d_path)?,
+            .File => {
+                let bytes = std.sys.Fs.read(s_path) catch {
+                    std.sys.IoError { .. } => {
+                        fail .Io { message: "failed to read '$s_path'" }
+                    }
+                }
+                std.sys.Fs.write(d_path, bytes) catch {
+                    std.sys.IoError { .. } => {
+                        fail .Io { message: "failed to write '$d_path'" }
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+/// Executes the core `add` pipeline (registry lookup or GitHub source -> fetcher -> store -> sweat.yaml).
+pub fn run_add(
+    opts: GlobalOpts,
+    raw_source: str,
+) -> AddResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { CoreError } {
+    let home = resolve_home_dir(opts)?
+    let db_path = ensure_home_layout(home)?
+    let packages_dir = std.path.join(home, "packages")
+    let fetcher = resolve_fetcher_path(opts.fetcher_path)?
+
+    let parsed = parse_source(raw_source)?
+    let reg_kind = ""
+    let reg_desc = ""
+    let pkg_id = parsed.slug.clone()
+    let canonical_source = parsed.raw.clone()
+
+    if !parsed.is_github {
+        let .Some(entry) = get_registry_entry(db_path, parsed.raw)? else {
+            fail .NotFound {
+                message: "package '${parsed.raw}' not found in local registry index (run 'sweat update' or pass github:owner/repo)",
+            }
+        }
+        pkg_id = entry.id.clone()
+        reg_kind = entry.kind.clone()
+        reg_desc = entry.description.clone()
+        canonical_source = entry.source.clone()
+        parsed = parse_source(entry.source)?
+        if !entry.git_ref.is_empty() && parsed.git_ref.is_empty() {
+            parsed.git_ref = entry.git_ref.clone()
+        }
+        if !entry.path.is_empty() && parsed.path.is_empty() {
+            parsed.path = entry.path.clone()
+            parsed.is_direct_file = is_known_file_path(entry.path)
+        }
+    }
+
+    // If git_ref is already known, fetch directly into <packages_dir>/<id>/<git_ref>.
+    // If git_ref is omitted, fetch into a staging cache dir first, then place under <packages_dir>/<id>/<resolved_ref>.
+    let fetch_dest = if !parsed.git_ref.is_empty() {
+        package_install_dir(packages_dir, pkg_id, parsed.git_ref)
+    } else {
+        std.path.join(std.path.join(home, "cache"), "staging-$pkg_id")
+    }
+    std.sys.Fs.make_dir_all(fetch_dest) catch {
+        std.sys.IoError { .. } => {
+            fail .Io { message: "failed to create destination directory '$fetch_dest'" }
+        }
+    }
+
+    let artifact = if parsed.is_direct_file {
+        fetcher_fetch_file(
+            fetcher,
+            FetchFileParams {
+                owner: parsed.owner.clone(),
+                repo: parsed.repo.clone(),
+                git_ref: parsed.git_ref.clone(),
+                path: parsed.path.clone(),
+                dest_dir: fetch_dest.clone(),
+            },
+        )?
+    } else {
+        fetcher_fetch_repo(
+            fetcher,
+            FetchRepoParams {
+                owner: parsed.owner.clone(),
+                repo: parsed.repo.clone(),
+                git_ref: parsed.git_ref.clone(),
+                subpath: parsed.path.clone(),
+                dest_dir: fetch_dest.clone(),
+            },
+        )?
+    }
+
+    let final_ref = if !artifact.resolved_ref.is_empty() { artifact.resolved_ref.clone() } else { parsed.git_ref.clone() }
+    let final_dir = package_install_dir(packages_dir, pkg_id, final_ref)
+    if fetch_dest != final_dir {
+        copy_dir_recursive(fetch_dest, final_dir)?
+    }
+
+    let final_kind = if !reg_kind.is_empty() { reg_kind.clone() } else { artifact.detected_kind.clone() }
+    let entrypoint = artifact.entrypoint.clone() ?? ""
+    let now = now_rfc3339()
+
+    // Record in SQLite installed_packages
+    upsert_installed_package(
+        db_path,
+        sweat.types.InstalledPkg {
+            id: pkg_id.clone(),
+            kind: final_kind.clone(),
+            source: canonical_source.clone(),
+            git_ref: final_ref.clone(),
+            local_dir: final_dir.clone(),
+            entrypoint: entrypoint.clone(),
+            sha256: artifact.sha256.clone(),
+            installed_at: now,
+        },
+    )?
+
+    // Load or initialize sweat.yaml and upsert item
+    let manifest = if fs_exists(opts.manifest_path) {
+        read_manifest_file(opts.manifest_path)?
+    } else {
+        default_manifest()
+    }
+
+    if final_kind == "mcp" {
+        upsert_mcp_server(
+            mut manifest,
+            move sweat.types.McpServer {
+                id: pkg_id.clone(),
+                command: "npx",
+                args: ["-y", pkg_id.clone()],
+                env: [],
+                url: "",
+                enabled: true,
+                description: reg_desc.clone(),
+            },
+        )
+    } else {
+        upsert_package_item(
+            mut manifest,
+            move sweat.types.PackageItem {
+                id: pkg_id.clone(),
+                kind: final_kind.clone(),
+                source: canonical_source.clone(),
+                git_ref: final_ref.clone(),
+                path: parsed.path.clone(),
+                entrypoint: entrypoint.clone(),
+                enabled: true,
+                description: reg_desc.clone(),
+            },
+        )
+    }
+    write_manifest_file(opts.manifest_path, manifest)?
+
+    AddResult {
+        id: pkg_id,
+        kind: final_kind,
+        source: canonical_source,
+        git_ref: final_ref,
+        file_count: artifact.file_count,
+        dest_dir: final_dir,
+        strategy: artifact.strategy,
+    }
+}
+
+priv fn cmd_add(opts: GlobalOpts, raw_source: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { CoreError } {
+    let added = run_add(opts, raw_source)?
+    write_stdout("Added ${added.id} [${added.kind}] via ${added.strategy} (${added.file_count} file(s), ref=${added.git_ref})\n")?
+    write_stdout("  stored:   ${added.dest_dir}\n")?
+    write_stdout("  manifest: ${opts.manifest_path}\n")?
+}
+
+priv fn cmd_list(opts: GlobalOpts) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { CoreError } {
+    let m = read_manifest_file(opts.manifest_path)?
+    write_stdout("Sweat Manifest (${opts.manifest_path}, v${m.version})\n")?
+    write_stdout("Registry: ${m.registry_url}\n\n")?
+
+    let total: u64 = 0
+    for item in m.instructions {
+        let status = if item.enabled { "active" } else { "inactive" }
+        let ref_s = if item.git_ref.is_empty() { "-" } else { item.git_ref }
+        write_stdout("  [$status] instruction  ${item.id}  ref=$ref_s  ${item.source}\n")?
+        total += 1
+    }
+    for item in m.skills {
+        let status = if item.enabled { "active" } else { "inactive" }
+        let ref_s = if item.git_ref.is_empty() { "-" } else { item.git_ref }
+        write_stdout("  [$status] skill        ${item.id}  ref=$ref_s  ${item.source}\n")?
+        total += 1
+    }
+    for item in m.plugins {
+        let status = if item.enabled { "active" } else { "inactive" }
+        let ref_s = if item.git_ref.is_empty() { "-" } else { item.git_ref }
+        write_stdout("  [$status] plugin       ${item.id}  ref=$ref_s  ${item.source}\n")?
+        total += 1
+    }
+    for srv in m.mcp_servers {
+        let status = if srv.enabled { "active" } else { "inactive" }
+        let target = if !srv.command.is_empty() { srv.command } else { srv.url }
+        write_stdout("  [$status] mcp          ${srv.id}  cmd=$target\n")?
+        total += 1
+    }
+
+    if total == 0 {
+        write_stdout("  (no items configured — run 'sweat add <source>' to add packages)\n")?
+    }
+
+    let home_res = try resolve_home_dir(opts)
+    if home_res is .Ok(home) {
+        let db_path = std.path.join(home, "index.db")
+        if fs_exists(db_path) {
+            let installed = list_installed_packages(db_path)?
+            let recent = list_sync_history(db_path, 1)?
+            if recent.is_empty() {
+                write_stdout("\nStore: ${installed.len()} cached package(s), no syncs recorded yet.\n")?
+            } else {
+                let last = recent[0]
+                write_stdout("\nStore: ${installed.len()} cached package(s), last sync: ${last.target} (${last.synced_at})\n")?
+            }
+        }
+    }
+}
+
+/// Executes the core `sync` pipeline for `opencode`, `codex`, or `claude` and records `sync_history`.
+pub fn run_sync(
+    opts: GlobalOpts,
+    raw_target: str,
+) -> sweat.types.SyncSummary needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { CoreError } {
+    let target = to_ascii_lower(raw_target.trim())
+    if target != "opencode" && target != "codex" && target != "claude" {
+        fail .InvalidArgs {
+            message: "unsupported sync target '$raw_target' (expected opencode, codex, or claude)",
+        }
+    }
+    let home = resolve_home_dir(opts)?
+    let db_path = ensure_home_layout(home)?
+    let packages_dir = std.path.join(home, "packages")
+    let manifest = read_manifest_file(opts.manifest_path)?
+    let project_dir = project_dir_for_manifest(opts.manifest_path)
+
+    let summary = if target == "opencode" {
+        sweat.adapters.sync_opencode(manifest, packages_dir, project_dir) catch {
+            std.sys.IoError { .. } => {
+                fail .Io { message: "opencode sync failed due to I/O error" }
+            }
+            std.Malformed { .. } => {
+                fail .ManifestError { message: "opencode sync failed due to malformed UTF-8 content" }
+            }
+        }
+    } else if target == "codex" {
+        sweat.adapters.sync_codex(manifest, packages_dir, project_dir) catch {
+            std.sys.IoError { .. } => {
+                fail .Io { message: "codex sync failed due to I/O error" }
+            }
+            std.Malformed { .. } => {
+                fail .ManifestError { message: "codex sync failed due to malformed UTF-8 content" }
+            }
+        }
+    } else {
+        sweat.adapters.sync_claude(manifest, packages_dir, project_dir) catch {
+            std.sys.IoError { .. } => {
+                fail .Io { message: "claude sync failed due to I/O error" }
+            }
+            std.Malformed { .. } => {
+                fail .ManifestError { message: "claude sync failed due to malformed UTF-8 content" }
+            }
+        }
+    }
+
+    record_sync(db_path, project_dir, summary, now_rfc3339())?
+    summary
+}
+
+priv fn cmd_sync(opts: GlobalOpts, target: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { CoreError } {
+    let project_dir = project_dir_for_manifest(opts.manifest_path)
+    let summary = run_sync(opts, target)?
+
+    write_stdout("Synced target '${summary.target}' into $project_dir:\n")?
+    write_stdout("  instructions: ${summary.instructions_synced}\n")?
+    write_stdout("  skills:       ${summary.skills_synced}\n")?
+    write_stdout("  plugins:      ${summary.plugins_synced}\n")?
+    write_stdout("  mcp_servers:  ${summary.mcp_servers_synced}\n")?
+    if !summary.files_written.is_empty() {
+        write_stdout("  files written:\n")?
+        for f in summary.files_written {
+            write_stdout("    - $f\n")?
+        }
+    }
+}
+
+priv fn dispatch(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals } fails { CoreError } {
+    let parsed = parse_cli(args)?
+    match parsed.cmd {
+        .Help => write_stdout(help_text())?,
+        .Version => write_stdout("sweat $SWEAT_VERSION (Written in Blood and Sweat)\n")?,
+        .Init => cmd_init(parsed.opts)?,
+        .Update => cmd_update(parsed.opts)?,
+        .Search { term } => cmd_search(parsed.opts, term)?,
+        .Add { source } => cmd_add(parsed.opts, source)?,
+        .List => cmd_list(parsed.opts)?,
+        .Sync { target } => cmd_sync(parsed.opts, target)?,
+        .Ui { port, host, ui_dir, no_open } => {
+            sweat.ui.serve_ui(
+                parsed.opts,
+                sweat.ui.UiServerOpts {
+                    port,
+                    host,
+                    ui_dir,
+                    no_open,
+                },
+            )?
+        },
+    }
+}
+
+/// Top-level CLI runner returning the POSIX exit code (0 on success, 1 on error).
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals } {
+    let res = try dispatch(args)
+    match res {
+        .Ok(_) => 0,
+        .Err(err) => {
+            std.sys.Stdio.eprintln(format_error(err))
+            1
+        },
+    }
+}

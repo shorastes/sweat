@@ -1,0 +1,467 @@
+namespace sweat.ui
+
+@derive(std.Json)
+priv struct StatusResp {
+    pub ok: bool
+    pub data: StatusData
+}
+
+@derive(std.Json)
+priv struct ItemsResp {
+    pub ok: bool
+    pub data: ItemsData
+}
+
+@derive(std.Json)
+priv struct ContentResp {
+    pub ok: bool
+    pub data: ItemContentData
+}
+
+@derive(std.Json)
+priv struct ToggleResp {
+    pub ok: bool
+    pub data: ToggleData
+}
+
+@derive(std.Json)
+priv struct SearchResp {
+    pub ok: bool
+    pub data: SearchData
+}
+
+@derive(std.Json)
+priv struct SyncResp {
+    pub ok: bool
+    pub data: sweat.types.SyncSummary
+}
+
+@derive(std.Json)
+priv struct UpdateResp {
+    pub ok: bool
+    pub data: UpdateData
+}
+
+@derive(std.Json)
+priv struct ErrorDetail {
+    pub code: str
+    pub message: str
+}
+
+@derive(std.Json)
+priv struct ErrorResp {
+    pub ok: bool
+    pub error: ErrorDetail
+}
+
+priv fn response_body_text(resp: http.Response) -> str fails { std.Malformed } {
+    match resp.body {
+        .Text(s) => s.clone(),
+        .Bytes(v) => std.text.from_utf8_slice(v.view_of())?,
+        _ => "",
+    }
+}
+
+priv fn setup_fixture_workspace(root: str) -> UiConfig needs { std.sys.Fs } fails { std.sys.IoError, sweat.core.CoreError } {
+    let home_dir = std.path.join(root, "home")
+    let proj_dir = std.path.join(root, "proj")
+    let ui_dir = std.path.join(root, "ui")
+    let assets_dir = std.path.join(ui_dir, "assets")
+
+    std.sys.Fs.make_dir_all(proj_dir)?
+    std.sys.Fs.make_dir_all(assets_dir)?
+
+    std.sys.write_text(std.path.join(ui_dir, "index.html"), "<!doctype html><html><body>Sweat Hub</body></html>")?
+    std.sys.write_text(std.path.join(ui_dir, "styles.css"), "body { background: #0A0A0B; }")?
+    std.sys.write_text(std.path.join(ui_dir, "app.js"), "console.log('sweat');")?
+    std.sys.write_text(std.path.join(assets_dir, "logo.svg"), "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>")?
+    std.sys.write_text(std.path.join(root, "secret.txt"), "TOP_SECRET_OUTSIDE_UI")?
+
+    let db_path = sweat.core.ensure_home_layout(home_dir)?
+    let reg_file = std.path.join(root, "registry.json")
+    let reg_json = """
+{
+  "schema_version": 1,
+  "updated_at": "2026-03-01T00:00:00Z",
+  "items": [
+    {
+      "id": "blood",
+      "kind": "skill",
+      "name": "Blood Language Skill",
+      "description": "Official Blood language compiler skill",
+      "source": "github:anomalyco/blood@dev/skills/blood",
+      "repo": "anomalyco/blood",
+      "ref": "dev",
+      "path": "skills/blood",
+      "tags": ["blood", "compiler"]
+    },
+    {
+      "id": "core-engineering",
+      "kind": "instruction",
+      "name": "Core Engineering Rules",
+      "description": "Small diffs and explicit errors",
+      "source": "github:sweat-hub/instructions@main/core-engineering.md",
+      "repo": "sweat-hub/instructions",
+      "ref": "main",
+      "path": "core-engineering.md",
+      "tags": ["rules", "engineering"]
+    }
+  ]
+}
+"""
+    std.sys.write_text(reg_file, reg_json)?
+    let reg_doc = sweat.core.parse_registry_json(reg_json)?
+    sweat.core.replace_registry_entries(db_path, reg_doc.items, reg_doc.updated_at)?
+
+    let manifest_path = std.path.join(proj_dir, "sweat.yaml")
+    let manifest = sweat.types.Manifest {
+        version: 1,
+        registry_url: "file://$reg_file",
+        instructions: [
+            sweat.types.PackageItem {
+                id: "core-engineering",
+                kind: "instruction",
+                source: "github:sweat-hub/instructions@main/core-engineering.md",
+                git_ref: "main",
+                path: "core-engineering.md",
+                entrypoint: "core-engineering.md",
+                enabled: true,
+                description: "Small diffs and explicit errors",
+            },
+        ],
+        skills: [
+            sweat.types.PackageItem {
+                id: "blood",
+                kind: "skill",
+                source: "github:anomalyco/blood@dev/skills/blood",
+                git_ref: "dev",
+                path: "skills/blood",
+                entrypoint: "SKILL.md",
+                enabled: true,
+                description: "Official Blood skill",
+            },
+        ],
+        plugins: [],
+        mcp_servers: [
+            sweat.types.McpServer {
+                id: "filesystem",
+                command: "npx",
+                args: ["-y", "@modelcontextprotocol/server-filesystem", "."],
+                env: [sweat.types.EnvVar { key: "NODE_ENV", value: "production" }],
+                url: "",
+                enabled: true,
+                description: "Local filesystem MCP",
+            },
+        ],
+    }
+    sweat.core.write_manifest_file(manifest_path, manifest)?
+
+    let pkgs_dir = std.path.join(home_dir, "packages")
+    let blood_dir = sweat.core.package_install_dir(pkgs_dir, "blood", "dev")
+    std.sys.Fs.make_dir_all(blood_dir)?
+    std.sys.write_text(std.path.join(blood_dir, "SKILL.md"), "# Blood Skill\nRun `blood test`.\n")?
+    sweat.core.upsert_installed_package(
+        db_path,
+        sweat.types.InstalledPkg {
+            id: "blood",
+            kind: "skill",
+            source: "github:anomalyco/blood@dev/skills/blood",
+            git_ref: "dev",
+            local_dir: blood_dir,
+            entrypoint: "SKILL.md",
+            sha256: "abc123",
+            installed_at: "2026-03-01T00:00:00Z",
+        },
+    )?
+
+    let instr_dir = sweat.core.package_install_dir(pkgs_dir, "core-engineering", "main")
+    std.sys.Fs.make_dir_all(instr_dir)?
+    std.sys.write_text(std.path.join(instr_dir, "core-engineering.md"), "# Core Engineering\nKeep diffs small.\n")?
+
+    UiConfig {
+        opts: sweat.core.GlobalOpts {
+            manifest_path,
+            home_dir,
+            fetcher_path: "",
+        },
+        ui_dir,
+    }
+}
+
+test "ui cli parsing and help text trailing newline" {
+    assert sweat.core.help_text().ends_with("\n")
+    assert sweat.core.help_text().contains("ui [UI_OPTIONS]")
+
+    let p_default = sweat.core.parse_cli(["ui"])?
+    assert p_default.cmd == .Ui {
+        port: 3333u16,
+        host: "127.0.0.1",
+        ui_dir: "",
+        no_open: false,
+    }
+
+    let p_custom = sweat.core.parse_cli([
+        "--manifest",
+        "custom.yaml",
+        "ui",
+        "--port",
+        "4444",
+        "--host",
+        "0.0.0.0",
+        "--ui-dir",
+        "./my-ui",
+        "--no-open",
+    ])?
+    assert p_custom.opts.manifest_path == "custom.yaml"
+    assert p_custom.cmd == .Ui {
+        port: 4444u16,
+        host: "0.0.0.0",
+        ui_dir: "./my-ui",
+        no_open: true,
+    }
+
+    let bad_port = try sweat.core.parse_cli(["ui", "--port", "0"])
+    assert bad_port.is_err()
+
+    let bad_port_high = try sweat.core.parse_cli(["ui", "--port", "70000"])
+    assert bad_port_high.is_err()
+
+    let bad_flag_on_list = try sweat.core.parse_cli(["list", "--port", "3333"])
+    assert bad_flag_on_list.is_err()
+
+    assert parse_bind_host("127.0.0.1")? == http.LOOPBACK
+    assert parse_bind_host("localhost")? == http.LOOPBACK
+    assert parse_bind_host("0.0.0.0")? == http.ANY_ADDR
+    assert (try parse_bind_host("not-an-ip")).is_err()
+}
+
+test "ui query decoding and static path sanitization" {
+    let pairs = parse_query_params("q=blood+compiler%20skill&kind=skill&id=core-engineering")
+    assert http.Form.get_cloned(pairs.view_of(), "q") == .Some("blood compiler skill")
+    assert http.Form.get_cloned(pairs.view_of(), "kind") == .Some("skill")
+    assert http.Form.get_cloned(pairs.view_of(), "id") == .Some("core-engineering")
+
+    assert sanitize_static_path("index.html") == .Some("index.html")
+    assert sanitize_static_path("assets/logo.svg") == .Some("assets/logo.svg")
+
+    // Traversal, null bytes, leading slashes, Windows separators, and encoded dots must be rejected.
+    assert sanitize_static_path("../secret.txt") is .None
+    assert sanitize_static_path("assets/../../secret.txt") is .None
+    assert sanitize_static_path("%2e%2e/secret.txt") is .None
+    assert sanitize_static_path("%2e%2e%2fsecret.txt") is .None
+    assert sanitize_static_path("/etc/passwd") is .None
+    assert sanitize_static_path("assets\\logo.svg") is .None
+    assert sanitize_static_path("logo.svg%00.png") is .None
+    assert sanitize_static_path("C:/Windows/win.ini") is .None
+    assert sanitize_static_path("") is .None
+    assert sanitize_static_path("assets//logo.svg") is .None
+}
+
+test "ui static file serving and traversal protection via http.call" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-ui-static-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cfg = setup_fixture_workspace(tmp.path())?
+
+        provide { SweatUiApp(cfg) } {
+            let r_index = http.call(.Get, "/")
+            assert r_index.status == 200u16
+            assert r_index.content_type == "text/html; charset=utf-8"
+            assert response_body_text(r_index)?.contains("Sweat Hub")
+
+            let r_css = http.call(.Get, "/styles.css")
+            assert r_css.status == 200u16
+            assert r_css.content_type == "text/css; charset=utf-8"
+            assert response_body_text(r_css)?.contains("#0A0A0B")
+
+            let r_js = http.call(.Get, "/app.js")
+            assert r_js.status == 200u16
+            assert r_js.content_type == "application/javascript; charset=utf-8"
+            assert response_body_text(r_js)?.contains("sweat")
+
+            let r_svg = http.call(.Get, "/assets/logo.svg")
+            assert r_svg.status == 200u16
+            assert r_svg.content_type == "image/svg+xml"
+            assert response_body_text(r_svg)?.contains("<svg")
+
+            // Traversal attempts must never return 200 or leak secret.txt.
+            let r_trav1 = http.call(.Get, "/../secret.txt")
+            assert r_trav1.status != 200u16
+            assert !response_body_text(r_trav1)?.contains("TOP_SECRET")
+
+            let r_trav2 = http.call(.Get, "/%2e%2e/secret.txt")
+            assert r_trav2.status == 400u16
+            assert !response_body_text(r_trav2)?.contains("TOP_SECRET")
+
+            let r_trav3 = http.call(.Get, "/assets/%2e%2e/%2e%2e/secret.txt")
+            assert r_trav3.status == 400u16
+            assert !response_body_text(r_trav3)?.contains("TOP_SECRET")
+
+            let r_missing = http.call(.Get, "/does-not-exist.js")
+            assert r_missing.status == 404u16
+        }
+    }
+}
+
+test "ui api status items content toggle search update sync and errors" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-ui-api-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cfg = setup_fixture_workspace(tmp.path())?
+
+        provide { SweatUiApp(cfg) } {
+            // 1. GET /api/status
+            let r_status = http.call(.Get, "/api/status")
+            assert r_status.status == 200u16
+            assert r_status.content_type == "application/json; charset=utf-8"
+            let status_resp = std.json.decode<StatusResp>(response_body_text(r_status)?)?
+            assert status_resp.ok
+            assert status_resp.data.version == sweat.core.SWEAT_VERSION
+            assert status_resp.data.manifest_exists
+            assert status_resp.data.counts.instructions == 1u64
+            assert status_resp.data.counts.skills == 1u64
+            assert status_resp.data.counts.plugins == 0u64
+            assert status_resp.data.counts.mcp_servers == 1u64
+            assert status_resp.data.counts.total == 3u64
+            assert status_resp.data.counts.active == 3u64
+
+            // 2. GET /api/items
+            let r_items = http.call(.Get, "/api/items")
+            assert r_items.status == 200u16
+            let items_resp = std.json.decode<ItemsResp>(response_body_text(r_items)?)?
+            assert items_resp.ok
+            assert items_resp.data.items.len() == 3u64
+            let found_blood = false
+            let found_mcp = false
+            for it in items_resp.data.items {
+                if it.id == "blood" && it.kind == "skill" {
+                    assert it.installed
+                    assert it.enabled
+                    assert !it.local_dir.is_empty()
+                    found_blood = true
+                }
+                if it.id == "filesystem" && it.kind == "mcp" {
+                    assert it.command == "npx"
+                    assert it.args.len() == 3u64
+                    assert it.env.len() == 1u64
+                    assert it.env[0].key == "NODE_ENV"
+                    found_mcp = true
+                }
+            }
+            assert found_blood
+            assert found_mcp
+
+            // 3. GET /api/item/content for skill, instruction, and mcp
+            let r_skill_c = http.call(.Get, "/api/item/content?kind=skill&id=blood")
+            assert r_skill_c.status == 200u16
+            let skill_c = std.json.decode<ContentResp>(response_body_text(r_skill_c)?)?
+            assert skill_c.ok
+            assert skill_c.data.filename == "SKILL.md"
+            assert skill_c.data.format == "markdown"
+            assert skill_c.data.content.contains("Blood Skill")
+
+            let r_mcp_c = http.call(.Get, "/api/item/content?kind=mcp&id=filesystem")
+            assert r_mcp_c.status == 200u16
+            let mcp_c = std.json.decode<ContentResp>(response_body_text(r_mcp_c)?)?
+            assert mcp_c.ok
+            assert mcp_c.data.filename == "filesystem.mcp.json"
+            assert mcp_c.data.format == "json"
+            assert mcp_c.data.content.contains("server-filesystem")
+
+            // 4. POST /api/toggle and verify persistence on disk in sweat.yaml
+            let r_toggle = http.call(
+                .Post,
+                "/api/toggle",
+                "Content-Type: application/json",
+                "{\"kind\":\"skill\",\"id\":\"blood\",\"enabled\":false}",
+            )
+            assert r_toggle.status == 200u16
+            let toggle_resp = std.json.decode<ToggleResp>(response_body_text(r_toggle)?)?
+            assert toggle_resp.ok
+            assert !toggle_resp.data.enabled
+
+            let reloaded = sweat.core.read_manifest_file(cfg.opts.manifest_path)?
+            assert !reloaded.skills[0].enabled
+
+            // Re-enable blood so sync exports it
+            let r_toggle_on = http.call(
+                .Post,
+                "/api/toggle",
+                "Content-Type: application/json",
+                "{\"kind\":\"skill\",\"id\":\"blood\",\"enabled\":true}",
+            )
+            assert r_toggle_on.status == 200u16
+
+            // 5. GET /api/search (filtered + empty query returning all)
+            let r_search_all = http.call(.Get, "/api/search")
+            assert r_search_all.status == 200u16
+            let search_all = std.json.decode<SearchResp>(response_body_text(r_search_all)?)?
+            assert search_all.ok
+            assert search_all.data.query == ""
+            assert search_all.data.total == 2u64
+
+            let r_search_q = http.call(.Get, "/api/search?q=Blood%20Language")
+            assert r_search_q.status == 200u16
+            let search_q = std.json.decode<SearchResp>(response_body_text(r_search_q)?)?
+            assert search_q.ok
+            assert search_q.data.query == "Blood Language"
+            assert search_q.data.total == 1u64
+            assert search_q.data.items[0].id == "blood"
+            assert search_q.data.items[0].tags == "blood,compiler"
+            assert search_q.data.items[0].subpath == "skills/blood"
+
+            // 6. POST /api/update with local file:// registry
+            let r_upd = http.call(.Post, "/api/update", "Content-Type: application/json", "{}")
+            assert r_upd.status == 200u16
+            let upd_resp = std.json.decode<UpdateResp>(response_body_text(r_upd)?)?
+            assert upd_resp.ok
+            assert !upd_resp.data.not_modified
+            assert upd_resp.data.indexed_count == 2u64
+
+            // 7. POST /api/sync for opencode and verify files written & SQLite sync_history
+            let r_sync = http.call(
+                .Post,
+                "/api/sync",
+                "Content-Type: application/json",
+                "{\"target\":\"opencode\"}",
+            )
+            assert r_sync.status == 200u16
+            let sync_resp = std.json.decode<SyncResp>(response_body_text(r_sync)?)?
+            assert sync_resp.ok
+            assert sync_resp.data.target == "opencode"
+            assert sync_resp.data.instructions_synced == 1u64
+            assert sync_resp.data.skills_synced == 1u64
+            assert sync_resp.data.mcp_servers_synced == 1u64
+            assert sync_resp.data.files_written.len() >= 3u64
+
+            let proj_dir = sweat.core.project_dir_for_manifest(cfg.opts.manifest_path)
+            assert std.sys.Fs.exists(std.path.join(proj_dir, "AGENTS.md"))?
+            assert std.sys.Fs.exists(std.path.join(proj_dir, ".opencode/skills/blood/SKILL.md"))?
+            assert std.sys.Fs.exists(std.path.join(proj_dir, "opencode.json"))?
+
+            // 8. Error envelopes (400 / 404 / 405)
+            let r_405 = http.call(.Post, "/api/status")
+            assert r_405.status == 405u16
+            let err_405 = std.json.decode<ErrorResp>(response_body_text(r_405)?)?
+            assert !err_405.ok
+            assert err_405.error.code == "METHOD_NOT_ALLOWED"
+
+            let r_404 = http.call(.Get, "/api/unknown")
+            assert r_404.status == 404u16
+            let err_404 = std.json.decode<ErrorResp>(response_body_text(r_404)?)?
+            assert !err_404.ok
+            assert err_404.error.code == "NOT_FOUND"
+
+            let r_bad_sync = http.call(
+                .Post,
+                "/api/sync",
+                "Content-Type: application/json",
+                "{\"target\":\"invalid\"}",
+            )
+            assert r_bad_sync.status == 400u16
+            let err_400 = std.json.decode<ErrorResp>(response_body_text(r_bad_sync)?)?
+            assert !err_400.ok
+            assert err_400.error.code == "INVALID_TARGET"
+        }
+    }
+}

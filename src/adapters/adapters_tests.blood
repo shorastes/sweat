@@ -1,0 +1,466 @@
+namespace sweat.adapters
+
+priv fn sample_manifest() -> sweat.types.Manifest {
+    sweat.types.Manifest {
+        version: 1,
+        registry_url: "https://raw.githubusercontent.com/sweat-hub/registry/main/registry.json",
+        instructions: [
+            sweat.types.PackageItem {
+                id: "core-engineering",
+                kind: "instruction",
+                source: "github:sweat-hub/instructions@main/core-engineering.md",
+                git_ref: "main",
+                path: "core-engineering.md",
+                entrypoint: "core-engineering.md",
+                enabled: true,
+                description: "Core engineering rules",
+            },
+            sweat.types.PackageItem {
+                id: "disabled-rules",
+                kind: "instruction",
+                source: "github:sweat-hub/instructions@main/disabled.md",
+                git_ref: "main",
+                path: "disabled.md",
+                entrypoint: "disabled.md",
+                enabled: false,
+                description: "Should never be exported",
+            },
+        ],
+        skills: [
+            sweat.types.PackageItem {
+                id: "blood",
+                kind: "skill",
+                source: "github:anomalyco/blood@dev/skills/blood",
+                git_ref: "dev",
+                path: "skills/blood",
+                entrypoint: "SKILL.md",
+                enabled: true,
+                description: "Official Blood language skill",
+            },
+            sweat.types.PackageItem {
+                id: "inactive-skill",
+                kind: "skill",
+                source: "github:sweat-hub/skills@main/inactive",
+                git_ref: "main",
+                path: "inactive",
+                entrypoint: "SKILL.md",
+                enabled: false,
+                description: "Disabled skill",
+            },
+        ],
+        plugins: [
+            sweat.types.PackageItem {
+                id: "git-guard",
+                kind: "plugin",
+                source: "github:sweat-hub/plugins@main/git-guard",
+                git_ref: "main",
+                path: "git-guard",
+                entrypoint: "hook.sh",
+                enabled: true,
+                description: "Git safety hooks",
+            },
+            sweat.types.PackageItem {
+                id: "disabled-plugin",
+                kind: "plugin",
+                source: "github:sweat-hub/plugins@main/disabled",
+                git_ref: "main",
+                path: "disabled",
+                entrypoint: "hook.sh",
+                enabled: false,
+                description: "Disabled plugin",
+            },
+        ],
+        mcp_servers: [
+            sweat.types.McpServer {
+                id: "filesystem",
+                command: "npx",
+                args: ["-y", "@modelcontextprotocol/server-filesystem", "."],
+                env: [],
+                url: "",
+                enabled: true,
+                description: "Workspace filesystem MCP",
+            },
+            sweat.types.McpServer {
+                id: "github",
+                command: "npx",
+                args: ["-y", "@modelcontextprotocol/server-github"],
+                env: [
+                    sweat.types.EnvVar {
+                        key: "GITHUB_PERSONAL_ACCESS_TOKEN",
+                        value: r"${GITHUB_TOKEN}",
+                    },
+                ],
+                url: "",
+                enabled: true,
+                description: "GitHub MCP server",
+            },
+            sweat.types.McpServer {
+                id: "remote-docs",
+                command: "",
+                args: [],
+                env: [],
+                url: "https://mcp.example.com/sse",
+                enabled: true,
+                description: "Remote docs MCP",
+            },
+            sweat.types.McpServer {
+                id: "disabled-mcp",
+                command: "npx",
+                args: ["-y", "should-not-sync"],
+                env: [],
+                url: "",
+                enabled: false,
+                description: "Disabled MCP server",
+            },
+        ],
+    }
+}
+
+priv fn seed_packages(packages_dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$packages_dir/core-engineering/main")?
+    std.sys.write_text(
+        "$packages_dir/core-engineering/main/core-engineering.md",
+        "- Keep diffs small.\n- Verify every change with tests.\n",
+    )?
+
+    std.sys.Fs.make_dir_all("$packages_dir/disabled-rules/main")?
+    std.sys.write_text(
+        "$packages_dir/disabled-rules/main/disabled.md",
+        "DISABLED_SECRET_INSTRUCTION\n",
+    )?
+
+    std.sys.Fs.make_dir_all("$packages_dir/blood/dev/references")?
+    std.sys.write_text(
+        "$packages_dir/blood/dev/SKILL.md",
+        "---\nname: blood\n---\n# Blood Skill\n",
+    )?
+    std.sys.write_text(
+        "$packages_dir/blood/dev/references/language.md",
+        "# Blood Language Notes\n",
+    )?
+
+    std.sys.Fs.make_dir_all("$packages_dir/inactive-skill/main")?
+    std.sys.write_text(
+        "$packages_dir/inactive-skill/main/SKILL.md",
+        "# Inactive Skill\n",
+    )?
+
+    std.sys.Fs.make_dir_all("$packages_dir/git-guard/main")?
+    std.sys.write_text(
+        "$packages_dir/git-guard/main/hook.sh",
+        "#!/bin/sh\necho guard\n",
+    )?
+
+    std.sys.Fs.make_dir_all("$packages_dir/disabled-plugin/main")?
+    std.sys.write_text(
+        "$packages_dir/disabled-plugin/main/hook.sh",
+        "#!/bin/sh\necho disabled\n",
+    )?
+}
+
+test "opencode sync exports enabled items only and copies companion files" {
+    provide { std.sys.MemFs } {
+        let pkgs = "/home/user/.sweat/packages"
+        let proj = "/work/demo"
+        seed_packages(pkgs)?
+        std.sys.Fs.make_dir_all(proj)?
+
+        let summary = sync_opencode(sample_manifest(), pkgs, proj)?
+
+        assert summary.target == "opencode"
+        assert summary.instructions_synced == 1u64
+        assert summary.skills_synced == 1u64
+        assert summary.plugins_synced == 1u64
+        assert summary.mcp_servers_synced == 3u64
+        assert summary.files_written.contains("AGENTS.md")
+        assert summary.files_written.contains(".opencode/skills/blood/SKILL.md")
+        assert summary.files_written.contains(".opencode/skills/blood/references/language.md")
+        assert summary.files_written.contains(".opencode/plugins/git-guard/hook.sh")
+        assert summary.files_written.contains("opencode.json")
+
+        let agents = std.sys.Fs.read_text("$proj/AGENTS.md")?
+        assert agents.contains("<!-- sweat:start -->")
+        assert agents.contains("<!-- sweat:end -->")
+        assert agents.contains("## core-engineering")
+        assert agents.contains("Keep diffs small.")
+        assert !agents.contains("DISABLED_SECRET_INSTRUCTION")
+
+        let skill = std.sys.Fs.read_text("$proj/.opencode/skills/blood/SKILL.md")?
+        assert skill.contains("# Blood Skill")
+        let ref_doc = std.sys.Fs.read_text("$proj/.opencode/skills/blood/references/language.md")?
+        assert ref_doc.contains("# Blood Language Notes")
+        assert !std.sys.Fs.exists("$proj/.opencode/skills/inactive-skill/SKILL.md")?
+        assert !std.sys.Fs.exists("$proj/.opencode/plugins/disabled-plugin/hook.sh")?
+
+        let cfg = std.sys.Fs.read_text("$proj/opencode.json")?
+        let cfg_bytes = std.bytes.of_str(cfg)
+        let root = std.json.Cursor.new(cfg_bytes.view_of())
+        assert root.field(r"$schema")?.as_str()? == "https://opencode.ai/config.json"
+        let mcp = root.field("mcp")?
+        let fs_srv = mcp.field("filesystem")?
+        assert fs_srv.field("type")?.as_str()? == "local"
+        assert fs_srv.field("enabled")?.as_bool()? == true
+        let fs_cmd = fs_srv.field("command")?
+        assert fs_cmd.index(0u64)?.as_str()? == "npx"
+        assert fs_cmd.index(1u64)?.as_str()? == "-y"
+        assert fs_cmd.index(2u64)?.as_str()? == "@modelcontextprotocol/server-filesystem"
+        assert fs_cmd.index(3u64)?.as_str()? == "."
+
+        let gh_srv = mcp.field("github")?
+        assert gh_srv.field("environment")?.field("GITHUB_PERSONAL_ACCESS_TOKEN")?.as_str()? == r"${GITHUB_TOKEN}"
+
+        let remote_srv = mcp.field("remote-docs")?
+        assert remote_srv.field("type")?.as_str()? == "remote"
+        assert remote_srv.field("url")?.as_str()? == "https://mcp.example.com/sse"
+
+        assert mcp.opt_field("disabled-mcp")?.is_none()
+    }
+}
+
+test "opencode sync preserves existing AGENTS.md and opencode.json keys and is idempotent" {
+    provide { std.sys.MemFs } {
+        let pkgs = "/home/user/.sweat/packages"
+        let proj = "/work/demo"
+        seed_packages(pkgs)?
+        std.sys.Fs.make_dir_all(proj)?
+        std.sys.write_text("$proj/AGENTS.md", "# Local Notes\n\nKeep me intact.\n")?
+        std.sys.write_text(
+            "$proj/opencode.json",
+            "{\n  \"model\": \"anthropic/claude-sonnet-4-5\",\n  \"theme\": \"dark\",\n  \"mcp\": {\n    \"stale\": { \"type\": \"local\", \"command\": [\"old\"] }\n  }\n}\n",
+        )?
+
+        let _ = sync_opencode(sample_manifest(), pkgs, proj)?
+        let agents_first = std.sys.Fs.read_text("$proj/AGENTS.md")?
+        let cfg_first = std.sys.Fs.read_text("$proj/opencode.json")?
+
+        assert agents_first.starts_with("# Local Notes\n\nKeep me intact.\n")
+        assert agents_first.contains("<!-- sweat:start -->")
+        assert agents_first.contains("Keep diffs small.")
+
+        let cfg_bytes = std.bytes.of_str(cfg_first)
+        let root = std.json.Cursor.new(cfg_bytes.view_of())
+        assert root.field("model")?.as_str()? == "anthropic/claude-sonnet-4-5"
+        assert root.field("theme")?.as_str()? == "dark"
+        assert root.field("mcp")?.opt_field("stale")?.is_none()
+        assert root.field("mcp")?.opt_field("filesystem")?.is_some()
+
+        let _ = sync_opencode(sample_manifest(), pkgs, proj)?
+        let agents_second = std.sys.Fs.read_text("$proj/AGENTS.md")?
+        let cfg_second = std.sys.Fs.read_text("$proj/opencode.json")?
+        assert agents_second == agents_first
+        assert cfg_second == cfg_first
+    }
+}
+
+test "codex sync exports AGENTS.md, .agents/skills, and .codex/config.toml" {
+    provide { std.sys.MemFs } {
+        let pkgs = "/home/user/.sweat/packages"
+        let proj = "/work/codex-demo"
+        seed_packages(pkgs)?
+        std.sys.Fs.make_dir_all("$proj/.codex")?
+        std.sys.write_text("$proj/.codex/config.toml", "model = \"o3\"\napproval_policy = \"on-request\"\n")?
+
+        let summary = sync_codex(sample_manifest(), pkgs, proj)?
+
+        assert summary.target == "codex"
+        assert summary.instructions_synced == 1u64
+        assert summary.skills_synced == 1u64
+        assert summary.plugins_synced == 1u64
+        assert summary.mcp_servers_synced == 3u64
+        assert summary.files_written.contains("AGENTS.md")
+        assert summary.files_written.contains(".agents/skills/blood/SKILL.md")
+        assert summary.files_written.contains(".agents/skills/blood/references/language.md")
+        assert summary.files_written.contains(".codex/config.toml")
+
+        let agents = std.sys.Fs.read_text("$proj/AGENTS.md")?
+        assert agents.contains("## core-engineering")
+        assert !agents.contains("DISABLED_SECRET_INSTRUCTION")
+
+        let skill = std.sys.Fs.read_text("$proj/.agents/skills/blood/SKILL.md")?
+        assert skill.contains("# Blood Skill")
+        assert !std.sys.Fs.exists("$proj/.agents/skills/inactive-skill/SKILL.md")?
+
+        let toml_first = std.sys.Fs.read_text("$proj/.codex/config.toml")?
+        assert toml_first.contains("model = \"o3\"")
+        assert toml_first.contains("approval_policy = \"on-request\"")
+        assert toml_first.contains("# sweat:start")
+        assert toml_first.contains("# sweat:end")
+        assert toml_first.contains("[mcp_servers.filesystem]")
+        assert toml_first.contains("command = \"npx\"")
+        assert toml_first.contains("args = [\"-y\", \"@modelcontextprotocol/server-filesystem\", \".\"]")
+        assert toml_first.contains("[mcp_servers.github.env]")
+        assert toml_first.contains(r#"GITHUB_PERSONAL_ACCESS_TOKEN = "${GITHUB_TOKEN}""#)
+        assert toml_first.contains("[mcp_servers.remote-docs]")
+        assert toml_first.contains("url = \"https://mcp.example.com/sse\"")
+        assert !toml_first.contains("disabled-mcp")
+
+        let _ = sync_codex(sample_manifest(), pkgs, proj)?
+        let toml_second = std.sys.Fs.read_text("$proj/.codex/config.toml")?
+        assert toml_second == toml_first
+    }
+}
+
+test "claude sync exports CLAUDE.md, .claude/skills, and .mcp.json" {
+    provide { std.sys.MemFs } {
+        let pkgs = "/home/user/.sweat/packages"
+        let proj = "/work/claude-demo"
+        seed_packages(pkgs)?
+        std.sys.Fs.make_dir_all(proj)?
+        std.sys.write_text("$proj/CLAUDE.md", "# Hand-written Claude Guide\n")?
+        std.sys.write_text("$proj/.mcp.json", "{\n  \"customField\": true\n}\n")?
+
+        let summary = sync_claude(sample_manifest(), pkgs, proj)?
+
+        assert summary.target == "claude"
+        assert summary.instructions_synced == 1u64
+        assert summary.skills_synced == 1u64
+        assert summary.plugins_synced == 1u64
+        assert summary.mcp_servers_synced == 3u64
+        assert summary.files_written.contains("CLAUDE.md")
+        assert summary.files_written.contains(".claude/skills/blood/SKILL.md")
+        assert summary.files_written.contains(".claude/skills/blood/references/language.md")
+        assert summary.files_written.contains(".mcp.json")
+
+        let claude_md = std.sys.Fs.read_text("$proj/CLAUDE.md")?
+        assert claude_md.starts_with("# Hand-written Claude Guide\n")
+        assert claude_md.contains("<!-- sweat:start -->")
+        assert claude_md.contains("## core-engineering")
+        assert !claude_md.contains("DISABLED_SECRET_INSTRUCTION")
+
+        let skill = std.sys.Fs.read_text("$proj/.claude/skills/blood/SKILL.md")?
+        assert skill.contains("# Blood Skill")
+        assert !std.sys.Fs.exists("$proj/.claude/skills/inactive-skill/SKILL.md")?
+
+        let mcp_text = std.sys.Fs.read_text("$proj/.mcp.json")?
+        let mcp_bytes = std.bytes.of_str(mcp_text)
+        let root = std.json.Cursor.new(mcp_bytes.view_of())
+        assert root.field("customField")?.as_bool()? == true
+        let servers = root.field("mcpServers")?
+        let fs_srv = servers.field("filesystem")?
+        assert fs_srv.field("command")?.as_str()? == "npx"
+        assert fs_srv.field("args")?.index(0u64)?.as_str()? == "-y"
+        assert fs_srv.opt_field("env")?.is_none()
+
+        let gh_srv = servers.field("github")?
+        assert gh_srv.field("env")?.field("GITHUB_PERSONAL_ACCESS_TOKEN")?.as_str()? == r"${GITHUB_TOKEN}"
+
+        let remote_srv = servers.field("remote-docs")?
+        assert remote_srv.field("type")?.as_str()? == "http"
+        assert remote_srv.field("url")?.as_str()? == "https://mcp.example.com/sse"
+
+        assert servers.opt_field("disabled-mcp")?.is_none()
+    }
+}
+
+test "disabling all items clears previously managed sections cleanly" {
+    provide { std.sys.MemFs } {
+        let pkgs = "/home/user/.sweat/packages"
+        let proj = "/work/clear-demo"
+        seed_packages(pkgs)?
+        std.sys.Fs.make_dir_all(proj)?
+        std.sys.write_text("$proj/AGENTS.md", "# Keep Me\n")?
+
+        let _ = sync_codex(sample_manifest(), pkgs, proj)?
+        assert std.sys.Fs.read_text("$proj/AGENTS.md")?.contains("core-engineering")
+        assert std.sys.Fs.read_text("$proj/.codex/config.toml")?.contains("[mcp_servers.filesystem]")
+
+        let empty_manifest = sweat.types.Manifest {
+            version: 1,
+            registry_url: "",
+            instructions: [],
+            skills: [],
+            plugins: [],
+            mcp_servers: [],
+        }
+        let summary = sync_codex(empty_manifest, pkgs, proj)?
+        assert summary.instructions_synced == 0u64
+        assert summary.skills_synced == 0u64
+        assert summary.mcp_servers_synced == 0u64
+
+        let agents_after = std.sys.Fs.read_text("$proj/AGENTS.md")?
+        assert agents_after == "# Keep Me\n"
+
+        let toml_after = std.sys.Fs.read_text("$proj/.codex/config.toml")?
+        assert toml_after == ""
+    }
+}
+
+test "adapters reject traversal item ids and support empty git_ref fallback" {
+    provide { std.sys.MemFs } {
+        let pkgs = "/home/user/.sweat/packages"
+        let proj = "/work/edge-demo"
+        std.sys.Fs.make_dir_all("$pkgs/no-ref-skill")?
+        std.sys.write_text("$pkgs/no-ref-skill/SKILL.md", "# Unversioned Skill\n")?
+        std.sys.Fs.make_dir_all(proj)?
+
+        let ok_manifest = sweat.types.Manifest {
+            version: 1,
+            registry_url: "",
+            instructions: [],
+            skills: [
+                sweat.types.PackageItem {
+                    id: "no-ref-skill",
+                    kind: "skill",
+                    source: "github:acme/skills/no-ref-skill",
+                    git_ref: "",
+                    path: "no-ref-skill",
+                    entrypoint: "SKILL.md",
+                    enabled: true,
+                    description: "Skill without git_ref",
+                },
+            ],
+            plugins: [],
+            mcp_servers: [],
+        }
+        let ok_sum = sync_claude(ok_manifest, pkgs, proj)?
+        assert ok_sum.skills_synced == 1u64
+        assert std.sys.Fs.read_text("$proj/.claude/skills/no-ref-skill/SKILL.md")?.contains("# Unversioned Skill")
+
+        let bad_manifest = sweat.types.Manifest {
+            version: 1,
+            registry_url: "",
+            instructions: [],
+            skills: [
+                sweat.types.PackageItem {
+                    id: "../escape",
+                    kind: "skill",
+                    source: "github:evil/repo",
+                    git_ref: "main",
+                    path: "",
+                    entrypoint: "SKILL.md",
+                    enabled: true,
+                    description: "Invalid traversal id",
+                },
+            ],
+            plugins: [],
+            mcp_servers: [],
+        }
+        let rejected = try {
+            let _ = sync_opencode(bad_manifest, pkgs, proj)?
+            false
+        } catch {
+            std.sys.IoError { kind: .Invalid, .. } => true,
+            std.sys.IoError { .. } => false,
+            std.Malformed { .. } => false,
+        }
+        assert rejected
+    }
+}
+
+test "adapters support current working directory '.' as project_dir" {
+    provide { std.sys.MemFs } {
+        let pkgs = "/home/user/.sweat/packages"
+        seed_packages(pkgs)?
+
+        let summary = sync_opencode(sample_manifest(), pkgs, ".")?
+        assert summary.instructions_synced == 1u64
+        assert summary.skills_synced == 1u64
+        assert summary.mcp_servers_synced == 3u64
+        assert summary.files_written.contains("AGENTS.md")
+        assert summary.files_written.contains(".opencode/skills/blood/SKILL.md")
+        assert summary.files_written.contains("opencode.json")
+        assert std.sys.Fs.exists("AGENTS.md")?
+        assert std.sys.Fs.exists(".opencode/skills/blood/SKILL.md")?
+        assert std.sys.Fs.exists("opencode.json")?
+    }
+}

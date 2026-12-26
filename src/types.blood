@@ -1,0 +1,126 @@
+namespace sweat.types
+
+/// A key-value environment variable entry for an MCP server.
+@derive(std.Json, Eq, Show)
+pub struct EnvVar {
+    pub key: str
+    pub value: str
+}
+
+/// A managed instruction, skill, or plugin declared in sweat.yaml.
+@derive(std.Json, Eq, Show)
+pub struct PackageItem {
+    pub id: str
+    pub kind: str
+    pub source: str
+    pub git_ref: str
+    pub path: str
+    pub entrypoint: str
+    pub enabled: bool
+    pub description: str
+}
+
+/// An MCP server configuration declared in sweat.yaml.
+@derive(std.Json, Eq, Show)
+pub struct McpServer {
+    pub id: str
+    pub command: str
+    pub args: Vec<str>
+    pub env: Vec<EnvVar>
+    pub url: str
+    pub enabled: bool
+    pub description: str
+}
+
+/// Root manifest parsed from / written to sweat.yaml.
+@derive(std.Json, Eq, Show)
+pub struct Manifest {
+    pub version: u64
+    pub registry_url: str
+    pub instructions: Vec<PackageItem>
+    pub skills: Vec<PackageItem>
+    pub plugins: Vec<PackageItem>
+    pub mcp_servers: Vec<McpServer>
+}
+
+/// Metadata for a locally installed package stored in ~/.sweat/index.db.
+@derive(std.Json, Eq, Show)
+pub struct InstalledPkg {
+    pub id: str
+    pub kind: str
+    pub source: str
+    pub git_ref: str
+    pub local_dir: str
+    pub entrypoint: str
+    pub sha256: str
+    pub installed_at: str
+}
+
+/// Result returned by agent adapters (opencode, codex, claude) after syncing.
+@derive(std.Json, Eq, Show)
+pub struct SyncSummary {
+    pub target: str
+    pub instructions_synced: u64
+    pub skills_synced: u64
+    pub plugins_synced: u64
+    pub mcp_servers_synced: u64
+    pub files_written: Vec<str>
+}
+
+test "types json round-trip" {
+    let m = Manifest {
+        version: 1,
+        registry_url: "https://raw.githubusercontent.com/example/sweat-registry/main/registry.json",
+        instructions: [
+            PackageItem {
+                id: "core-rules",
+                kind: "instruction",
+                source: "github:acme/rules@main/AGENTS.md",
+                git_ref: "main",
+                path: "AGENTS.md",
+                entrypoint: "AGENTS.md",
+                enabled: true,
+                description: "Core project rules",
+            },
+        ],
+        skills: [
+            PackageItem {
+                id: "blood",
+                kind: "skill",
+                source: "github:anomalyco/blood@dev/skills/blood",
+                git_ref: "dev",
+                path: "skills/blood",
+                entrypoint: "SKILL.md",
+                enabled: true,
+                description: "Official Blood skill",
+            },
+        ],
+        plugins: [],
+        mcp_servers: [
+            McpServer {
+                id: "filesystem",
+                command: "npx",
+                args: ["-y", "@modelcontextprotocol/server-filesystem", "."],
+                env: [EnvVar { key: "NODE_ENV", value: "production" }],
+                url: "",
+                enabled: true,
+                description: "Local filesystem MCP",
+            },
+        ],
+    }
+    let encoded = std.json.encode(m)
+    let decoded = std.json.decode<Manifest>(encoded)?
+    assert decoded == m
+
+    let summary = SyncSummary {
+        target: "opencode",
+        instructions_synced: 1,
+        skills_synced: 1,
+        plugins_synced: 0,
+        mcp_servers_synced: 1,
+        files_written: ["AGENTS.md", ".opencode/skills/blood/SKILL.md", "opencode.json"],
+    }
+    let s_json = std.json.encode(summary)
+    let s_dec = std.json.decode<SyncSummary>(s_json)?
+    assert s_dec == summary
+}

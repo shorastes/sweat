@@ -1,0 +1,689 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0A0A0B">
+  <title>Sweat Hub — Written in Blood and Sweat</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/logo.svg">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Mobile Top Header (visible on narrow viewports) -->
+    <header class="mobile-header" aria-label="Mobile navigation bar">
+      <button
+        type="button"
+        id="btn-mobile-menu"
+        class="icon-btn"
+        aria-label="Open navigation menu"
+        aria-expanded="false"
+        aria-controls="sidebar"
+      >
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="4" y1="7" x2="20" y2="7"></line>
+          <line x1="4" y1="12" x2="20" y2="12"></line>
+          <line x1="4" y1="17" x2="20" y2="17"></line>
+        </svg>
+      </button>
+      <div class="mobile-brand">
+        <img src="/assets/logo.svg" alt="" class="brand-logo-sm" width="22" height="22">
+        <span class="brand-title-sm">SWEAT <span class="brand-hub">HUB</span></span>
+      </div>
+      <button
+        type="button"
+        id="btn-mobile-refresh"
+        class="icon-btn"
+        aria-label="Refresh workspace state"
+        title="Refresh"
+      >
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
+          <path d="M3 3v5h5"></path>
+          <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path>
+          <path d="M16 16h5v5"></path>
+        </svg>
+      </button>
+    </header>
+
+    <!-- Mobile Sidebar Backdrop -->
+    <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
+
+    <!-- Lean Left Sidebar -->
+    <aside id="sidebar" class="sidebar" aria-label="Primary navigation">
+      <div class="sidebar-top">
+        <div class="brand-header">
+          <a href="#installed" class="brand-link" data-nav-target="installed" aria-label="Sweat Hub Home">
+            <div class="brand-mark-wrap">
+              <img src="/assets/logo.svg" alt="Sweat Hub Logo" class="brand-logo" width="32" height="32">
+            </div>
+            <div class="brand-text">
+              <span class="brand-title">SWEAT <span class="brand-hub">HUB</span></span>
+              <span class="brand-subtitle">WRITTEN IN BLOOD</span>
+            </div>
+          </a>
+          <button
+            type="button"
+            id="btn-sidebar-close"
+            class="icon-btn sidebar-close-btn"
+            aria-label="Close navigation menu"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="18" y1="6" x2="6" y2="18"></line>
+              <line x1="6" y1="6" x2="18" y2="18"></line>
+            </svg>
+          </button>
+        </div>
+
+        <nav class="nav-list" aria-label="Workspace views">
+          <button
+            type="button"
+            class="nav-item is-active"
+            data-view="installed"
+            aria-current="page"
+          >
+            <span class="nav-indicator" aria-hidden="true"></span>
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"></path>
+              <path d="m3.3 7 8.7 5 8.7-5"></path>
+              <path d="M12 22V12"></path>
+            </svg>
+            <span class="nav-label">Installed</span>
+            <span id="badge-installed" class="nav-badge">0</span>
+          </button>
+
+          <button
+            type="button"
+            class="nav-item"
+            data-view="explore"
+          >
+            <span class="nav-indicator" aria-hidden="true"></span>
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="10"></circle>
+              <polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"></polygon>
+            </svg>
+            <span class="nav-label">Explore</span>
+            <span id="badge-explore" class="nav-badge">—</span>
+          </button>
+
+          <button
+            type="button"
+            class="nav-item"
+            data-view="mcps"
+          >
+            <span class="nav-indicator" aria-hidden="true"></span>
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2" y="3" width="20" height="7" rx="1.5"></rect>
+              <rect x="2" y="14" width="20" height="7" rx="1.5"></rect>
+              <line x1="6" y1="6.5" x2="6.01" y2="6.5"></line>
+              <line x1="6" y1="17.5" x2="6.01" y2="17.5"></line>
+            </svg>
+            <span class="nav-label">MCPs</span>
+            <span id="badge-mcps" class="nav-badge">0</span>
+          </button>
+
+          <button
+            type="button"
+            class="nav-item"
+            data-view="sync"
+          >
+            <span class="nav-indicator" aria-hidden="true"></span>
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
+              <path d="M3 3v5h5"></path>
+              <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path>
+              <path d="M16 16h5v5"></path>
+            </svg>
+            <span class="nav-label">Sync</span>
+            <span id="badge-sync" class="nav-badge">3</span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="sidebar-footer">
+        <div class="shortcut-strip" aria-hidden="true">
+          <span class="shortcut-item"><kbd>/</kbd> Search</span>
+          <span class="shortcut-item"><kbd>Esc</kbd> Close</span>
+        </div>
+
+        <div id="manifest-pill" class="manifest-pill" title="Manifest status">
+          <div class="manifest-pill-top">
+            <div class="manifest-pill-file">
+              <svg class="manifest-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"></path>
+                <path d="M14 2v4a2 2 0 0 0 2 2h4"></path>
+              </svg>
+              <span id="manifest-filename" class="mono">sweat.yaml</span>
+            </div>
+            <span id="fetcher-status-indicator" class="status-pill" title="Fetcher status">
+              <span id="fetcher-dot" class="status-dot" aria-hidden="true"></span>
+              <span id="fetcher-label">Checking</span>
+            </span>
+          </div>
+          <div class="manifest-pill-meta">
+            <span id="project-dir-short" class="mono truncate" title="">.</span>
+            <span id="sweat-version" class="mono version-tag">v0.1.0</span>
+          </div>
+        </div>
+
+        <button type="button" id="btn-update-registry" class="btn btn-secondary btn-full">
+          <svg class="btn-icon spin-target" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"></path>
+            <path d="M21 3v5h-5"></path>
+          </svg>
+          <span class="btn-label">Update Registry</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Content Workspace -->
+    <main class="main-workspace" id="main-workspace">
+      <!-- Connection Error Banner (hidden by default) -->
+      <div id="connection-banner" class="connection-banner" role="alert" hidden>
+        <div class="connection-banner-body">
+          <span class="status-dot is-error" aria-hidden="true"></span>
+          <span id="connection-banner-text">Unable to reach local Sweat Hub API.</span>
+        </div>
+        <button type="button" id="btn-retry-connection" class="btn btn-ghost btn-sm">Retry</button>
+      </div>
+
+      <!-- VIEW 1: INSTALLED -->
+      <section id="view-installed" class="view-section is-active" aria-labelledby="heading-installed">
+        <header class="view-header">
+          <div class="view-header-text">
+            <h1 id="heading-installed" class="view-title">Installed</h1>
+            <p id="installed-subtitle" class="view-subtitle mono">Loading workspace manifest...</p>
+          </div>
+          <div class="view-header-actions">
+            <button type="button" id="btn-refresh-installed" class="btn btn-ghost" title="Refresh manifest and items">
+              <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
+                <path d="M3 3v5h5"></path>
+                <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path>
+                <path d="M16 16h5v5"></path>
+              </svg>
+              <span>Refresh</span>
+            </button>
+            <button type="button" id="btn-quick-add" class="btn btn-primary">
+              <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="12" y1="5" x2="12" y2="19"></line>
+                <line x1="5" y1="12" x2="19" y2="12"></line>
+              </svg>
+              <span>Add Package</span>
+            </button>
+          </div>
+        </header>
+
+        <!-- Compact Metric Strip -->
+        <div class="metric-strip" role="region" aria-label="Installed package metrics">
+          <button type="button" class="metric-card" data-metric-filter="all">
+            <span class="metric-label">Total</span>
+            <span id="metric-total" class="metric-value mono">0</span>
+          </button>
+          <button type="button" class="metric-card" data-metric-filter="all">
+            <span class="metric-label">
+              <span class="status-dot is-live" aria-hidden="true"></span>
+              Active
+            </span>
+            <span id="metric-active" class="metric-value mono">0</span>
+          </button>
+          <button type="button" class="metric-card" data-metric-filter="skill">
+            <span class="metric-label">Skills</span>
+            <span id="metric-skills" class="metric-value mono">0</span>
+          </button>
+          <button type="button" class="metric-card" data-metric-filter="instruction">
+            <span class="metric-label">Instructions</span>
+            <span id="metric-instructions" class="metric-value mono">0</span>
+          </button>
+          <button type="button" class="metric-card" data-metric-filter="mcp">
+            <span class="metric-label">MCPs</span>
+            <span id="metric-mcps" class="metric-value mono">0</span>
+          </button>
+        </div>
+
+        <!-- Filter Bar -->
+        <div class="toolbar">
+          <div class="filter-pills" id="installed-filters" role="tablist" aria-label="Filter installed items by category">
+            <button type="button" class="filter-pill is-active" data-kind="all" role="tab" aria-selected="true">
+              All <span class="pill-count" data-count-for="all">0</span>
+            </button>
+            <button type="button" class="filter-pill" data-kind="skill" role="tab" aria-selected="false">
+              Skills <span class="pill-count" data-count-for="skill">0</span>
+            </button>
+            <button type="button" class="filter-pill" data-kind="instruction" role="tab" aria-selected="false">
+              Instructions <span class="pill-count" data-count-for="instruction">0</span>
+            </button>
+            <button type="button" class="filter-pill" data-kind="plugin" role="tab" aria-selected="false">
+              Plugins <span class="pill-count" data-count-for="plugin">0</span>
+            </button>
+            <button type="button" class="filter-pill" data-kind="mcp" role="tab" aria-selected="false">
+              MCPs <span class="pill-count" data-count-for="mcp">0</span>
+            </button>
+          </div>
+
+          <div class="search-field">
+            <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="8"></circle>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+            </svg>
+            <input
+              type="search"
+              id="installed-search"
+              class="search-input"
+              placeholder="Filter installed items..."
+              aria-label="Filter installed items"
+              autocomplete="off"
+              spellcheck="false"
+            >
+            <kbd class="search-kbd" aria-hidden="true">/</kbd>
+          </div>
+        </div>
+
+        <!-- Installed Items Grid -->
+        <div id="installed-grid" class="card-grid" aria-live="polite">
+          <!-- Rendered by app.js -->
+        </div>
+      </section>
+
+      <!-- VIEW 2: EXPLORE & DIRECT GITHUB INSTALL -->
+      <section id="view-explore" class="view-section" aria-labelledby="heading-explore" hidden>
+        <header class="view-header">
+          <div class="view-header-text">
+            <h1 id="heading-explore" class="view-title">Explore</h1>
+            <p class="view-subtitle">Install directly from GitHub repositories or search the local Sweat registry cache.</p>
+          </div>
+        </header>
+
+        <!-- Direct GitHub Install Bar -->
+        <div class="install-panel">
+          <div class="install-panel-header">
+            <div class="install-panel-title">
+              <svg class="panel-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4"></path>
+                <path d="M9 18c-4.51 2-5-2-7-2"></path>
+              </svg>
+              <span>Direct GitHub Install</span>
+            </div>
+            <span class="install-syntax mono">github:owner/repo[@ref][/path]</span>
+          </div>
+
+          <form id="github-install-form" class="install-form" novalidate>
+            <div class="install-input-wrap">
+              <span class="install-prefix mono" aria-hidden="true">$</span>
+              <input
+                type="text"
+                id="github-install-input"
+                class="install-input mono"
+                placeholder="github:anomalyco/blood@dev/skills/blood"
+                aria-label="GitHub repository slug or registry package ID"
+                autocomplete="off"
+                spellcheck="false"
+                required
+              >
+            </div>
+            <button type="submit" id="btn-github-install" class="btn btn-primary btn-install">
+              <span class="btn-spinner" aria-hidden="true" hidden></span>
+              <svg class="btn-icon install-default-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                <polyline points="7 10 12 15 17 10"></polyline>
+                <line x1="12" y1="15" x2="12" y2="3"></line>
+              </svg>
+              <span class="btn-label">Install</span>
+            </button>
+          </form>
+
+          <div class="install-examples">
+            <span class="examples-label">Examples:</span>
+            <button type="button" class="example-chip mono" data-fill-source="github:anomalyco/blood@dev/skills/blood">
+              github:anomalyco/blood@dev/skills/blood
+            </button>
+            <button type="button" class="example-chip mono" data-fill-source="github:anomalyco/blood@dev/skills/blood/SKILL.md">
+              github:anomalyco/blood@dev/skills/blood/SKILL.md
+            </button>
+          </div>
+
+          <div id="github-install-feedback" class="install-feedback mono" hidden></div>
+        </div>
+
+        <!-- Registry Instant Search -->
+        <div class="registry-section">
+          <div class="section-bar">
+            <div class="section-bar-left">
+              <h2 class="section-heading">Registry Index</h2>
+              <span id="registry-count-label" class="section-meta mono">0 indexed</span>
+            </div>
+            <button type="button" id="btn-explore-update-registry" class="btn btn-ghost btn-sm">
+              <svg class="btn-icon spin-target" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"></path>
+                <path d="M21 3v5h-5"></path>
+              </svg>
+              <span class="btn-label">Update Index</span>
+            </button>
+          </div>
+
+          <div class="toolbar">
+            <div class="filter-pills" id="explore-filters" role="tablist" aria-label="Filter registry by category">
+              <button type="button" class="filter-pill is-active" data-kind="all" role="tab" aria-selected="true">All</button>
+              <button type="button" class="filter-pill" data-kind="skill" role="tab" aria-selected="false">Skills</button>
+              <button type="button" class="filter-pill" data-kind="instruction" role="tab" aria-selected="false">Instructions</button>
+              <button type="button" class="filter-pill" data-kind="plugin" role="tab" aria-selected="false">Plugins</button>
+              <button type="button" class="filter-pill" data-kind="mcp" role="tab" aria-selected="false">MCPs</button>
+            </div>
+
+            <div class="search-field search-field-wide">
+              <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="8"></circle>
+                <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+              </svg>
+              <input
+                type="search"
+                id="explore-search"
+                class="search-input"
+                placeholder="Search registry by name, tag, or slug..."
+                aria-label="Search registry"
+                autocomplete="off"
+                spellcheck="false"
+              >
+              <kbd class="search-kbd" aria-hidden="true">/</kbd>
+            </div>
+          </div>
+
+          <div id="explore-grid" class="card-grid" aria-live="polite">
+            <!-- Rendered by app.js -->
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 3: MCP SERVERS -->
+      <section id="view-mcps" class="view-section" aria-labelledby="heading-mcps" hidden>
+        <header class="view-header">
+          <div class="view-header-text">
+            <h1 id="heading-mcps" class="view-title">MCP Servers</h1>
+            <p id="mcps-subtitle" class="view-subtitle">Inspect stdio commands, remote endpoints, environment bindings, and toggle active targets.</p>
+          </div>
+          <div class="view-header-actions">
+            <button type="button" id="btn-mcps-go-sync" class="btn btn-secondary">
+              <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
+                <path d="M3 3v5h5"></path>
+                <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path>
+                <path d="M16 16h5v5"></path>
+              </svg>
+              <span>Sync Configs</span>
+            </button>
+          </div>
+        </header>
+
+        <div class="toolbar">
+          <div class="filter-pills" id="mcps-filters" role="tablist" aria-label="Filter MCP servers">
+            <button type="button" class="filter-pill is-active" data-mcp-filter="all" role="tab" aria-selected="true">All</button>
+            <button type="button" class="filter-pill" data-mcp-filter="active" role="tab" aria-selected="false">Active</button>
+            <button type="button" class="filter-pill" data-mcp-filter="inactive" role="tab" aria-selected="false">Disabled</button>
+            <button type="button" class="filter-pill" data-mcp-filter="stdio" role="tab" aria-selected="false">Stdio</button>
+            <button type="button" class="filter-pill" data-mcp-filter="url" role="tab" aria-selected="false">Remote URL</button>
+          </div>
+
+          <div class="search-field">
+            <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="8"></circle>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+            </svg>
+            <input
+              type="search"
+              id="mcps-search"
+              class="search-input"
+              placeholder="Filter MCP servers..."
+              aria-label="Filter MCP servers"
+              autocomplete="off"
+              spellcheck="false"
+            >
+            <kbd class="search-kbd" aria-hidden="true">/</kbd>
+          </div>
+        </div>
+
+        <div id="mcps-grid" class="mcp-grid" aria-live="polite">
+          <!-- Rendered by app.js -->
+        </div>
+      </section>
+
+      <!-- VIEW 4: SYNC PANEL -->
+      <section id="view-sync" class="view-section" aria-labelledby="heading-sync" hidden>
+        <header class="view-header">
+          <div class="view-header-text">
+            <h1 id="heading-sync" class="view-title">Sync</h1>
+            <p class="view-subtitle">Project enabled instructions, skills, and MCP servers into native coding agent configurations.</p>
+          </div>
+          <div class="view-header-actions">
+            <button type="button" id="btn-sync-all" class="btn btn-secondary">
+              <span class="btn-spinner" aria-hidden="true" hidden></span>
+              <svg class="btn-icon sync-default-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
+                <path d="M3 3v5h5"></path>
+                <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path>
+                <path d="M16 16h5v5"></path>
+              </svg>
+              <span class="btn-label">Sync All Targets</span>
+            </button>
+          </div>
+        </header>
+
+        <div class="sync-grid">
+          <!-- OpenCode Card -->
+          <article class="sync-card" data-sync-card="opencode">
+            <div class="sync-card-head">
+              <div class="sync-agent-identity">
+                <div class="sync-agent-badge mono" aria-hidden="true">OC</div>
+                <div>
+                  <h2 class="sync-agent-name">OpenCode</h2>
+                  <span class="sync-agent-tag mono">opencode</span>
+                </div>
+              </div>
+              <span class="sync-last-run mono" data-sync-meta="opencode">Ready</span>
+            </div>
+
+            <p class="sync-card-desc">Generates managed instruction blocks, nested skill bundles, and JSON MCP server definitions.</p>
+
+            <ul class="sync-targets-list mono">
+              <li>
+                <span class="target-role">Instructions</span>
+                <span class="target-path">AGENTS.md</span>
+              </li>
+              <li>
+                <span class="target-role">Skills</span>
+                <span class="target-path">.opencode/skills/</span>
+              </li>
+              <li>
+                <span class="target-role">MCPs</span>
+                <span class="target-path">opencode.json</span>
+              </li>
+            </ul>
+
+            <button type="button" class="btn btn-primary btn-full btn-sync-target" data-sync-target="opencode">
+              <span class="btn-spinner" aria-hidden="true" hidden></span>
+              <svg class="btn-icon sync-default-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
+                <path d="M3 3v5h5"></path>
+                <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path>
+                <path d="M16 16h5v5"></path>
+              </svg>
+              <span class="btn-label">Sync Now</span>
+            </button>
+          </article>
+
+          <!-- Codex Card -->
+          <article class="sync-card" data-sync-card="codex">
+            <div class="sync-card-head">
+              <div class="sync-agent-identity">
+                <div class="sync-agent-badge mono" aria-hidden="true">CX</div>
+                <div>
+                  <h2 class="sync-agent-name">Codex</h2>
+                  <span class="sync-agent-tag mono">codex</span>
+                </div>
+              </div>
+              <span class="sync-last-run mono" data-sync-meta="codex">Ready</span>
+            </div>
+
+            <p class="sync-card-desc">Writes fenced project instructions, agent skills directory, and TOML MCP server blocks.</p>
+
+            <ul class="sync-targets-list mono">
+              <li>
+                <span class="target-role">Instructions</span>
+                <span class="target-path">AGENTS.md</span>
+              </li>
+              <li>
+                <span class="target-role">Skills</span>
+                <span class="target-path">.agents/skills/</span>
+              </li>
+              <li>
+                <span class="target-role">MCPs</span>
+                <span class="target-path">.codex/config.toml</span>
+              </li>
+            </ul>
+
+            <button type="button" class="btn btn-primary btn-full btn-sync-target" data-sync-target="codex">
+              <span class="btn-spinner" aria-hidden="true" hidden></span>
+              <svg class="btn-icon sync-default-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
+                <path d="M3 3v5h5"></path>
+                <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path>
+                <path d="M16 16h5v5"></path>
+              </svg>
+              <span class="btn-label">Sync Now</span>
+            </button>
+          </article>
+
+          <!-- Claude Code Card -->
+          <article class="sync-card" data-sync-card="claude">
+            <div class="sync-card-head">
+              <div class="sync-agent-identity">
+                <div class="sync-agent-badge mono" aria-hidden="true">CC</div>
+                <div>
+                  <h2 class="sync-agent-name">Claude Code</h2>
+                  <span class="sync-agent-tag mono">claude</span>
+                </div>
+              </div>
+              <span class="sync-last-run mono" data-sync-meta="claude">Ready</span>
+            </div>
+
+            <p class="sync-card-desc">Projects managed context into CLAUDE.md, Claude skill packages, and .mcp.json servers.</p>
+
+            <ul class="sync-targets-list mono">
+              <li>
+                <span class="target-role">Instructions</span>
+                <span class="target-path">CLAUDE.md</span>
+              </li>
+              <li>
+                <span class="target-role">Skills</span>
+                <span class="target-path">.claude/skills/</span>
+              </li>
+              <li>
+                <span class="target-role">MCPs</span>
+                <span class="target-path">.mcp.json</span>
+              </li>
+            </ul>
+
+            <button type="button" class="btn btn-primary btn-full btn-sync-target" data-sync-target="claude">
+              <span class="btn-spinner" aria-hidden="true" hidden></span>
+              <svg class="btn-icon sync-default-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
+                <path d="M3 3v5h5"></path>
+                <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path>
+                <path d="M16 16h5v5"></path>
+              </svg>
+              <span class="btn-label">Sync Now</span>
+            </button>
+          </article>
+        </div>
+
+        <!-- Terminal-Style Sync Activity Log -->
+        <div class="terminal-panel">
+          <div class="terminal-header">
+            <div class="terminal-title-group">
+              <span class="status-dot is-live" aria-hidden="true"></span>
+              <span class="terminal-title mono">SYNC ACTIVITY LOG</span>
+              <span id="sync-log-count" class="terminal-count mono">0 runs</span>
+            </div>
+            <div class="terminal-actions">
+              <button type="button" id="btn-copy-sync-log" class="btn btn-ghost btn-xs">Copy</button>
+              <button type="button" id="btn-clear-sync-log" class="btn btn-ghost btn-xs">Clear</button>
+            </div>
+          </div>
+          <div id="sync-log-body" class="terminal-body mono" role="log" aria-live="polite" aria-label="Sync activity output">
+            <div class="terminal-empty">
+              <span class="term-prompt">$</span> Ready. Run a sync target above to inspect every written or updated file path.
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Right-Hand Inspector Drawer -->
+  <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
+  <aside
+    id="inspector-drawer"
+    class="inspector-drawer"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="drawer-title"
+    aria-hidden="true"
+  >
+    <header class="drawer-header">
+      <div class="drawer-title-block">
+        <div class="drawer-title-row">
+          <span id="drawer-kind-badge" class="kind-badge">SKILL</span>
+          <h2 id="drawer-title" class="drawer-title mono">—</h2>
+        </div>
+        <span id="drawer-filename" class="drawer-filename mono">SKILL.md</span>
+      </div>
+
+      <div class="drawer-controls">
+        <div id="drawer-toggle-wrap" class="drawer-toggle-wrap" hidden>
+          <button
+            type="button"
+            id="drawer-toggle-switch"
+            class="blood-switch"
+            role="switch"
+            aria-checked="false"
+            aria-label="Toggle item enabled state"
+          >
+            <span class="blood-switch-thumb"></span>
+          </button>
+        </div>
+
+        <div id="drawer-mode-switch" class="segmented-control" role="group" aria-label="Content format view" hidden>
+          <button type="button" class="segment-btn is-active" data-drawer-mode="formatted">Rendered</button>
+          <button type="button" class="segment-btn" data-drawer-mode="raw">Raw</button>
+        </div>
+
+        <button type="button" id="btn-drawer-copy" class="btn btn-secondary btn-sm" title="Copy raw content">
+          <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect width="14" height="14" x="8" y="8" rx="2" ry="2"></rect>
+            <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path>
+          </svg>
+          <span class="btn-label">Copy</span>
+        </button>
+
+        <button type="button" id="btn-drawer-close" class="icon-btn" aria-label="Close inspector (Esc)" title="Close (Esc)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <div id="drawer-meta" class="drawer-meta mono" hidden></div>
+
+    <div id="drawer-body" class="drawer-body">
+      <!-- Dynamic markdown / JSON / loading / error content -->
+    </div>
+  </aside>
+
+  <!-- Toast Notification Stack -->
+  <div id="toast-stack" class="toast-stack" aria-live="polite" aria-atomic="false"></div>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

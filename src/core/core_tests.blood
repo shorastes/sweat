@@ -1,0 +1,398 @@
+namespace sweat.core
+
+test "cli parsing commands and global flags" {
+    let p_help = parse_cli([])?
+    assert p_help.cmd == .Help
+
+    let p_init = parse_cli(["--manifest", "custom.yaml", "--home", "/tmp/sweat", "init"])?
+    assert p_init.cmd == .Init
+    assert p_init.opts.manifest_path == "custom.yaml"
+    assert p_init.opts.home_dir == "/tmp/sweat"
+
+    let p_search = parse_cli(["search", "blood", "skill", "--home", "/tmp/h"])?
+    assert p_search.cmd == .Search { term: "blood skill" }
+    assert p_search.opts.home_dir == "/tmp/h"
+
+    let p_add = parse_cli(["add", "github:anomalyco/blood@dev/skills/blood", "--fetcher", "./bin/f"])?
+    assert p_add.cmd == .Add { source: "github:anomalyco/blood@dev/skills/blood" }
+    assert p_add.opts.fetcher_path == "./bin/f"
+
+    let p_list = parse_cli(["list"])?
+    assert p_list.cmd == .List
+
+    let p_sync = parse_cli(["sync", "OpenCode"])?
+    assert p_sync.cmd == .Sync { target: "opencode" }
+
+    let p_sync_codex = parse_cli(["sync", "codex"])?
+    assert p_sync_codex.cmd == .Sync { target: "codex" }
+
+    let p_sync_claude = parse_cli(["sync", "claude"])?
+    assert p_sync_claude.cmd == .Sync { target: "claude" }
+
+    let bad_sync = try parse_cli(["sync", "unknown-agent"])
+    assert bad_sync.is_err()
+
+    let bad_flag = try parse_cli(["--bogus"])
+    assert bad_flag.is_err()
+}
+
+test "source parsing github variants and registry ids" {
+    let s1 = parse_source("github:anomalyco/blood")?
+    assert s1.is_github
+    assert s1.owner == "anomalyco"
+    assert s1.repo == "blood"
+    assert s1.git_ref == ""
+    assert s1.path == ""
+    assert s1.slug == "blood"
+    assert !s1.is_direct_file
+
+    let s2 = parse_source("github:anomalyco/blood@dev")?
+    assert s2.owner == "anomalyco"
+    assert s2.repo == "blood"
+    assert s2.git_ref == "dev"
+    assert s2.path == ""
+    assert !s2.is_direct_file
+
+    let s3 = parse_source("github:anomalyco/blood/skills/blood")?
+    assert s3.owner == "anomalyco"
+    assert s3.repo == "blood"
+    assert s3.git_ref == ""
+    assert s3.path == "skills/blood"
+    assert s3.slug == "blood"
+    assert !s3.is_direct_file
+
+    let s4 = parse_source("github:anomalyco/blood@dev/skills/blood/SKILL.md")?
+    assert s4.owner == "anomalyco"
+    assert s4.repo == "blood"
+    assert s4.git_ref == "dev"
+    assert s4.path == "skills/blood/SKILL.md"
+    assert s4.slug == "blood"
+    assert s4.is_direct_file
+
+    let s5 = parse_source("github:sweat-hub/instructions@main/core-engineering.md")?
+    assert s5.slug == "core-engineering"
+    assert s5.is_direct_file
+
+    let reg = parse_source("core-engineering")?
+    assert !reg.is_github
+    assert reg.slug == "core-engineering"
+
+    let bad_trav = try parse_source("github:acme/repo@main/../secret.md")
+    assert bad_trav.is_err()
+
+    let bad_empty_ref = try parse_source("github:acme/repo@")
+    assert bad_empty_ref.is_err()
+
+    assert package_install_dir("/home/u/.sweat/packages", "blood", "dev") == "/home/u/.sweat/packages/blood/dev"
+    assert package_install_dir("/home/u/.sweat/packages", "blood", "") == "/home/u/.sweat/packages/blood"
+}
+
+test "manifest yaml parse and deterministic round-trip" {
+    let original = sweat.types.Manifest {
+        version: 1,
+        registry_url: "https://raw.githubusercontent.com/sweat-hub/registry/main/registry.json",
+        instructions: [
+            sweat.types.PackageItem {
+                id: "core-engineering",
+                kind: "instruction",
+                source: "github:sweat-hub/instructions@main/core-engineering.md",
+                git_ref: "main",
+                path: "core-engineering.md",
+                entrypoint: "core-engineering.md",
+                enabled: true,
+                description: "Core engineering rules",
+            },
+            sweat.types.PackageItem {
+                id: "security-baseline",
+                kind: "instruction",
+                source: "github:sweat-hub/instructions@main/security-baseline.md",
+                git_ref: "main",
+                path: "",
+                entrypoint: "",
+                enabled: false,
+                description: "",
+            },
+        ],
+        skills: [
+            sweat.types.PackageItem {
+                id: "blood",
+                kind: "skill",
+                source: "github:anomalyco/blood@dev/skills/blood",
+                git_ref: "dev",
+                path: "skills/blood",
+                entrypoint: "SKILL.md",
+                enabled: true,
+                description: "Official Blood skill",
+            },
+        ],
+        plugins: [],
+        mcp_servers: [
+            sweat.types.McpServer {
+                id: "github",
+                command: "npx",
+                args: ["-y", "@modelcontextprotocol/server-github"],
+                env: [
+                    sweat.types.EnvVar {
+                        key: "GITHUB_PERSONAL_ACCESS_TOKEN",
+                        value: r"${GITHUB_TOKEN}",
+                    },
+                ],
+                url: "",
+                enabled: true,
+                description: "GitHub MCP server",
+            },
+        ],
+    }
+
+    let emitted1 = emit_manifest(original)
+    let emitted2 = emit_manifest(original)
+    assert emitted1 == emitted2
+
+    let reparsed = parse_manifest(emitted1)?
+    assert reparsed == original
+
+    // Upsert replaces existing item cleanly without duplicating
+    let updated_item = sweat.types.PackageItem {
+        id: "blood",
+        kind: "skill",
+        source: "github:anomalyco/blood@v0.0.23/skills/blood",
+        git_ref: "v0.0.23",
+        path: "skills/blood",
+        entrypoint: "SKILL.md",
+        enabled: true,
+        description: "Updated Blood skill",
+    }
+    upsert_package_item(mut reparsed, move updated_item)
+    assert reparsed.skills.len() == 1
+    assert reparsed.skills[0].git_ref == "v0.0.23"
+}
+
+test "manifest parses examples/sweat.yaml cleanly" {
+    provide { std.sys.Host } {
+        if std.sys.Fs.exists("examples/sweat.yaml")? {
+            let m = read_manifest_file("examples/sweat.yaml")?
+            assert m.version == 1
+            assert m.instructions.len() == 2
+            assert m.instructions[0].id == "core-engineering"
+            assert m.instructions[0].enabled
+            assert !m.instructions[1].enabled
+            assert m.skills.len() >= 1
+            assert m.skills[0].id == "blood"
+            assert m.mcp_servers.len() >= 2
+            assert m.mcp_servers[1].env.len() == 1
+            assert m.mcp_servers[1].env[0].key == "GITHUB_PERSONAL_ACCESS_TOKEN"
+        }
+    }
+}
+
+test "registry json parsing and sqlite store operations" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-store-test-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = std.path.join(tmp.path(), "index.db")
+
+        init_store(db_path)?
+
+        // Meta ETag get/set
+        assert get_meta(db_path, "registry_etag")? is .None
+        set_meta(db_path, "registry_etag", "W/\"abc123\"")?
+        assert get_meta(db_path, "registry_etag")? == .Some("W/\"abc123\"")
+
+        // Registry JSON decode & SQLite indexing/search
+        let reg_json = """
+{
+  "schema_version": 1,
+  "updated_at": "2026-03-01T00:00:00Z",
+  "items": [
+    {
+      "id": "blood",
+      "kind": "skill",
+      "name": "Blood Language Skill",
+      "description": "Official skill for Blood programming",
+      "source": "github:anomalyco/blood@dev/skills/blood",
+      "repo": "anomalyco/blood",
+      "ref": "dev",
+      "path": "skills/blood",
+      "tags": ["blood", "compiler"],
+      "homepage": "https://github.com/anomalyco/blood"
+    },
+    {
+      "id": "core-engineering",
+      "kind": "instruction",
+      "name": "Core Engineering",
+      "description": "Repository engineering guidelines",
+      "source": "github:sweat-hub/instructions@main/core-engineering.md",
+      "repo": "sweat-hub/instructions",
+      "ref": "main",
+      "path": "core-engineering.md",
+      "tags": ["guidelines"]
+    }
+  ]
+}
+"""
+        let doc = parse_registry_json(reg_json)?
+        assert doc.items.len() == 2
+        assert doc.items[0].git_ref == "dev"
+
+        replace_registry_entries(db_path, doc.items, doc.updated_at)?
+
+        let found_blood = search_registry(db_path, "BLOOD")?
+        assert found_blood.len() == 1
+        assert found_blood[0].id == "blood"
+
+        let by_id = get_registry_entry(db_path, "core-engineering")?
+        assert by_id is .Some(_)
+
+        // Installed packages
+        let pkg = sweat.types.InstalledPkg {
+            id: "blood",
+            kind: "skill",
+            source: "github:anomalyco/blood@dev/skills/blood",
+            git_ref: "dev",
+            local_dir: "/tmp/packages/blood/dev",
+            entrypoint: "SKILL.md",
+            sha256: "deadbeef",
+            installed_at: "2026-03-01T00:00:00Z",
+        }
+        upsert_installed_package(db_path, pkg)?
+        let installed = list_installed_packages(db_path)?
+        assert installed.len() == 1
+        assert installed[0].sha256 == "deadbeef"
+
+        // Sync history
+        let summary = sweat.types.SyncSummary {
+            target: "opencode",
+            instructions_synced: 1,
+            skills_synced: 1,
+            plugins_synced: 0,
+            mcp_servers_synced: 1,
+            files_written: ["AGENTS.md", ".opencode/skills/blood/SKILL.md", "opencode.json"],
+        }
+        record_sync(db_path, "/workspace/demo", summary, "2026-03-01T00:00:00Z")?
+        let hist = list_sync_history(db_path, 10)?
+        assert hist.len() == 1
+        assert hist[0].target == "opencode"
+        assert hist[0].skills_synced == 1
+    }
+}
+
+test "fetcher protocol response decoding and WSL path translation" {
+    assert translate_path_for_fetcher("./sweat-fetcher.exe", "/mnt/c/Users/test/a.json", "Ubuntu") == "C:/Users/test/a.json"
+    assert translate_path_for_fetcher("./sweat-fetcher.exe", "/home/u/.sweat/cache/r.json", "Ubuntu") == "\\\\wsl.localhost\\Ubuntu\\home\\u\\.sweat\\cache\\r.json"
+    assert translate_path_for_fetcher("./sweat-fetcher", "/home/u/.sweat/cache/r.json", "Ubuntu") == "/home/u/.sweat/cache/r.json"
+    assert translate_path_for_fetcher("./sweat-fetcher.exe", "relative/dir", "Ubuntu") == "relative/dir"
+
+    let ping_ok = decode_ping_response("{\"protocol\":1,\"ok\":true,\"op\":\"ping\",\"data\":{\"fetcher_version\":\"0.1.0\",\"github_token_present\":false},\"error\":null}")?
+    assert ping_ok.fetcher_version == "0.1.0"
+    assert !ping_ok.github_token_present
+
+    let reg_304 = decode_registry_response("{\"protocol\":1,\"ok\":true,\"op\":\"fetch_registry\",\"data\":{\"source_url\":\"https://example.com/r.json\",\"dest_path\":\"r.json\",\"not_modified\":true,\"etag\":\"W/\\\"1\\\"\",\"sha256\":null,\"bytes\":0},\"error\":null}")?
+    assert reg_304.not_modified
+    assert reg_304.etag == .Some("W/\"1\"")
+
+    let art_ok = decode_artifact_response("{\"protocol\":1,\"ok\":true,\"op\":\"fetch_file\",\"data\":{\"strategy\":\"raw\",\"source_url\":\"https://raw.githubusercontent.com/a/b/main/SKILL.md\",\"resolved_ref\":\"main\",\"dest_dir\":\"/tmp/p\",\"sha256\":\"abc\",\"bytes_downloaded\":42,\"file_count\":1,\"detected_kind\":\"skill\",\"entrypoint\":\"SKILL.md\",\"files\":[\"SKILL.md\"]},\"error\":null}")?
+    assert art_ok.strategy == "raw"
+    assert art_ok.detected_kind == "skill"
+    assert art_ok.entrypoint == .Some("SKILL.md")
+
+    let err_res = try decode_artifact_response("{\"protocol\":1,\"ok\":false,\"op\":\"fetch_file\",\"data\":null,\"error\":{\"code\":\"NOT_FOUND\",\"message\":\"404 not found\",\"http_status\":404,\"retryable\":false}}")
+    assert err_res.is_err()
+}
+
+test "cli end-to-end init update search list and sync workflow" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-e2e-test-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let home_dir = std.path.join(root, "home")
+        let project_dir = std.path.join(root, "proj")
+        std.sys.Fs.make_dir_all(project_dir)?
+        let manifest_path = std.path.join(project_dir, "sweat.yaml")
+
+        // 1. sweat init
+        assert run_cli(["--home", home_dir.clone(), "--manifest", manifest_path.clone(), "init"]) == 0
+        assert std.sys.Fs.exists(manifest_path)?
+        assert std.sys.Fs.exists(std.path.join(home_dir, "index.db"))?
+
+        // 2. Point manifest to a local registry file and run sweat update + search
+        let reg_file = std.path.join(root, "registry.json")
+        let reg_payload = """
+{
+  "schema_version": 1,
+  "updated_at": "2026-03-01T00:00:00Z",
+  "items": [
+    {
+      "id": "blood",
+      "kind": "skill",
+      "name": "Blood Language Skill",
+      "description": "Official Blood skill",
+      "source": "github:anomalyco/blood@dev/skills/blood",
+      "repo": "anomalyco/blood",
+      "ref": "dev",
+      "path": "skills/blood",
+      "tags": ["blood"]
+    }
+  ]
+}
+"""
+        std.sys.write_text(reg_file, reg_payload)?
+
+        let m = read_manifest_file(manifest_path)?
+        m.registry_url = reg_file
+        upsert_package_item(
+            mut m,
+            move sweat.types.PackageItem {
+                id: "blood",
+                kind: "skill",
+                source: "github:anomalyco/blood@dev/skills/blood",
+                git_ref: "dev",
+                path: "skills/blood",
+                entrypoint: "SKILL.md",
+                enabled: true,
+                description: "Official Blood skill",
+            },
+        )
+        upsert_mcp_server(
+            mut m,
+            move sweat.types.McpServer {
+                id: "filesystem",
+                command: "npx",
+                args: ["-y", "@modelcontextprotocol/server-filesystem", "."],
+                env: [],
+                url: "",
+                enabled: true,
+                description: "Local filesystem MCP",
+            },
+        )
+        write_manifest_file(manifest_path, m)?
+
+        assert run_cli(["--home", home_dir.clone(), "--manifest", manifest_path.clone(), "update"]) == 0
+        assert run_cli(["--home", home_dir.clone(), "--manifest", manifest_path.clone(), "search", "blood"]) == 0
+        assert run_cli(["--home", home_dir.clone(), "--manifest", manifest_path.clone(), "list"]) == 0
+
+        // Populate a local skill snapshot under <home>/packages/blood/dev/SKILL.md
+        let skill_dir = package_install_dir(std.path.join(home_dir, "packages"), "blood", "dev")
+        std.sys.Fs.make_dir_all(skill_dir)?
+        std.sys.write_text(std.path.join(skill_dir, "SKILL.md"), "# Blood Skill\nUse blood test.\n")?
+
+        // 3. sweat sync opencode, codex, claude -> verify native outputs & sync_history
+        assert run_cli(["--home", home_dir.clone(), "--manifest", manifest_path.clone(), "sync", "opencode"]) == 0
+        assert std.sys.Fs.exists(std.path.join(project_dir, ".opencode/skills/blood/SKILL.md"))?
+        assert std.sys.Fs.exists(std.path.join(project_dir, "opencode.json"))?
+
+        assert run_cli(["--home", home_dir.clone(), "--manifest", manifest_path.clone(), "sync", "codex"]) == 0
+        assert std.sys.Fs.exists(std.path.join(project_dir, ".agents/skills/blood/SKILL.md"))?
+        assert std.sys.Fs.exists(std.path.join(project_dir, ".codex/config.toml"))?
+
+        assert run_cli(["--home", home_dir.clone(), "--manifest", manifest_path.clone(), "sync", "claude"]) == 0
+        assert std.sys.Fs.exists(std.path.join(project_dir, ".claude/skills/blood/SKILL.md"))?
+        assert std.sys.Fs.exists(std.path.join(project_dir, ".mcp.json"))?
+
+        let hist = list_sync_history(std.path.join(home_dir, "index.db"), 10)?
+        assert hist.len() == 3
+        assert hist[0].target == "claude"
+        assert hist[1].target == "codex"
+        assert hist[2].target == "opencode"
+    }
+}

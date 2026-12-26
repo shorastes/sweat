@@ -1,0 +1,531 @@
+namespace sweat.core
+
+/// Default community registry URL written into new `sweat.yaml` manifests.
+pub const DEFAULT_REGISTRY_URL: str = "https://raw.githubusercontent.com/sweat-hub/registry/main/registry.json"
+
+/// Returns a clean default v1 manifest for `sweat init`.
+pub fn default_manifest() -> sweat.types.Manifest {
+    sweat.types.Manifest {
+        version: 1,
+        registry_url: DEFAULT_REGISTRY_URL,
+        instructions: [],
+        skills: [],
+        plugins: [],
+        mcp_servers: [],
+    }
+}
+
+/// Parses and validates a `sweat.yaml` document into a `sweat.types.Manifest`.
+pub fn parse_manifest(yaml_text: str) -> sweat.types.Manifest fails { CoreError } {
+    if yaml_text.trim().is_empty() {
+        fail .ManifestError { message: "manifest file is empty" }
+    }
+    let doc = yaml.parse(yaml_text) catch {
+        yaml.Error { .. } => {
+            fail .ManifestError { message: "invalid YAML syntax in sweat.yaml" }
+        }
+    }
+    let .Some(root_raw) = doc.root_id() else {
+        fail .ManifestError { message: "manifest has no root document" }
+    }
+    let root = unwrap_doc_node(doc, root_raw)
+    if !(doc.kind(root) is .Map) {
+        fail .ManifestError { message: "manifest root must be a YAML mapping" }
+    }
+
+    // version (defaults to 1, must be 1 for v0.1 schema)
+    let version: u64 = 1
+    if doc.get(root, "version") is .Some(ver_node) {
+        let ver_id = resolve_node(doc, ver_node)
+        let .Some(ver_str) = doc.as_str(ver_id) else {
+            fail .ManifestError { message: "'version' must be an integer scalar" }
+        }
+        version = std.num.parse_u64(ver_str.trim()) catch {
+            std.Malformed { .. } => {
+                fail .ManifestError { message: "invalid 'version': '$ver_str'" }
+            }
+            std.Overflow { .. } => {
+                fail .ManifestError { message: "invalid 'version': '$ver_str'" }
+            }
+        }
+    }
+    if version != 1 {
+        fail .ManifestError { message: "unsupported manifest version $version (expected 1)" }
+    }
+
+    // registry.url (nested map) or flat registry_url
+    let registry_url = DEFAULT_REGISTRY_URL
+    if doc.get(root, "registry") is .Some(reg_node) {
+        let reg_id = resolve_node(doc, reg_node)
+        match doc.kind(reg_id) {
+            .Map => {
+                if doc.get(reg_id, "url") is .Some(url_node) {
+                    if doc.as_str(resolve_node(doc, url_node)) is .Some(u) {
+                        if !u.trim().is_empty() {
+                            registry_url = u.trim()
+                        }
+                    }
+                }
+            },
+            .Scalar => {
+                if doc.as_str(reg_id) is .Some(u) {
+                    if !u.trim().is_empty() {
+                        registry_url = u.trim()
+                    }
+                }
+            },
+            _ => {
+                fail .ManifestError { message: "'registry' must be a mapping with 'url' or a string" }
+            },
+        }
+    } else if doc.get(root, "registry_url") is .Some(url_node) {
+        if doc.as_str(resolve_node(doc, url_node)) is .Some(u) {
+            if !u.trim().is_empty() {
+                registry_url = u.trim()
+            }
+        }
+    }
+
+    let instructions = parse_package_list(doc, root, "instructions", "instruction")?
+    let skills = parse_package_list(doc, root, "skills", "skill")?
+    let plugins = parse_package_list(doc, root, "plugins", "plugin")?
+    let mcp_servers = parse_mcp_list(doc, root)?
+
+    sweat.types.Manifest {
+        version,
+        registry_url,
+        instructions,
+        skills,
+        plugins,
+        mcp_servers,
+    }
+}
+
+priv fn resolve_node(doc: yaml.Doc, id: yaml.NodeId) -> yaml.NodeId {
+    doc.resolve(id) ?? id
+}
+
+priv fn unwrap_doc_node(doc: yaml.Doc, id: yaml.NodeId) -> yaml.NodeId {
+    let cur = resolve_node(doc, id)
+    if doc.kind(cur) is .Doc {
+        if doc.first_child(cur) is .Some(child) {
+            return resolve_node(doc, child)
+        }
+    }
+    cur
+}
+
+priv fn read_opt_str(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> str {
+    let .Some(node) = doc.get(map_id, key) else { return "" }
+    let resolved = resolve_node(doc, node)
+    let .Some(s) = doc.as_str(resolved) else { return "" }
+    s.trim()
+}
+
+priv fn read_opt_bool(doc: yaml.Doc, map_id: yaml.NodeId, key: str, default_val: bool) -> bool fails { CoreError } {
+    let .Some(node) = doc.get(map_id, key) else { return default_val }
+    let resolved = resolve_node(doc, node)
+    let .Some(s) = doc.as_str(resolved) else {
+        fail .ManifestError { message: "'$key' must be a boolean (true or false)" }
+    }
+    let lower = to_ascii_lower(s.trim())
+    if lower == "true" || lower == "yes" {
+        return true
+    }
+    if lower == "false" || lower == "no" {
+        return false
+    }
+    fail .ManifestError { message: "invalid boolean for '$key': '$s'" }
+}
+
+priv fn parse_package_list(
+    doc: yaml.Doc,
+    root: yaml.NodeId,
+    section: str,
+    default_kind: str,
+) -> Vec<sweat.types.PackageItem> fails { CoreError } {
+    let items: Vec<sweat.types.PackageItem> = []
+    let .Some(sec_raw) = doc.get(root, section) else { return items }
+    let sec_id = resolve_node(doc, sec_raw)
+    if doc.kind(sec_id) is .Scalar {
+        // Allow null / empty section
+        let txt = doc.as_str(sec_id) ?? ""
+        if txt.trim().is_empty() || txt.trim() == "null" || txt.trim() == "~" {
+            return items
+        }
+        fail .ManifestError { message: "'$section' must be a YAML sequence" }
+    }
+    if !(doc.kind(sec_id) is .Seq) {
+        fail .ManifestError { message: "'$section' must be a YAML sequence" }
+    }
+
+    let cur = doc.first_child(sec_id)
+    while cur is .Some(elem_raw) {
+        let elem = resolve_node(doc, elem_raw)
+        if !(doc.kind(elem) is .Map) {
+            fail .ManifestError { message: "each entry in '$section' must be a YAML mapping" }
+        }
+        let id = read_opt_str(doc, elem, "id")
+        if id.is_empty() {
+            fail .ManifestError { message: "entry in '$section' is missing required field 'id'" }
+        }
+        let kind_val = read_opt_str(doc, elem, "kind")
+        let kind = if kind_val.is_empty() { default_kind } else { kind_val }
+        let source = read_opt_str(doc, elem, "source")
+        if source.is_empty() {
+            fail .ManifestError { message: "entry '$id' in '$section' is missing required field 'source'" }
+        }
+        let ref_val = read_opt_str(doc, elem, "ref")
+        let git_ref = if !ref_val.is_empty() { ref_val } else { read_opt_str(doc, elem, "git_ref") }
+        let path = read_opt_str(doc, elem, "path")
+        let entrypoint = read_opt_str(doc, elem, "entrypoint")
+        let enabled = read_opt_bool(doc, elem, "enabled", true)?
+        let description = read_opt_str(doc, elem, "description")
+
+        items.push(sweat.types.PackageItem {
+            id,
+            kind,
+            source,
+            git_ref,
+            path,
+            entrypoint,
+            enabled,
+            description,
+        })
+        cur = doc.next_child(sec_id, elem_raw)
+    }
+    items
+}
+
+priv fn parse_mcp_list(doc: yaml.Doc, root: yaml.NodeId) -> Vec<sweat.types.McpServer> fails { CoreError } {
+    let servers: Vec<sweat.types.McpServer> = []
+    let .Some(sec_raw) = doc.get(root, "mcp_servers") else { return servers }
+    let sec_id = resolve_node(doc, sec_raw)
+    if doc.kind(sec_id) is .Scalar {
+        let txt = doc.as_str(sec_id) ?? ""
+        if txt.trim().is_empty() || txt.trim() == "null" || txt.trim() == "~" {
+            return servers
+        }
+        fail .ManifestError { message: "'mcp_servers' must be a YAML sequence" }
+    }
+    if !(doc.kind(sec_id) is .Seq) {
+        fail .ManifestError { message: "'mcp_servers' must be a YAML sequence" }
+    }
+
+    let cur = doc.first_child(sec_id)
+    while cur is .Some(elem_raw) {
+        let elem = resolve_node(doc, elem_raw)
+        if !(doc.kind(elem) is .Map) {
+            fail .ManifestError { message: "each entry in 'mcp_servers' must be a YAML mapping" }
+        }
+        let id = read_opt_str(doc, elem, "id")
+        if id.is_empty() {
+            fail .ManifestError { message: "entry in 'mcp_servers' is missing required field 'id'" }
+        }
+        let command = read_opt_str(doc, elem, "command")
+        let url = read_opt_str(doc, elem, "url")
+        let enabled = read_opt_bool(doc, elem, "enabled", true)?
+        let description = read_opt_str(doc, elem, "description")
+
+        let args: Vec<str> = []
+        if doc.get(elem, "args") is .Some(args_raw) {
+            let args_id = resolve_node(doc, args_raw)
+            if !(doc.kind(args_id) is .Seq) {
+                fail .ManifestError { message: "mcp_server '$id': 'args' must be a YAML sequence" }
+            }
+            let a_cur = doc.first_child(args_id)
+            while a_cur is .Some(a_raw) {
+                let a_node = resolve_node(doc, a_raw)
+                if doc.as_str(a_node) is .Some(s) {
+                    args.push(s)
+                }
+                a_cur = doc.next_child(args_id, a_raw)
+            }
+        }
+
+        let env: Vec<sweat.types.EnvVar> = []
+        if doc.get(elem, "env") is .Some(env_raw) {
+            let env_id = resolve_node(doc, env_raw)
+            match doc.kind(env_id) {
+                .Map => {
+                    let k_cur = doc.first_child(env_id)
+                    while k_cur is .Some(k_raw) {
+                        let v_opt = doc.next_child(env_id, k_raw)
+                        let .Some(v_raw) = v_opt else { break }
+                        let k_str = doc.as_str(resolve_node(doc, k_raw)) ?? ""
+                        let v_str = doc.as_str(resolve_node(doc, v_raw)) ?? ""
+                        if !k_str.is_empty() {
+                            env.push(sweat.types.EnvVar { key: k_str, value: v_str })
+                        }
+                        k_cur = doc.next_child(env_id, v_raw)
+                    }
+                },
+                .Seq => {
+                    let e_cur = doc.first_child(env_id)
+                    while e_cur is .Some(e_raw) {
+                        let e_node = resolve_node(doc, e_raw)
+                        if doc.kind(e_node) is .Map {
+                            let k = read_opt_str(doc, e_node, "key")
+                            let v = read_opt_str(doc, e_node, "value")
+                            if !k.is_empty() {
+                                env.push(sweat.types.EnvVar { key: k, value: v })
+                            }
+                        }
+                        e_cur = doc.next_child(env_id, e_raw)
+                    }
+                },
+                _ => {
+                    fail .ManifestError { message: "mcp_server '$id': 'env' must be a mapping or sequence" }
+                },
+            }
+        }
+
+        servers.push(sweat.types.McpServer {
+            id,
+            command,
+            args,
+            env,
+            url,
+            enabled,
+            description,
+        })
+        cur = doc.next_child(sec_id, elem_raw)
+    }
+    servers
+}
+
+/// Formats a scalar string safely for YAML emission.
+pub fn yaml_scalar(s: str) -> str {
+    if needs_yaml_quotes(s) {
+        let out = std.bytes.Bytes.with_capacity(s.len() + 4)
+        out.push_byte(34) // "
+        for i in 0..s.len() {
+            let b = s.byte(i)
+            if b == 34 {
+                out.push_str("\\\"")
+            } else if b == 92 {
+                out.push_str("\\\\")
+            } else if b == 10 {
+                out.push_str("\\n")
+            } else if b == 13 {
+                out.push_str("\\r")
+            } else if b == 9 {
+                out.push_str("\\t")
+            } else {
+                out.push_byte(b)
+            }
+        }
+        out.push_byte(34)
+        out.to_str() catch { std.Malformed { .. } => "\"\"" }
+    } else {
+        s.clone()
+    }
+}
+
+priv fn needs_yaml_quotes(s: str) -> bool {
+    if s.is_empty() {
+        return true
+    }
+    let lower = to_ascii_lower(s)
+    if lower == "true" || lower == "false" || lower == "null" || lower == "~" || lower == "yes" || lower == "no" {
+        return true
+    }
+    let first = s.byte(0)
+    let last = s.byte(s.len() - 1)
+    if first == 32 || last == 32 || first == 9 || last == 9 {
+        return true
+    }
+    // Special YAML indicator starters: -, ?, :, ,, [, ], {, }, #, &, *, !, |, >, ', ", %, @, `, $
+    if first == 45 || first == 63 || first == 58 || first == 44 || first == 91 || first == 93
+        || first == 123 || first == 125 || first == 35 || first == 38 || first == 42 || first == 33
+        || first == 124 || first == 62 || first == 39 || first == 34 || first == 37 || first == 64
+        || first == 96 || first == 36
+    {
+        return true
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 10 || b == 13 || b == 9 || b == 34 || b == 39 || b == 35 || b == 92
+            || b == 123 || b == 125 || b == 91 || b == 93 || b == 44 || b == 36
+        {
+            return true
+        }
+        if b == 58 && i + 1 < s.len() && s.byte(i + 1) == 32 {
+            return true
+        }
+    }
+    false
+}
+
+/// Deterministically serializes a `sweat.types.Manifest` into clean `sweat.yaml` text.
+pub fn emit_manifest(m: sweat.types.Manifest) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("# Sweat Hub manifest — Written in Blood and Sweat\n")
+    out.push_str("version: ")
+    out.push_u64(m.version)
+    out.push_str("\n\nregistry:\n  url: ")
+    out.push_str(yaml_scalar(m.registry_url))
+    out.push_str("\n")
+
+    emit_package_section(mut out, "instructions", m.instructions)
+    emit_package_section(mut out, "skills", m.skills)
+    emit_package_section(mut out, "plugins", m.plugins)
+    emit_mcp_section(mut out, m.mcp_servers)
+
+    out.to_str() catch { std.Malformed { .. } => "version: 1\n" }
+}
+
+priv fn emit_package_section(
+    mut out: std.bytes.Bytes,
+    name: str,
+    items: Vec<sweat.types.PackageItem>,
+) {
+    out.push_str("\n")
+    out.push_str(name)
+    if items.is_empty() {
+        out.push_str(": []\n")
+        return
+    }
+    out.push_str(":\n")
+    for item in items {
+        out.push_str("  - id: ")
+        out.push_str(yaml_scalar(item.id))
+        out.push_str("\n    source: ")
+        out.push_str(yaml_scalar(item.source))
+        if !item.git_ref.is_empty() {
+            out.push_str("\n    ref: ")
+            out.push_str(yaml_scalar(item.git_ref))
+        }
+        if !item.path.is_empty() {
+            out.push_str("\n    path: ")
+            out.push_str(yaml_scalar(item.path))
+        }
+        if !item.entrypoint.is_empty() {
+            out.push_str("\n    entrypoint: ")
+            out.push_str(yaml_scalar(item.entrypoint))
+        }
+        if !item.description.is_empty() {
+            out.push_str("\n    description: ")
+            out.push_str(yaml_scalar(item.description))
+        }
+        out.push_str("\n    enabled: ")
+        if item.enabled {
+            out.push_str("true\n")
+        } else {
+            out.push_str("false\n")
+        }
+    }
+}
+
+priv fn emit_mcp_section(mut out: std.bytes.Bytes, servers: Vec<sweat.types.McpServer>) {
+    out.push_str("\nmcp_servers")
+    if servers.is_empty() {
+        out.push_str(": []\n")
+        return
+    }
+    out.push_str(":\n")
+    for srv in servers {
+        out.push_str("  - id: ")
+        out.push_str(yaml_scalar(srv.id))
+        if !srv.command.is_empty() {
+            out.push_str("\n    transport: stdio")
+            out.push_str("\n    command: ")
+            out.push_str(yaml_scalar(srv.command))
+        } else if !srv.url.is_empty() {
+            out.push_str("\n    transport: http")
+        }
+        if !srv.args.is_empty() {
+            out.push_str("\n    args:\n")
+            for a in srv.args {
+                out.push_str("      - ")
+                out.push_str(yaml_scalar(a))
+                out.push_str("\n")
+            }
+        }
+        if !srv.env.is_empty() {
+            out.push_str("\n    env:\n")
+            for ev in srv.env {
+                out.push_str("      ")
+                out.push_str(yaml_scalar(ev.key))
+                out.push_str(": ")
+                out.push_str(yaml_scalar(ev.value))
+                out.push_str("\n")
+            }
+        }
+        if !srv.url.is_empty() {
+            out.push_str("\n    url: ")
+            out.push_str(yaml_scalar(srv.url))
+        }
+        if !srv.description.is_empty() {
+            out.push_str("\n    description: ")
+            out.push_str(yaml_scalar(srv.description))
+        }
+        out.push_str("\n    enabled: ")
+        if srv.enabled {
+            out.push_str("true\n")
+        } else {
+            out.push_str("false\n")
+        }
+    }
+}
+
+/// Reads and parses a `sweat.yaml` file from disk.
+pub fn read_manifest_file(path: str) -> sweat.types.Manifest needs { std.sys.Fs } fails { CoreError } {
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        fail .NotFound { message: "manifest file '$path' does not exist (run 'sweat init' first)" }
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => {
+            fail .Io { message: "failed to read manifest '$path'" }
+        }
+        std.Malformed { .. } => {
+            fail .ManifestError { message: "manifest '$path' is not valid UTF-8" }
+        }
+    }
+    parse_manifest(text)?
+}
+
+/// Writes a `sweat.types.Manifest` deterministically to disk.
+pub fn write_manifest_file(path: str, m: sweat.types.Manifest) needs { std.sys.Fs } fails { CoreError } {
+    let content = emit_manifest(m)
+    std.sys.write_text(path, content) catch {
+        std.sys.IoError { .. } => {
+            fail .Io { message: "failed to write manifest '$path'" }
+        }
+    }
+}
+
+/// Inserts or updates a package item in the manifest section matching `item.kind`.
+pub fn upsert_package_item(mut m: sweat.types.Manifest, move item: sweat.types.PackageItem) {
+    if item.kind == "instruction" {
+        upsert_in_vec(mut m.instructions, move item)
+    } else if item.kind == "skill" {
+        upsert_in_vec(mut m.skills, move item)
+    } else {
+        upsert_in_vec(mut m.plugins, move item)
+    }
+}
+
+priv fn upsert_in_vec(mut list: Vec<sweat.types.PackageItem>, move item: sweat.types.PackageItem) {
+    for i in 0..list.len() {
+        if list[i].id == item.id {
+            list[i] = move item
+            return
+        }
+    }
+    list.push(move item)
+}
+
+/// Inserts or updates an MCP server entry in the manifest.
+pub fn upsert_mcp_server(mut m: sweat.types.Manifest, move srv: sweat.types.McpServer) {
+    for i in 0..m.mcp_servers.len() {
+        if m.mcp_servers[i].id == srv.id {
+            m.mcp_servers[i] = move srv
+            return
+        }
+    }
+    m.mcp_servers.push(move srv)
+}

@@ -1,0 +1,249 @@
+namespace sweat.core
+
+/// Parsed package source specification (either a direct `github:...` locator or a registry package ID).
+@derive(Eq, Show)
+pub struct ParsedSource {
+    pub is_github: bool
+    pub raw: str
+    pub owner: str
+    pub repo: str
+    pub git_ref: str
+    pub path: str
+    pub slug: str
+    pub is_direct_file: bool
+}
+
+/// Checks whether a repository path looks like a known single file to fetch via `fetch_file`.
+pub fn is_known_file_path(path: str) -> bool {
+    let lower = to_ascii_lower(path)
+    lower.ends_with(".md")
+        || lower.ends_with(".json")
+        || lower.ends_with(".yaml")
+        || lower.ends_with(".yml")
+        || lower.ends_with(".toml")
+}
+
+/// Converts ASCII uppercase letters A-Z to lowercase a-z.
+pub fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Sanitizes an arbitrary identifier into a safe package slug (`[a-zA-Z0-9._-]`).
+pub fn sanitize_slug(raw: str) -> str {
+    let trimmed = raw.trim()
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    let prev_dash = false
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        let is_alnum = (b >= 97 && b <= 122)
+            || (b >= 65 && b <= 90)
+            || (b >= 48 && b <= 57)
+        let is_ok = is_alnum || b == 45 || b == 95 || b == 46
+        if is_ok {
+            let lower_b = if b >= 65 && b <= 90 { b + 32 } else { b }
+            out.push_byte(lower_b)
+            prev_dash = false
+        } else if !prev_dash && !out.is_empty() {
+            out.push_byte(45)
+            prev_dash = true
+        }
+    }
+    let s = out.to_str() catch { std.Malformed { .. } => "pkg" }
+    let clean = trim_char(s, 45)
+    if clean.is_empty() || clean == "." || clean == ".." {
+        "pkg"
+    } else {
+        clean
+    }
+}
+
+priv fn trim_char(s: str, ch: u8) -> str {
+    let start: u64 = 0
+    while start < s.len() && s.byte(start) == ch {
+        start += 1
+    }
+    let end = s.len()
+    while end > start && s.byte(end - 1) == ch {
+        end -= 1
+    }
+    s[start..end].clone()
+}
+
+priv fn strip_known_ext(name: str) -> str {
+    let lower = to_ascii_lower(name)
+    if lower.ends_with(".md") && name.len() > 3 {
+        return name[0..(name.len() - 3)].clone()
+    }
+    if lower.ends_with(".json") && name.len() > 5 {
+        return name[0..(name.len() - 5)].clone()
+    }
+    if lower.ends_with(".yaml") && name.len() > 5 {
+        return name[0..(name.len() - 5)].clone()
+    }
+    if lower.ends_with(".yml") && name.len() > 4 {
+        return name[0..(name.len() - 4)].clone()
+    }
+    if lower.ends_with(".toml") && name.len() > 5 {
+        return name[0..(name.len() - 5)].clone()
+    }
+    name.clone()
+}
+
+priv fn is_generic_entrypoint_name(name: str) -> bool {
+    let lower = to_ascii_lower(name)
+    lower == "skill.md"
+        || lower == "agents.md"
+        || lower == "claude.md"
+        || lower == "readme.md"
+        || lower == "mcp.json"
+        || lower == "server.json"
+}
+
+/// Derives a clean default package slug from a GitHub repo and optional path.
+pub fn derive_slug(repo: str, path: str) -> str {
+    let clean_path = trim_char(path.trim(), 47)
+    if clean_path.is_empty() {
+        return sanitize_slug(repo)
+    }
+    let parts = clean_path.split("/")
+    let non_empty: Vec<str> = []
+    for p in parts {
+        if !p.is_empty() {
+            non_empty.push(p.clone())
+        }
+    }
+    if non_empty.is_empty() {
+        return sanitize_slug(repo)
+    }
+    let last = non_empty[non_empty.len() - 1]
+    if is_generic_entrypoint_name(last) && non_empty.len() >= 2 {
+        return sanitize_slug(non_empty[non_empty.len() - 2])
+    }
+    let stem = strip_known_ext(last)
+    if stem.is_empty() || is_generic_entrypoint_name(last) {
+        sanitize_slug(repo)
+    } else {
+        sanitize_slug(stem)
+    }
+}
+
+/// Parses a package source argument for `sweat add <source>`.
+///
+/// Supported direct GitHub forms:
+/// - `github:owner/repo`
+/// - `github:owner/repo@ref`
+/// - `github:owner/repo/path/to/item`
+/// - `github:owner/repo@ref/path/to/item`
+///
+/// Any non-`github:` value is treated as a registry package ID.
+pub fn parse_source(input: str) -> ParsedSource fails { CoreError } {
+    let raw = input.trim()
+    if raw.is_empty() {
+        fail .InvalidArgs { message: "source cannot be empty" }
+    }
+    if !raw.starts_with("github:") {
+        if raw.contains(":") && !raw.starts_with("github:") {
+            fail .InvalidArgs {
+                message: "unsupported source scheme '$raw' (expected registry ID or github:owner/repo[@ref][/path])",
+            }
+        }
+        return ParsedSource {
+            is_github: false,
+            raw,
+            owner: "",
+            repo: "",
+            git_ref: "",
+            path: "",
+            slug: sanitize_slug(raw),
+            is_direct_file: false,
+        }
+    }
+
+    let spec = trim_char(raw[7..raw.len()].clone(), 47)
+    if spec.is_empty() {
+        fail .InvalidArgs { message: "invalid GitHub source '$raw': missing owner/repo" }
+    }
+
+    let first_slash = spec.find("/") catch {
+        NotFound { .. } => {
+            fail .InvalidArgs { message: "invalid GitHub source '$raw': expected github:owner/repo" }
+        }
+    }
+    let owner = spec[0..first_slash].clone()
+    let rest = spec[(first_slash + 1)..spec.len()].clone()
+    if owner.is_empty() || rest.is_empty() {
+        fail .InvalidArgs { message: "invalid GitHub source '$raw': expected github:owner/repo" }
+    }
+
+    let repo_segment = ""
+    let sub_path = ""
+    let second_slash_opt: Option<u64> = try { .Some(rest.find("/")?) } catch { NotFound { .. } => .None }
+    match second_slash_opt {
+        .Some(idx) => {
+            repo_segment = rest[0..idx].clone()
+            sub_path = trim_char(rest[(idx + 1)..rest.len()].clone(), 47)
+        },
+        .None => {
+            repo_segment = rest
+            sub_path = ""
+        },
+    }
+
+    let repo = ""
+    let git_ref = ""
+    let at_opt: Option<u64> = try { .Some(repo_segment.find("@")?) } catch { NotFound { .. } => .None }
+    match at_opt {
+        .Some(idx) => {
+            repo = repo_segment[0..idx].clone()
+            git_ref = repo_segment[(idx + 1)..repo_segment.len()].clone()
+            if git_ref.is_empty() {
+                fail .InvalidArgs { message: "invalid GitHub source '$raw': empty ref after '@'" }
+            }
+        },
+        .None => {
+            repo = repo_segment
+            git_ref = ""
+        },
+    }
+
+    if repo.is_empty() {
+        fail .InvalidArgs { message: "invalid GitHub source '$raw': missing repository name" }
+    }
+    if owner.contains("..") || repo.contains("..") || sub_path.contains("..") {
+        fail .InvalidArgs { message: "invalid GitHub source '$raw': path traversal '..' is not allowed" }
+    }
+
+    let slug = derive_slug(repo, sub_path)
+    let direct_file = !sub_path.is_empty() && is_known_file_path(sub_path)
+
+    ParsedSource {
+        is_github: true,
+        raw,
+        owner,
+        repo,
+        git_ref,
+        path: sub_path,
+        slug,
+        is_direct_file: direct_file,
+    }
+}
+
+/// Computes the canonical local package directory path matching the Sweat adapter contract:
+/// `<packages_dir>/<id>/<git_ref>` when `git_ref` is non-empty, else `<packages_dir>/<id>`.
+pub fn package_install_dir(packages_dir: str, id: str, git_ref: str) -> str {
+    let base = std.path.join(packages_dir, id)
+    if git_ref.is_empty() {
+        base
+    } else {
+        std.path.join(base, git_ref)
+    }
+}

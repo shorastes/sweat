@@ -1,0 +1,33 @@
+namespace sweat.core
+
+/// Structured error domain for the Sweat Hub CLI core.
+@derive(Eq, Show)
+pub enum CoreError {
+    InvalidArgs { message: str }
+    ManifestError { message: str }
+    StoreError { message: str }
+    FetcherError {
+        code: str
+        message: str
+        http_status: u64
+        retryable: bool
+    }
+    NotFound { message: str }
+    Io { message: str }
+}
+
+/// Formats a CoreError into a clear, user-facing CLI message.
+pub fn format_error(err: CoreError) -> str {
+    match err {
+        .InvalidArgs { message } => "error: invalid arguments: $message",
+        .ManifestError { message } => "error: manifest: $message",
+        .StoreError { message } => "error: store: $message",
+        .FetcherError { code, message, http_status, retryable } => {
+            let status_part = if http_status > 0 { " (HTTP $http_status)" } else { "" }
+            let retry_part = if retryable { " [retryable]" } else { "" }
+            "error: fetcher [$code]$status_part$retry_part: $message"
+        },
+        .NotFound { message } => "error: not found: $message",
+        .Io { message } => "error: io: $message",
+    }
+}

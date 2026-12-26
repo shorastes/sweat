@@ -1,0 +1,100 @@
+# Sweat Hub manifest — Written in Blood and Sweat
+version: 1
+
+registry:
+  url: https://raw.githubusercontent.com/sweat-hub/registry/main/registry.json
+
+instructions:
+  - id: core-engineering
+    source: github:sweat-hub/instructions@main/core-engineering.md
+    ref: main
+    path: core-engineering.md
+    entrypoint: core-engineering.md
+    description: "Core repository guidelines for small diffs, explicit error handling, and test coverage"
+    enabled: true
+  - id: security-baseline
+    source: github:sweat-hub/instructions@main/security-baseline.md
+    ref: main
+    path: security-baseline.md
+    entrypoint: security-baseline.md
+    description: "Security rules for secret hygiene, input validation, and path traversal protection"
+    enabled: true
+
+skills:
+  - id: blood
+    source: github:anomalyco/blood@dev/skills/blood
+    ref: dev
+    path: skills/blood
+    entrypoint: SKILL.md
+    description: "Official Blood programming language skill (syntax, stdlib, check, test, build)"
+    enabled: true
+  - id: rust-systems
+    source: github:sweat-hub/skills@main/rust-systems/SKILL.md
+    ref: main
+    path: rust-systems/SKILL.md
+    entrypoint: SKILL.md
+    description: Idiomatic Rust CLI and error-handling patterns
+    enabled: true
+  - id: code-review
+    source: github:sweat-hub/skills@main/code-review
+    ref: main
+    path: code-review
+    entrypoint: SKILL.md
+    description: Security and correctness-focused differential code review workflow
+    enabled: false
+
+plugins:
+  - id: git-guard
+    source: github:sweat-hub/plugins@main/git-guard
+    ref: main
+    path: git-guard
+    entrypoint: hook.sh
+    description: Pre-commit and branch safety hooks for coding agents
+    enabled: true
+  - id: spec-sync
+    source: github:sweat-hub/plugins@main/spec-sync
+    ref: main
+    path: spec-sync
+    entrypoint: plugin.json
+    description: Detects drift between specifications and implementation modules
+    enabled: false
+
+mcp_servers:
+  - id: filesystem
+    transport: stdio
+    command: npx
+    args:
+      - "-y"
+      - "@modelcontextprotocol/server-filesystem"
+      - .
+
+    description: Sandboxed read/write access to the active project workspace
+    enabled: true
+  - id: github
+    transport: stdio
+    command: npx
+    args:
+      - "-y"
+      - "@modelcontextprotocol/server-github"
+
+    env:
+      GITHUB_PERSONAL_ACCESS_TOKEN: "${GITHUB_TOKEN}"
+
+    description: "GitHub issues, pull requests, and repository inspection"
+    enabled: true
+  - id: docs-remote
+    transport: http
+    url: https://mcp.example.com/sse
+    description: Remote HTTP/SSE documentation MCP server (ready for v0.1 sync and v0.2 sweat serve)
+    enabled: false
+  - id: sqlite-local
+    transport: stdio
+    command: npx
+    args:
+      - "-y"
+      - "@modelcontextprotocol/server-sqlite"
+      - "--db-path"
+      - ./dev.db
+
+    description: Local SQLite schema and query inspector
+    enabled: false

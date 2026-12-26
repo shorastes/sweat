@@ -1,0 +1,1202 @@
+namespace sweat.ui
+
+priv const ROUTE_INDEX: u32 = 1u32
+priv const ROUTE_API_STATUS: u32 = 2u32
+priv const ROUTE_API_ITEMS: u32 = 3u32
+priv const ROUTE_API_ITEM_CONTENT: u32 = 4u32
+priv const ROUTE_API_TOGGLE: u32 = 5u32
+priv const ROUTE_API_SEARCH: u32 = 6u32
+priv const ROUTE_API_ADD: u32 = 7u32
+priv const ROUTE_API_SYNC: u32 = 8u32
+priv const ROUTE_API_UPDATE: u32 = 9u32
+priv const ROUTE_STATIC: u32 = 100u32
+
+/// CLI options for `sweat ui`.
+@derive(Eq, Show)
+pub struct UiServerOpts {
+    pub port: u16 = 3333u16
+    pub host: str = "127.0.0.1"
+    pub ui_dir: str = ""
+    pub no_open: bool = false
+}
+
+/// Runtime configuration passed into the `SweatUiApp` HTTP layer.
+@derive(Eq, Show)
+pub struct UiConfig {
+    pub opts: sweat.core.GlobalOpts
+    pub ui_dir: str
+}
+
+/// Counts summary returned by `GET /api/status`.
+@derive(std.Json, Eq, Show, Copy)
+pub struct StatusCounts {
+    pub instructions: u64
+    pub skills: u64
+    pub plugins: u64
+    pub mcp_servers: u64
+    pub total: u64
+    pub active: u64
+}
+
+/// Payload returned by `GET /api/status`.
+@derive(std.Json, Eq, Show)
+pub struct StatusData {
+    pub version: str
+    pub manifest_path: str
+    pub manifest_exists: bool
+    pub home_dir: str
+    pub project_dir: str
+    pub registry_url: str
+    pub fetcher_ready: bool
+    pub counts: StatusCounts
+}
+
+/// Unified item model returned by `GET /api/items`.
+@derive(std.Json, Eq, Show)
+pub struct UiItem {
+    pub id: str
+    pub kind: str
+    pub source: str
+    pub git_ref: str
+    pub path: str
+    pub entrypoint: str
+    pub enabled: bool
+    pub description: str
+    pub installed: bool
+    pub local_dir: str
+    pub command: str
+    pub args: Vec<str>
+    pub env: Vec<sweat.types.EnvVar>
+    pub url: str
+}
+
+/// Payload returned by `GET /api/items`.
+@derive(std.Json, Eq, Show)
+pub struct ItemsData {
+    pub items: Vec<UiItem>
+}
+
+/// Payload returned by `GET /api/item/content`.
+@derive(std.Json, Eq, Show)
+pub struct ItemContentData {
+    pub id: str
+    pub kind: str
+    pub filename: str
+    pub format: str
+    pub content: str
+}
+
+/// Payload returned by `POST /api/toggle`.
+@derive(std.Json, Eq, Show)
+pub struct ToggleData {
+    pub id: str
+    pub kind: str
+    pub enabled: bool
+}
+
+/// Single registry entry returned by `GET /api/search`.
+@derive(std.Json, Eq, Show)
+pub struct SearchItem {
+    pub id: str
+    pub name: str
+    pub kind: str
+    pub description: str
+    pub tags: str
+    pub source: str
+    pub git_ref: str
+    pub subpath: str
+    pub entrypoint: str
+}
+
+/// Payload returned by `GET /api/search`.
+@derive(std.Json, Eq, Show)
+pub struct SearchData {
+    pub query: str
+    pub total: u64
+    pub items: Vec<SearchItem>
+}
+
+/// Payload returned by `POST /api/add`.
+@derive(std.Json, Eq, Show)
+pub struct AddData {
+    pub id: str
+    pub kind: str
+    pub source: str
+    pub git_ref: str
+    pub file_count: u64
+    pub dest_dir: str
+}
+
+/// Payload returned by `POST /api/update`.
+@derive(std.Json, Eq, Show)
+pub struct UpdateData {
+    pub source_url: str
+    pub not_modified: bool
+    pub indexed_count: u64
+}
+
+@derive(std.Json)
+priv struct ApiErrorBody {
+    pub code: str
+    pub message: str
+}
+
+@derive(std.Json)
+priv struct ApiErrorEnvelope {
+    pub ok: bool
+    pub error: ApiErrorBody
+}
+
+@derive(std.Json)
+priv struct ToggleRequest {
+    pub kind: str
+    pub id: str
+    pub enabled: bool
+}
+
+@derive(std.Json)
+priv struct AddRequest {
+    pub source: str
+}
+
+@derive(std.Json)
+priv struct SyncRequest {
+    pub target: str
+}
+
+@derive(std.Json)
+priv struct UpdateRequest {
+    pub url: str = ""
+}
+
+priv struct ResolvedFile {
+    filename: str
+    content: str
+}
+
+priv struct EntrypointLookup {
+    local_dir: str
+    entrypoint: str
+    item_path: str
+    project_dir: str
+}
+
+priv fn json_response(status: u16, json_body: str, extra_headers: str = "") -> http.Response {
+    let headers = if extra_headers.is_empty() {
+        "Cache-Control: no-store\r\n"
+    } else {
+        "Cache-Control: no-store\r\n$extra_headers"
+    }
+    http.Response {
+        status,
+        content_type: "application/json; charset=utf-8",
+        headers,
+        body: http.Body.Text(json_body.clone()),
+    }
+}
+
+priv fn ok_response<T: std.Json>(data: T) -> http.Response {
+    let payload = std.json.encode(data)
+    json_response(200u16, "{\"ok\":true,\"data\":$payload}")
+}
+
+priv fn err_response(status: u16, code: str, message: str, extra_headers: str = "") -> http.Response {
+    let env = ApiErrorEnvelope {
+        ok: false,
+        error: ApiErrorBody { code: code.clone(), message: message.clone() },
+    }
+    json_response(status, std.json.encode(env), extra_headers)
+}
+
+priv fn core_error_response(err: sweat.core.CoreError) -> http.Response {
+    match err {
+        .InvalidArgs { message } => err_response(400u16, "INVALID_ARGS", message),
+        .ManifestError { message } => err_response(400u16, "MANIFEST_ERROR", message),
+        .NotFound { message } => err_response(404u16, "NOT_FOUND", message),
+        .StoreError { message } => err_response(500u16, "STORE_ERROR", message),
+        .Io { message } => err_response(500u16, "IO_ERROR", message),
+        .FetcherError { code, message, http_status, .. } => {
+            let status: u16 = if http_status == 404u64 {
+                404u16
+            } else if http_status >= 400u64 && http_status < 500u64 {
+                400u16
+            } else {
+                500u16
+            }
+            err_response(status, code, message)
+        },
+    }
+}
+
+/// Parses an IPv4 bind address string (`"localhost"`, `"127.0.0.1"`, `"0.0.0.0"`, etc.) into
+/// host-byte-order `u32` suitable for `http.listen_on`.
+pub fn parse_bind_host(host: str) -> u32 fails { sweat.core.CoreError } {
+    let clean = sweat.core.to_ascii_lower(host.trim())
+    if clean.is_empty() || clean == "localhost" {
+        return http.LOOPBACK
+    }
+    match http.parse_ip(clean) {
+        .Some(.V4 { addr }) => addr,
+        _ => fail .InvalidArgs {
+            message: "unsupported --host '$host' (expected IPv4 address such as 127.0.0.1, 0.0.0.0, or localhost)",
+        },
+    }
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return false
+    }
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None }
+    match st_opt {
+        .Some(st) => st.kind == std.sys.FileKind.Dir,
+        .None => false,
+    }
+}
+
+priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return false
+    }
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None }
+    match st_opt {
+        .Some(st) => st.kind == std.sys.FileKind.File,
+        .None => false,
+    }
+}
+
+/// Resolves the static UI directory: explicit `--ui-dir`, else `./ui`, else `<exe_dir>/ui`.
+pub fn resolve_ui_dir(explicit: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let trimmed = explicit.trim()
+    if !trimmed.is_empty() {
+        return trimmed
+    }
+    if is_dir("ui") {
+        return "ui"
+    }
+    if std.os.argv0_bytes() is .Some(argv0_bytes) {
+        let argv0_opt: Option<str> = try { .Some(std.text.from_utf8_slice(argv0_bytes.view_of())?) } catch { std.Malformed { .. } => .None }
+        if argv0_opt is .Some(exe_path) {
+            let parent_opt: Option<str> = try { .Some(std.path.parent(exe_path)?) } catch { NotFound { .. } => .None }
+            if parent_opt is .Some(exe_dir) {
+                if !exe_dir.is_empty() {
+                    let cand = std.path.join(exe_dir, "ui")
+                    if is_dir(cand) {
+                        return cand
+                    }
+                }
+            }
+        }
+    }
+    "ui"
+}
+
+priv fn hex_digit_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        return .Some(b - 48u8)
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return .Some(b - 55u8)
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return .Some(b - 87u8)
+    }
+    .None
+}
+
+/// Percent-decodes a URI path component (without turning `+` into space).
+/// Returns `.None` if malformed percent encoding or invalid UTF-8 is encountered.
+priv fn percent_decode_path(raw: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if b == 37u8 {
+            if i + 2u64 >= n {
+                return .None
+            }
+            let .Some(hi) = hex_digit_val(raw.byte(i + 1u64)) else { return .None }
+            let .Some(lo) = hex_digit_val(raw.byte(i + 2u64)) else { return .None }
+            out.push_byte(hi * 16u8 + lo)
+            i += 3u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Validates and normalizes a relative static asset path under `/ui/`.
+/// Rejects path traversal (`..`, `.`), null bytes, backslashes, drive prefixes,
+/// leading slashes, empty segments, and malformed percent encodings.
+pub fn sanitize_static_path(raw_rel: str) -> Option<str> {
+    if raw_rel.is_empty() {
+        return .None
+    }
+    // Reject leading slashes, backslashes, null bytes, or raw traversal indicators.
+    if raw_rel.starts_with("/") || raw_rel.starts_with("\\") {
+        return .None
+    }
+    let .Some(decoded) = percent_decode_path(raw_rel) else { return .None }
+    if decoded.is_empty() || decoded.starts_with("/") || decoded.starts_with("\\") {
+        return .None
+    }
+    for i in 0..decoded.len() {
+        let b = decoded.byte(i)
+        if b == 0u8 || b == 92u8 || b == 58u8 || b < 32u8 {
+            return .None
+        }
+    }
+    let clean_parts: Vec<str> = []
+    for seg in decoded.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return .None
+        }
+        clean_parts.push(seg.clone())
+    }
+    if clean_parts.is_empty() {
+        return .None
+    }
+    .Some(std.text.join(clean_parts, "/"))
+}
+
+/// Validates a safe single-component identifier (`id`) with no path separators or traversal.
+priv fn is_safe_id(id: str) -> bool {
+    if id.is_empty() || id == "." || id == ".." || id.contains("/") || id.contains("\\") {
+        return false
+    }
+    for i in 0..id.len() {
+        if id.byte(i) == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Maps a filename to its HTTP `Content-Type` header value.
+pub fn mime_type_for_path(path: str) -> str {
+    let lower = sweat.core.to_ascii_lower(path)
+    if lower.ends_with(".html") || lower.ends_with(".htm") {
+        return "text/html; charset=utf-8"
+    }
+    if lower.ends_with(".css") {
+        return "text/css; charset=utf-8"
+    }
+    if lower.ends_with(".js") || lower.ends_with(".mjs") {
+        return "application/javascript; charset=utf-8"
+    }
+    if lower.ends_with(".json") {
+        return "application/json; charset=utf-8"
+    }
+    if lower.ends_with(".svg") {
+        return "image/svg+xml"
+    }
+    if lower.ends_with(".png") {
+        return "image/png"
+    }
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        return "image/jpeg"
+    }
+    if lower.ends_with(".ico") {
+        return "image/x-icon"
+    }
+    if lower.ends_with(".webp") {
+        return "image/webp"
+    }
+    if lower.ends_with(".woff2") {
+        return "font/woff2"
+    }
+    if lower.ends_with(".txt") || lower.ends_with(".md") {
+        return "text/plain; charset=utf-8"
+    }
+    "application/octet-stream"
+}
+
+/// Parses an HTTP query string (`k=v&...`) into URL-decoded `(key, value)` pairs.
+pub fn parse_query_params(raw_query: str) -> Vec<(str, str)> {
+    http.Form.parse(raw_query)
+}
+
+priv fn request_query_params(req: http.Request) -> Vec<(str, str)> {
+    let q_bytes = req.query()
+    if q_bytes.len == 0u64 {
+        return []
+    }
+    let q_opt: Option<str> = try { .Some(std.text.from_utf8_slice(q_bytes)?) } catch { std.Malformed { .. } => .None }
+    match q_opt {
+        .Some(q_str) => parse_query_params(q_str),
+        .None => [],
+    }
+}
+
+priv fn query_param(pairs: Vec<(str, str)>, key: str) -> Option<str> {
+    http.Form.get_cloned(pairs.view_of(), key)
+}
+
+priv fn request_path_str(req: http.Request) -> str {
+    let p_opt: Option<str> = try { .Some(std.text.from_utf8_slice(req.path())?) } catch { std.Malformed { .. } => .None }
+    p_opt ?? "/"
+}
+
+priv fn path_basename(p: str) -> str {
+    if p.is_empty() {
+        return ""
+    }
+    let last_sep: u64 = 0u64
+    let found = false
+    for i in 0..p.len() {
+        let b = p.byte(i)
+        if b == 47u8 || b == 92u8 {
+            last_sep = i
+            found = true
+        }
+    }
+    if !found {
+        return p.clone()
+    }
+    let start = last_sep + 1u64
+    if start >= p.len() {
+        return ""
+    }
+    p[start..p.len()].clone()
+}
+
+priv fn derive_registry_entrypoint(subpath: str) -> str {
+    if subpath.is_empty() {
+        return ""
+    }
+    if sweat.core.is_known_file_path(subpath) {
+        return path_basename(subpath)
+    }
+    ""
+}
+
+priv fn find_installed_record(
+    installed: Vec<sweat.types.InstalledPkg>,
+    id: str,
+    git_ref: str,
+) -> Option<sweat.types.InstalledPkg> {
+    let fallback: Option<sweat.types.InstalledPkg> = .None
+    for rec in installed {
+        if rec.id == id {
+            if !git_ref.is_empty() && rec.git_ref == git_ref {
+                return .Some(rec.clone())
+            }
+            if fallback is .None {
+                fallback = .Some(rec.clone())
+            }
+        }
+    }
+    fallback
+}
+
+priv fn resolve_item_local_dir(
+    packages_dir: str,
+    installed: Vec<sweat.types.InstalledPkg>,
+    id: str,
+    git_ref: str,
+) -> str needs { std.sys.Fs } {
+    if find_installed_record(installed, id, git_ref) is .Some(rec) {
+        if !rec.local_dir.is_empty() && sweat.core.fs_exists(rec.local_dir) {
+            return rec.local_dir
+        }
+    }
+    if !packages_dir.is_empty() && is_safe_id(id) {
+        if !git_ref.is_empty() && is_safe_id(git_ref) {
+            let ref_dir = sweat.core.package_install_dir(packages_dir, id, git_ref)
+            if sweat.core.fs_exists(ref_dir) {
+                return ref_dir
+            }
+        }
+        let base_dir = std.path.join(packages_dir, id)
+        if sweat.core.fs_exists(base_dir) {
+            return base_dir
+        }
+    }
+    ""
+}
+
+priv fn handle_status(cfg: UiConfig) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let manifest_exists = sweat.core.fs_exists(cfg.opts.manifest_path)
+    let home_dir = (try sweat.core.resolve_home_dir(cfg.opts)).ok() ?? ""
+    let project_dir = sweat.core.project_dir_for_manifest(cfg.opts.manifest_path)
+    let fetcher_ready = (try sweat.core.resolve_fetcher_path(cfg.opts.fetcher_path)) is .Ok(_)
+
+    let registry_url = sweat.core.DEFAULT_REGISTRY_URL
+    let instr_n: u64 = 0u64
+    let skill_n: u64 = 0u64
+    let plugin_n: u64 = 0u64
+    let mcp_n: u64 = 0u64
+    let active_n: u64 = 0u64
+
+    if manifest_exists {
+        let m_res = try sweat.core.read_manifest_file(cfg.opts.manifest_path)
+        let .Ok(m) = m_res else {
+            return match m_res {
+                .Err(e) => core_error_response(e),
+                .Ok(_) => err_response(500u16, "INTERNAL", "unexpected state"),
+            }
+        }
+        if !m.registry_url.is_empty() {
+            registry_url = m.registry_url.clone()
+        }
+        instr_n = m.instructions.len()
+        skill_n = m.skills.len()
+        plugin_n = m.plugins.len()
+        mcp_n = m.mcp_servers.len()
+        for it in m.instructions {
+            if it.enabled { active_n += 1u64 }
+        }
+        for it in m.skills {
+            if it.enabled { active_n += 1u64 }
+        }
+        for it in m.plugins {
+            if it.enabled { active_n += 1u64 }
+        }
+        for srv in m.mcp_servers {
+            if srv.enabled { active_n += 1u64 }
+        }
+    }
+
+    let total = instr_n + skill_n + plugin_n + mcp_n
+    ok_response(StatusData {
+        version: sweat.core.SWEAT_VERSION,
+        manifest_path: cfg.opts.manifest_path.clone(),
+        manifest_exists,
+        home_dir,
+        project_dir,
+        registry_url,
+        fetcher_ready,
+        counts: StatusCounts {
+            instructions: instr_n,
+            skills: skill_n,
+            plugins: plugin_n,
+            mcp_servers: mcp_n,
+            total,
+            active: active_n,
+        },
+    })
+}
+
+priv fn push_package_ui_items(
+    mut out: Vec<UiItem>,
+    items: Vec<sweat.types.PackageItem>,
+    packages_dir: str,
+    installed: Vec<sweat.types.InstalledPkg>,
+) needs { std.sys.Fs } {
+    for it in items {
+        let local_dir = resolve_item_local_dir(packages_dir, installed, it.id, it.git_ref)
+        let is_inst = !local_dir.is_empty()
+        out.push(UiItem {
+            id: it.id.clone(),
+            kind: it.kind.clone(),
+            source: it.source.clone(),
+            git_ref: it.git_ref.clone(),
+            path: it.path.clone(),
+            entrypoint: it.entrypoint.clone(),
+            enabled: it.enabled,
+            description: it.description.clone(),
+            installed: is_inst,
+            local_dir,
+            command: "",
+            args: [],
+            env: [],
+            url: "",
+        })
+    }
+}
+
+priv fn handle_items(cfg: UiConfig) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let items: Vec<UiItem> = []
+    if !sweat.core.fs_exists(cfg.opts.manifest_path) {
+        return ok_response(ItemsData { items })
+    }
+    let m = sweat.core.read_manifest_file(cfg.opts.manifest_path) catch {
+        err => return core_error_response(err)
+    }
+
+    let home_dir = (try sweat.core.resolve_home_dir(cfg.opts)).ok() ?? ""
+    let packages_dir = if !home_dir.is_empty() { std.path.join(home_dir, "packages") } else { "" }
+    let installed: Vec<sweat.types.InstalledPkg> = if !home_dir.is_empty() {
+        let db_path = std.path.join(home_dir, "index.db")
+        if sweat.core.fs_exists(db_path) {
+            (try sweat.core.list_installed_packages(db_path)).ok() ?? []
+        } else {
+            []
+        }
+    } else {
+        []
+    }
+
+    push_package_ui_items(mut items, m.instructions, packages_dir, installed)
+    push_package_ui_items(mut items, m.skills, packages_dir, installed)
+    push_package_ui_items(mut items, m.plugins, packages_dir, installed)
+
+    for srv in m.mcp_servers {
+        items.push(UiItem {
+            id: srv.id.clone(),
+            kind: "mcp",
+            source: "",
+            git_ref: "",
+            path: "",
+            entrypoint: "",
+            enabled: srv.enabled,
+            description: srv.description.clone(),
+            installed: true,
+            local_dir: "",
+            command: srv.command.clone(),
+            args: srv.args.clone(),
+            env: srv.env.clone(),
+            url: srv.url.clone(),
+        })
+    }
+
+    ok_response(ItemsData { items })
+}
+
+priv fn try_read_candidate_file(dir: str, rel_name: str) -> Option<ResolvedFile> needs { std.sys.Fs } {
+    let .Some(clean_rel) = sanitize_static_path(rel_name) else { return .None }
+    let full = std.path.join(dir, clean_rel)
+    if !is_regular_file(full) {
+        return .None
+    }
+    let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(full)?) } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    match text_opt {
+        .Some(content) => .Some(ResolvedFile { filename: path_basename(clean_rel), content }),
+        .None => .None,
+    }
+}
+
+priv fn read_package_entrypoint(lookup: EntrypointLookup) -> Option<ResolvedFile> needs { std.sys.Fs } {
+    let local_dir = lookup.local_dir
+    let entrypoint = lookup.entrypoint
+    let item_path = lookup.item_path
+    let project_dir = lookup.project_dir
+    if !local_dir.is_empty() {
+        if is_dir(local_dir) {
+            if !entrypoint.is_empty() {
+                if try_read_candidate_file(local_dir, entrypoint) is .Some(f) {
+                    return .Some(f)
+                }
+            }
+            if !item_path.is_empty() {
+                let base = path_basename(item_path)
+                if !base.is_empty() {
+                    if try_read_candidate_file(local_dir, base) is .Some(f) {
+                        return .Some(f)
+                    }
+                }
+            }
+            let preferred: Vec<str> = ["SKILL.md", "AGENTS.md", "CLAUDE.md", "README.md"]
+            for name in preferred {
+                if try_read_candidate_file(local_dir, name) is .Some(f) {
+                    return .Some(f)
+                }
+            }
+            let entries_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(local_dir)?) } catch {
+                std.sys.IoError { .. } => .None
+            }
+            if entries_opt is .Some(entries) {
+                entries.sort_by { a, b => std.Ord.cmp(a.name, b.name) }
+                for e in entries {
+                    if e.kind == std.sys.FileKind.File && sweat.core.to_ascii_lower(e.name).ends_with(".md") {
+                        if try_read_candidate_file(local_dir, e.name) is .Some(f) {
+                            return .Some(f)
+                        }
+                    }
+                }
+                for e in entries {
+                    if e.kind == std.sys.FileKind.File {
+                        if try_read_candidate_file(local_dir, e.name) is .Some(f) {
+                            return .Some(f)
+                        }
+                    }
+                }
+            }
+        } else if is_regular_file(local_dir) {
+            let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(local_dir)?) } catch {
+                std.sys.IoError { .. } => .None
+                std.Malformed { .. } => .None
+            }
+            if text_opt is .Some(content) {
+                return .Some(ResolvedFile { filename: path_basename(local_dir), content })
+            }
+        }
+    }
+
+    if !item_path.is_empty() && !project_dir.is_empty() {
+        if try_read_candidate_file(project_dir, item_path) is .Some(f) {
+            return .Some(f)
+        }
+    }
+    .None
+}
+
+priv fn content_format_for_filename(filename: str) -> str {
+    let lower = sweat.core.to_ascii_lower(filename)
+    if lower.ends_with(".json") {
+        return "json"
+    }
+    if lower.ends_with(".md") || lower.ends_with(".markdown") {
+        return "markdown"
+    }
+    "text"
+}
+
+priv fn find_package_in_manifest(
+    m: sweat.types.Manifest,
+    kind: str,
+    id: str,
+) -> Option<sweat.types.PackageItem> {
+    let list = if kind == "instruction" {
+        m.instructions
+    } else if kind == "skill" {
+        m.skills
+    } else {
+        m.plugins
+    }
+    for it in list {
+        if it.id == id {
+            return .Some(it.clone())
+        }
+    }
+    .None
+}
+
+priv fn handle_item_content(cfg: UiConfig, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let params = request_query_params(req)
+    let raw_kind = query_param(params, "kind") ?? ""
+    let kind = sweat.core.to_ascii_lower(raw_kind.trim())
+    let id = (query_param(params, "id") ?? "").trim()
+
+    if kind.is_empty() || id.is_empty() {
+        return err_response(400u16, "INVALID_PARAMS", "query parameters 'kind' and 'id' are required")
+    }
+    if kind != "skill" && kind != "instruction" && kind != "plugin" && kind != "mcp" {
+        return err_response(400u16, "INVALID_KIND", "unsupported item kind '$kind'")
+    }
+    if !is_safe_id(id) {
+        return err_response(400u16, "INVALID_ID", "invalid item id '$id'")
+    }
+
+    let manifest_opt: Option<sweat.types.Manifest> = if sweat.core.fs_exists(cfg.opts.manifest_path) {
+        let m = sweat.core.read_manifest_file(cfg.opts.manifest_path) catch {
+            err => return core_error_response(err)
+        }
+        .Some(m)
+    } else {
+        .None
+    }
+
+    if kind == "mcp" {
+        let .Some(m) = manifest_opt else {
+            return err_response(404u16, "NOT_FOUND", "manifest not found")
+        }
+        for srv in m.mcp_servers {
+            if srv.id == id {
+                let compact = std.json.encode(srv)
+                let pretty = std.json.format_pretty(compact) catch { std.json.Bad { .. } => compact.clone() }
+                return ok_response(ItemContentData {
+                    id: srv.id.clone(),
+                    kind: "mcp",
+                    filename: "${srv.id}.mcp.json",
+                    format: "json",
+                    content: pretty,
+                })
+            }
+        }
+        return err_response(404u16, "NOT_FOUND", "MCP server '$id' not found in manifest")
+    }
+
+    let git_ref = ""
+    let entrypoint = ""
+    let item_path = ""
+    if manifest_opt is .Some(m) {
+        if find_package_in_manifest(m, kind, id) is .Some(item) {
+            git_ref = item.git_ref.clone()
+            entrypoint = item.entrypoint.clone()
+            item_path = item.path.clone()
+        }
+    }
+
+    let home_dir = (try sweat.core.resolve_home_dir(cfg.opts)).ok() ?? ""
+    let packages_dir = if !home_dir.is_empty() { std.path.join(home_dir, "packages") } else { "" }
+    let installed: Vec<sweat.types.InstalledPkg> = if !home_dir.is_empty() {
+        let db_path = std.path.join(home_dir, "index.db")
+        if sweat.core.fs_exists(db_path) {
+            (try sweat.core.list_installed_packages(db_path)).ok() ?? []
+        } else {
+            []
+        }
+    } else {
+        []
+    }
+
+    let local_dir = resolve_item_local_dir(packages_dir, installed, id, git_ref)
+    let project_dir = sweat.core.project_dir_for_manifest(cfg.opts.manifest_path)
+
+    let .Some(found) = read_package_entrypoint(EntrypointLookup {
+        local_dir,
+        entrypoint,
+        item_path,
+        project_dir,
+    }) else {
+        return err_response(
+            404u16,
+            "CONTENT_NOT_FOUND",
+            "no local content file found for $kind '$id' (install it with 'sweat add' first)",
+        )
+    }
+
+    let fmt = content_format_for_filename(found.filename)
+    ok_response(ItemContentData {
+        id,
+        kind,
+        filename: found.filename,
+        format: fmt,
+        content: found.content,
+    })
+}
+
+priv fn toggle_in_pkg_list(mut list: Vec<sweat.types.PackageItem>, id: str, enabled: bool) -> bool {
+    for i in 0..list.len() {
+        if list[i].id == id {
+            list[i].enabled = enabled
+            return true
+        }
+    }
+    false
+}
+
+priv fn handle_toggle(cfg: UiConfig, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let body_str = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return err_response(400u16, "INVALID_UTF8", "request body must be valid UTF-8")
+    }
+    let payload = std.json.decode<ToggleRequest>(body_str) catch {
+        std.json.Bad { .. } => {
+            return err_response(400u16, "INVALID_JSON", "expected JSON body {\"kind\", \"id\", \"enabled\"}")
+        }
+    }
+    let kind = sweat.core.to_ascii_lower(payload.kind.trim())
+    let id = payload.id.trim()
+    if kind.is_empty() || id.is_empty() {
+        return err_response(400u16, "INVALID_REQUEST", "fields 'kind' and 'id' are required")
+    }
+    if kind != "skill" && kind != "instruction" && kind != "plugin" && kind != "mcp" {
+        return err_response(400u16, "INVALID_KIND", "unsupported item kind '$kind'")
+    }
+
+    let manifest = sweat.core.read_manifest_file(cfg.opts.manifest_path) catch {
+        err => return core_error_response(err)
+    }
+
+    let updated = false
+    if kind == "instruction" {
+        updated = toggle_in_pkg_list(mut manifest.instructions, id, payload.enabled)
+    } else if kind == "skill" {
+        updated = toggle_in_pkg_list(mut manifest.skills, id, payload.enabled)
+    } else if kind == "plugin" {
+        updated = toggle_in_pkg_list(mut manifest.plugins, id, payload.enabled)
+    } else {
+        for i in 0..manifest.mcp_servers.len() {
+            if manifest.mcp_servers[i].id == id {
+                manifest.mcp_servers[i].enabled = payload.enabled
+                updated = true
+                break
+            }
+        }
+    }
+
+    if !updated {
+        return err_response(404u16, "NOT_FOUND", "$kind '$id' not found in manifest")
+    }
+
+    sweat.core.write_manifest_file(cfg.opts.manifest_path, manifest) catch {
+        err => return core_error_response(err)
+    }
+
+    ok_response(ToggleData {
+        id,
+        kind,
+        enabled: payload.enabled,
+    })
+}
+
+priv fn handle_search(cfg: UiConfig, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let params = request_query_params(req)
+    let q = (query_param(params, "q") ?? "").trim()
+
+    let home = sweat.core.resolve_home_dir(cfg.opts) catch {
+        err => return core_error_response(err)
+    }
+    let db_path = sweat.core.ensure_home_layout(home) catch {
+        err => return core_error_response(err)
+    }
+    let entries = sweat.core.search_registry(db_path, q) catch {
+        err => return core_error_response(err)
+    }
+
+    let items: Vec<SearchItem> = []
+    for e in entries {
+        items.push(SearchItem {
+            id: e.id.clone(),
+            name: e.name.clone(),
+            kind: e.kind.clone(),
+            description: e.description.clone(),
+            tags: std.text.join(e.tags, ","),
+            source: e.source.clone(),
+            git_ref: e.git_ref.clone(),
+            subpath: e.path.clone(),
+            entrypoint: derive_registry_entrypoint(e.path),
+        })
+    }
+
+    ok_response(SearchData {
+        query: q,
+        total: items.len(),
+        items,
+    })
+}
+
+priv fn handle_add(cfg: UiConfig, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let body_str = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return err_response(400u16, "INVALID_UTF8", "request body must be valid UTF-8")
+    }
+    let payload = std.json.decode<AddRequest>(body_str) catch {
+        std.json.Bad { .. } => return err_response(400u16, "INVALID_JSON", "expected JSON body {\"source\": \"...\"}")
+    }
+    let src = payload.source.trim()
+    if src.is_empty() {
+        return err_response(400u16, "INVALID_REQUEST", "field 'source' cannot be empty")
+    }
+
+    let added = sweat.core.run_add(cfg.opts, src) catch {
+        err => return core_error_response(err)
+    }
+
+    ok_response(AddData {
+        id: added.id,
+        kind: added.kind,
+        source: added.source,
+        git_ref: added.git_ref,
+        file_count: added.file_count,
+        dest_dir: added.dest_dir,
+    })
+}
+
+priv fn handle_sync(cfg: UiConfig, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let body_str = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return err_response(400u16, "INVALID_UTF8", "request body must be valid UTF-8")
+    }
+    let payload = std.json.decode<SyncRequest>(body_str) catch {
+        std.json.Bad { .. } => {
+            return err_response(400u16, "INVALID_JSON", "expected JSON body {\"target\": \"opencode|codex|claude\"}")
+        }
+    }
+    let target = sweat.core.to_ascii_lower(payload.target.trim())
+    if target != "opencode" && target != "codex" && target != "claude" {
+        return err_response(
+            400u16,
+            "INVALID_TARGET",
+            "unsupported sync target '${payload.target}' (expected opencode, codex, or claude)",
+        )
+    }
+
+    let summary = sweat.core.run_sync(cfg.opts, target) catch {
+        err => return core_error_response(err)
+    }
+    ok_response(summary)
+}
+
+priv fn handle_update(cfg: UiConfig, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let body_str = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return err_response(400u16, "INVALID_UTF8", "request body must be valid UTF-8")
+    }
+    let override_url = ""
+    if !body_str.trim().is_empty() {
+        let payload = std.json.decode<UpdateRequest>(body_str) catch {
+            std.json.Bad { .. } => return err_response(400u16, "INVALID_JSON", "expected JSON object for /api/update")
+        }
+        override_url = payload.url.trim()
+    }
+
+    let updated = sweat.core.run_update(cfg.opts, override_url) catch {
+        err => return core_error_response(err)
+    }
+    ok_response(UpdateData {
+        source_url: updated.source_url,
+        not_modified: updated.not_modified,
+        indexed_count: updated.indexed_count,
+    })
+}
+
+priv fn serve_static_asset(ui_dir: str, rel_raw: str) -> http.Response needs { std.sys.Fs } {
+    if rel_raw == "api" || rel_raw.starts_with("api/") {
+        return err_response(404u16, "NOT_FOUND", "API endpoint '/$rel_raw' not found")
+    }
+    let .Some(clean_rel) = sanitize_static_path(rel_raw) else {
+        return err_response(400u16, "INVALID_PATH", "invalid static asset path")
+    }
+    let full_path = std.path.join(ui_dir, clean_rel)
+    if !is_regular_file(full_path) {
+        return http.Response.text(404u16, "Not Found")
+    }
+    let data = std.sys.Fs.read(full_path) catch {
+        std.sys.IoError { .. } => return http.Response.text(500u16, "Internal Server Error")
+    }
+    let ct = mime_type_for_path(clean_rel)
+    http.Response {
+        status: 200u16,
+        content_type: ct,
+        headers: "X-Content-Type-Options: nosniff\r\n",
+        body: http.Body.Bytes(move data),
+    }
+}
+
+priv fn handle_unmatched(req: http.Request) -> http.Response {
+    let req_path = request_path_str(req)
+    let is_api = req_path == "/api" || req_path.starts_with("/api/")
+    if req.match_status == 405u16 {
+        let allow_hdr = if req.allow.is_empty() { "" } else { "Allow: ${req.allow}\r\n" }
+        return err_response(405u16, "METHOD_NOT_ALLOWED", "method not allowed for '$req_path'", allow_hdr)
+    }
+    if is_api {
+        return err_response(404u16, "NOT_FOUND", "API endpoint '$req_path' not found")
+    }
+    if req_path.len() > 1u64 && req_path.starts_with("/") {
+        let rel_check = req_path[1u64..req_path.len()].clone()
+        if sanitize_static_path(rel_check) is .None {
+            return err_response(400u16, "INVALID_PATH", "invalid static asset path")
+        }
+    }
+    http.Response.text(404u16, "Not Found")
+}
+
+/// Registers all Sweat Hub UI static and REST API routes into `b`.
+pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/", ROUTE_INDEX)?
+    b.add(.Get, "/api/status", ROUTE_API_STATUS)?
+    b.add(.Get, "/api/items", ROUTE_API_ITEMS)?
+    b.add(.Get, "/api/item/content", ROUTE_API_ITEM_CONTENT)?
+    b.add(.Post, "/api/toggle", ROUTE_API_TOGGLE)?
+    b.add(.Get, "/api/search", ROUTE_API_SEARCH)?
+    b.add(.Post, "/api/add", ROUTE_API_ADD)?
+    b.add(.Post, "/api/sync", ROUTE_API_SYNC)?
+    b.add(.Post, "/api/update", ROUTE_API_UPDATE)?
+    b.add(.Get, "/*path", ROUTE_STATIC)?
+}
+
+/// Dispatches one routed HTTP request against `cfg`.
+pub fn handle_request(
+    cfg: UiConfig,
+    mut req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if req.match_status != 200u16 || req.route_id == http.NO_ROUTE {
+        return handle_unmatched(req)
+    }
+    match req.route_id {
+        ROUTE_INDEX => serve_static_asset(cfg.ui_dir, "index.html"),
+        ROUTE_API_STATUS => handle_status(cfg),
+        ROUTE_API_ITEMS => handle_items(cfg),
+        ROUTE_API_ITEM_CONTENT => handle_item_content(cfg, req),
+        ROUTE_API_TOGGLE => handle_toggle(cfg, req),
+        ROUTE_API_SEARCH => handle_search(cfg, req),
+        ROUTE_API_ADD => handle_add(cfg, req),
+        ROUTE_API_SYNC => handle_sync(cfg, req),
+        ROUTE_API_UPDATE => handle_update(cfg, req),
+        ROUTE_STATIC => {
+            let rel = req.param(0u64) ?? ""
+            serve_static_asset(cfg.ui_dir, rel)
+        },
+        _ => handle_unmatched(req),
+    }
+}
+
+/// Native Blood `http.App` layer serving the Sweat Hub dark-mode Web UI and local REST API.
+pub layer SweatUiApp(cfg: UiConfig): http.App needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        handle_request(cfg, mut req)
+    }
+}
+
+/// Formats the startup banner printed when `sweat ui` starts listening.
+pub fn format_startup_banner(
+    host: str,
+    port: u16,
+    manifest_path: str,
+    ui_dir: str,
+) -> str {
+    let display_host = if host.trim().is_empty() { "127.0.0.1" } else { host.trim() }
+    let local_line = if display_host == "127.0.0.1" || display_host == "localhost" {
+        "  Local:    http://127.0.0.1:$port\n  URL:      http://localhost:$port\n"
+    } else {
+        "  Listen:   http://$display_host:$port\n  URL:      http://localhost:$port\n"
+    }
+    let ver = sweat.core.SWEAT_VERSION
+    "Sweat Hub UI ($ver) — Written in Blood and Sweat\n$local_line  Manifest: $manifest_path\n  UI dir:   $ui_dir\nPress Ctrl+C to stop.\n"
+}
+
+/// Starts the native Blood HTTP server for `sweat ui` and serves until SIGINT/SIGTERM.
+pub fn serve_ui(
+    opts: sweat.core.GlobalOpts,
+    server_opts: UiServerOpts,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals } fails { sweat.core.CoreError } {
+    let bind_addr = parse_bind_host(server_opts.host)?
+    let resolved_ui_dir = resolve_ui_dir(server_opts.ui_dir)
+    let _ = server_opts.no_open
+
+    let cfg = UiConfig {
+        opts: opts.clone(),
+        ui_dir: resolved_ui_dir.clone(),
+    }
+
+    let listener = http.listen_on(bind_addr, server_opts.port) catch {
+        std.sys.IoError { .. } => {
+            fail .Io {
+                message: "failed to bind HTTP server on ${server_opts.host}:${server_opts.port} (port may already be in use)",
+            }
+        }
+    }
+    defer { std.sys.Net.close(move listener) ?? () }
+
+    let signals = std.sys.Signals.open([.Int, .Term]) catch {
+        std.sys.IoError { .. } => {
+            fail .Io { message: "failed to register OS signal handler for sweat ui" }
+        }
+    }
+    defer { signals.close() ?? () }
+
+    let banner = format_startup_banner(server_opts.host, server_opts.port, opts.manifest_path, resolved_ui_dir)
+    std.sys.Stdio.write_out(std.bytes.of_str(banner).view_of()) catch {
+        std.sys.IoError { .. } => {
+            fail .Io { message: "failed to write startup banner to stdout" }
+        }
+    }
+
+    provide { SweatUiApp(cfg) } {
+        http.serve_on_signals(
+            listener,
+            signals,
+            http.ServeOptions { addr: bind_addr },
+            { _ => http.TickAction.Continue },
+        ) catch {
+            std.sys.IoError { .. } => {
+                fail .Io { message: "HTTP server stopped due to I/O error" }
+            }
+            _ => {
+                fail .Io { message: "failed to compile Sweat UI HTTP route table" }
+            }
+        }
+    }
+}

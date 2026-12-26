@@ -1,0 +1,610 @@
+namespace sweat.adapters
+
+priv const MD_START_MARKER: str = "<!-- sweat:start -->"
+priv const MD_END_MARKER: str = "<!-- sweat:end -->"
+priv const TOML_START_MARKER: str = "# sweat:start"
+priv const TOML_END_MARKER: str = "# sweat:end"
+
+priv struct ManagedMarkers {
+    start: str
+    end: str
+}
+
+priv struct InstructionTarget {
+    target: str
+    filename: str
+}
+
+priv struct JsonMergeSpec {
+    target_key: str
+    default_extra_key: str
+    default_extra_val_json: str
+}
+
+/// Validates a package or server ID so it cannot escape target subdirectories.
+priv fn validate_item_id(id: str) fails { std.sys.IoError } {
+    if id.is_empty() || id == "." || id == ".." || id.contains("/") || id.contains("\\") {
+        fail std.sys.IoError { kind: .Invalid, path: id.clone() }
+    }
+    for i in 0..id.len() {
+        if id.byte(i) == 0u8 {
+            fail std.sys.IoError { kind: .Invalid, path: id.clone() }
+        }
+    }
+}
+
+/// Joins two relative or absolute path segments cleanly without duplicate slashes or leading "./".
+priv fn path_join(base: str, child: str) -> str {
+    if base.is_empty() || base == "." {
+        return child.clone()
+    }
+    if child.is_empty() || child == "." {
+        return base.clone()
+    }
+    let clean_base = if base.ends_with("/") {
+        base[0..(base.len() - 1u64)].clone()
+    } else {
+        base.clone()
+    }
+    let clean_child = if child.starts_with("/") {
+        child[1u64..child.len()].clone()
+    } else {
+        child.clone()
+    }
+    if clean_base.is_empty() {
+        return "/$clean_child"
+    }
+    "$clean_base/$clean_child"
+}
+
+/// Returns the final segment of a slash- or backslash-delimited path.
+priv fn path_basename(p: str) -> str {
+    if p.is_empty() {
+        return ""
+    }
+    let last_sep: u64 = 0
+    let found = false
+    for i in 0..p.len() {
+        let b = p.byte(i)
+        if b == '/' || b == '\\' {
+            last_sep = i
+            found = true
+        }
+    }
+    if !found {
+        return p.clone()
+    }
+    let start = last_sep + 1u64
+    if start >= p.len() {
+        return ""
+    }
+    p[start..p.len()].clone()
+}
+
+/// Creates `dir` (and parents) unless it is empty or `"."`.
+priv fn ensure_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !dir.is_empty() && dir != "." {
+        std.sys.Fs.make_dir_all(dir)?
+    }
+}
+
+/// Returns true when `path` exists and is a regular file.
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? {
+        return false
+    }
+    let st = std.sys.Fs.stat(path)?
+    st.kind == std.sys.FileKind.File
+}
+
+/// Returns true when `path` exists and is a directory.
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? {
+        return false
+    }
+    let st = std.sys.Fs.stat(path)?
+    st.kind == std.sys.FileKind.Dir
+}
+
+/// Resolves the package snapshot directory under `packages_dir`:
+/// `<packages_dir>/<item.id>/<item.git_ref>` when `git_ref != ""`, falling back to `<packages_dir>/<item.id>`.
+priv fn resolve_pkg_dir(packages_dir: str, item: sweat.types.PackageItem) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base_dir = path_join(packages_dir, item.id)
+    if !item.git_ref.is_empty() {
+        let ref_dir = path_join(base_dir, item.git_ref)
+        if std.sys.Fs.exists(ref_dir)? {
+            return ref_dir
+        }
+    }
+    base_dir
+}
+
+/// Lists a directory and returns its entries sorted lexicographically by name for deterministic output.
+priv fn list_sorted(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    entries.sort_by { a, b => std.Ord.cmp(a.name, b.name) }
+    entries
+}
+
+/// Reads the markdown content of an enabled instruction item.
+priv fn read_instruction_content(
+    item: sweat.types.PackageItem,
+    packages_dir: str,
+    project_dir: str,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let pkg_dir = resolve_pkg_dir(packages_dir, item)?
+    if is_dir(pkg_dir)? {
+        if !item.entrypoint.is_empty() {
+            let ep = path_join(pkg_dir, item.entrypoint)
+            if is_file(ep)? {
+                return std.sys.Fs.read_text(ep)?
+            }
+        }
+        if !item.path.is_empty() {
+            let base = path_basename(item.path)
+            if !base.is_empty() {
+                let candidate = path_join(pkg_dir, base)
+                if is_file(candidate)? {
+                    return std.sys.Fs.read_text(candidate)?
+                }
+            }
+        }
+        let agents_md = path_join(pkg_dir, "AGENTS.md")
+        if is_file(agents_md)? {
+            return std.sys.Fs.read_text(agents_md)?
+        }
+        let claude_md = path_join(pkg_dir, "CLAUDE.md")
+        if is_file(claude_md)? {
+            return std.sys.Fs.read_text(claude_md)?
+        }
+        let entries = list_sorted(pkg_dir)?
+        for entry in entries {
+            if entry.kind == std.sys.FileKind.File && entry.name.ends_with(".md") {
+                return std.sys.Fs.read_text(path_join(pkg_dir, entry.name))?
+            }
+        }
+    } else if is_file(pkg_dir)? {
+        return std.sys.Fs.read_text(pkg_dir)?
+    }
+
+    if !item.path.is_empty() {
+        let local_path = path_join(project_dir, item.path)
+        if is_file(local_path)? {
+            return std.sys.Fs.read_text(local_path)?
+        }
+    }
+
+    if !item.description.is_empty() {
+        return item.description.clone()
+    }
+    "_Managed instruction from ${item.source}_"
+}
+
+/// Trims trailing `\n` and `\r` characters from `s`.
+priv fn trim_trailing_newlines(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 {
+        let b = s.byte(end - 1u64)
+        if b == '\n' || b == '\r' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    s[0..end].clone()
+}
+
+/// Trims leading `\n` and `\r` characters from `s`.
+priv fn trim_leading_newlines(s: str) -> str {
+    let start: u64 = 0
+    while start < s.len() {
+        let b = s.byte(start)
+        if b == '\n' || b == '\r' {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    s[start..s.len()].clone()
+}
+
+/// Merges a managed block (`markers.start` .. `markers.end`) non-destructively into `existing`.
+/// Passing an empty `section` removes any previously managed block while keeping user content intact.
+priv fn merge_managed_section(
+    existing: str,
+    markers: ManagedMarkers,
+    section: str,
+) -> str {
+    let found_start = (try existing.find(markers.start)).ok()
+    if found_start is .Some(start_idx) {
+        let search_from = start_idx + markers.start.len()
+        let found_end = (try existing.find_from(markers.end, search_from)).ok()
+        if found_end is .Some(end_idx) {
+            let after_end = end_idx + markers.end.len()
+            let prefix = existing[0..start_idx].clone()
+            let suffix = existing[after_end..existing.len()].clone()
+            if section.is_empty() {
+                let clean_pre = trim_trailing_newlines(prefix)
+                let clean_suf = trim_leading_newlines(suffix)
+                if clean_pre.is_empty() && clean_suf.is_empty() {
+                    return ""
+                }
+                if clean_pre.is_empty() {
+                    let trimmed_suf = trim_trailing_newlines(clean_suf)
+                    return "$trimmed_suf\n"
+                }
+                if clean_suf.is_empty() {
+                    return "$clean_pre\n"
+                }
+                let trimmed_suf = trim_trailing_newlines(clean_suf)
+                return "$clean_pre\n\n$trimmed_suf\n"
+            }
+            let merged = "$prefix$section$suffix"
+            let normalized = trim_trailing_newlines(merged)
+            return "$normalized\n"
+        }
+    }
+
+    if section.is_empty() {
+        return existing.clone()
+    }
+    if existing.trim().is_empty() {
+        return "$section\n"
+    }
+    let clean_existing = trim_trailing_newlines(existing)
+    "$clean_existing\n\n$section\n"
+}
+
+/// Exports enabled instructions into `dest.filename` (`AGENTS.md` or `CLAUDE.md`) inside managed markers.
+priv fn sync_instructions_file(
+    manifest: sweat.types.Manifest,
+    packages_dir: str,
+    project_dir: str,
+    dest: InstructionTarget,
+    mut files_written: Vec<str>,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let target_path = path_join(project_dir, dest.filename)
+    let exists = std.sys.Fs.exists(target_path)?
+    let existing = if exists { std.sys.Fs.read_text(target_path)? } else { "" }
+    let markers = ManagedMarkers { start: MD_START_MARKER, end: MD_END_MARKER }
+
+    let out = std.bytes.Bytes.new()
+    let count: u64 = 0
+    for item in manifest.instructions {
+        if !item.enabled {
+            continue
+        }
+        validate_item_id(item.id)?
+        let body = read_instruction_content(item, packages_dir, project_dir)?
+        let trimmed = body.trim()
+        if count == 0u64 {
+            out.push_str(MD_START_MARKER)
+            out.push_str("\n<!-- Managed by Sweat Hub (sweat sync ")
+            out.push_str(dest.target)
+            out.push_str("). Do not edit inside these markers. -->\n")
+        }
+        out.push_str("\n## ")
+        out.push_str(item.id)
+        out.push_str("\n\n")
+        out.push_str(trimmed)
+        out.push_str("\n")
+        count += 1u64
+    }
+
+    if count == 0u64 {
+        if exists && existing.contains(MD_START_MARKER) && existing.contains(MD_END_MARKER) {
+            let cleared = merge_managed_section(existing, markers, "")
+            std.sys.write_text(target_path, cleared)?
+            files_written.push(dest.filename.clone())
+        }
+        return 0u64
+    }
+
+    out.push_str(MD_END_MARKER)
+    let section = out.to_str()?
+    let merged = merge_managed_section(existing, markers, section)
+    ensure_dir(project_dir)?
+    std.sys.write_text(target_path, merged)?
+    files_written.push(dest.filename.clone())
+    count
+}
+
+/// Recursively copies regular files from `src_dir` into `dest_dir`, skipping symlinks and `.git`.
+priv fn copy_dir_recursive(
+    src_dir: str,
+    dest_dir: str,
+    rel_prefix: str,
+    mut files_written: Vec<str>,
+    mut saw_skill_md: bool,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dest_dir)?
+    let entries = list_sorted(src_dir)?
+    for entry in entries {
+        if entry.name == "." || entry.name == ".." || entry.name == ".git" {
+            continue
+        }
+        if entry.name.contains("/") || entry.name.contains("\\") {
+            fail std.sys.IoError { kind: .Invalid, path: entry.name.clone() }
+        }
+        let src_child = path_join(src_dir, entry.name)
+        let dest_child = path_join(dest_dir, entry.name)
+        let rel_child = path_join(rel_prefix, entry.name)
+        match entry.kind {
+            .Dir => {
+                copy_dir_recursive(
+                    src_child,
+                    dest_child,
+                    rel_child,
+                    mut files_written,
+                    mut saw_skill_md,
+                )?
+            },
+            .File => {
+                let data = std.sys.Fs.read(src_child)?
+                std.sys.Fs.write(dest_child, data)?
+                files_written.push(move rel_child)
+                if entry.name == "SKILL.md" {
+                    saw_skill_md = true
+                }
+            },
+            .Symlink => {},
+            .Other => {},
+        }
+    }
+}
+
+/// Generates a minimal valid SKILL.md when an enabled skill has not yet been materialized locally.
+priv fn render_skill_stub(item: sweat.types.PackageItem) -> str {
+    let desc = if item.description.is_empty() {
+        "Skill synced by Sweat Hub from ${item.source}"
+    } else {
+        item.description.clone()
+    }
+    "---\nname: ${item.id}\ndescription: $desc\n---\n\n# ${item.id}\n\n$desc\n\nSource: `${item.source}`\n"
+}
+
+/// Exports enabled skills and all companion files into `<project_dir>/<skills_rel_root>/<id>/`.
+priv fn sync_skills_into(
+    manifest: sweat.types.Manifest,
+    packages_dir: str,
+    project_dir: str,
+    skills_rel_root: str,
+    mut files_written: Vec<str>,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let count: u64 = 0
+    for item in manifest.skills {
+        if !item.enabled {
+            continue
+        }
+        validate_item_id(item.id)?
+        let rel_skill_dir = path_join(skills_rel_root, item.id)
+        let dest_skill_dir = path_join(project_dir, rel_skill_dir)
+        let pkg_dir = resolve_pkg_dir(packages_dir, item)?
+        let saw_skill_md = false
+
+        if is_dir(pkg_dir)? {
+            copy_dir_recursive(
+                pkg_dir,
+                dest_skill_dir,
+                rel_skill_dir,
+                mut files_written,
+                mut saw_skill_md,
+            )?
+            if !saw_skill_md && !item.entrypoint.is_empty() {
+                let ep_path = path_join(pkg_dir, item.entrypoint)
+                if is_file(ep_path)? {
+                    let data = std.sys.Fs.read(ep_path)?
+                    let dest_md = path_join(dest_skill_dir, "SKILL.md")
+                    std.sys.Fs.write(dest_md, data)?
+                    files_written.push(path_join(rel_skill_dir, "SKILL.md"))
+                }
+            }
+        } else if is_file(pkg_dir)? {
+            std.sys.Fs.make_dir_all(dest_skill_dir)?
+            let data = std.sys.Fs.read(pkg_dir)?
+            std.sys.Fs.write(path_join(dest_skill_dir, "SKILL.md"), data)?
+            files_written.push(path_join(rel_skill_dir, "SKILL.md"))
+        } else if !item.path.is_empty() && is_file(path_join(project_dir, item.path))? {
+            std.sys.Fs.make_dir_all(dest_skill_dir)?
+            let data = std.sys.Fs.read(path_join(project_dir, item.path))?
+            std.sys.Fs.write(path_join(dest_skill_dir, "SKILL.md"), data)?
+            files_written.push(path_join(rel_skill_dir, "SKILL.md"))
+        } else {
+            std.sys.Fs.make_dir_all(dest_skill_dir)?
+            std.sys.write_text(path_join(dest_skill_dir, "SKILL.md"), render_skill_stub(item))?
+            files_written.push(path_join(rel_skill_dir, "SKILL.md"))
+        }
+        count += 1u64
+    }
+    count
+}
+
+/// Copies installed enabled plugins into `<project_dir>/<plugins_rel_root>/<id>/`.
+priv fn sync_plugins_into(
+    manifest: sweat.types.Manifest,
+    packages_dir: str,
+    project_dir: str,
+    plugins_rel_root: str,
+    mut files_written: Vec<str>,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let count: u64 = 0
+    for item in manifest.plugins {
+        if !item.enabled {
+            continue
+        }
+        validate_item_id(item.id)?
+        let pkg_dir = resolve_pkg_dir(packages_dir, item)?
+        let rel_plugin_dir = path_join(plugins_rel_root, item.id)
+        let dest_plugin_dir = path_join(project_dir, rel_plugin_dir)
+        if is_dir(pkg_dir)? {
+            let dummy_skill = false
+            copy_dir_recursive(
+                pkg_dir,
+                dest_plugin_dir,
+                rel_plugin_dir,
+                mut files_written,
+                mut dummy_skill,
+            )?
+            count += 1u64
+        } else if is_file(pkg_dir)? {
+            std.sys.Fs.make_dir_all(dest_plugin_dir)?
+            let base = if !item.entrypoint.is_empty() {
+                path_basename(item.entrypoint)
+            } else {
+                path_basename(pkg_dir)
+            }
+            let file_name = if base.is_empty() { "plugin" } else { base }
+            let data = std.sys.Fs.read(pkg_dir)?
+            std.sys.Fs.write(path_join(dest_plugin_dir, file_name), data)?
+            files_written.push(path_join(rel_plugin_dir, file_name))
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Appends a JSON string array `["a","b"]` into `out`.
+priv fn push_json_str_array(mut out: std.bytes.Bytes, items: Vec<str>) {
+    out.push_str("[")
+    let first = true
+    for item in items {
+        if !first {
+            out.push_str(",")
+        }
+        first = false
+        std.json.push_str(mut out, item)
+    }
+    out.push_str("]")
+}
+
+/// Appends a JSON string-to-string object `{"K":"V"}` for environment variables into `out`.
+priv fn push_json_env_object(mut out: std.bytes.Bytes, env: Vec<sweat.types.EnvVar>) {
+    out.push_str("{")
+    let first = true
+    for pair in env {
+        if !first {
+            out.push_str(",")
+        }
+        first = false
+        std.json.push_str(mut out, pair.key)
+        out.push_str(":")
+        std.json.push_str(mut out, pair.value)
+    }
+    out.push_str("}")
+}
+
+/// Parses an optional existing JSON object file, replaces or inserts `spec.target_key` with
+/// `new_val_json`, preserves all other top-level keys verbatim, and pretty-prints with 2-space indent.
+priv fn merge_json_object_field(
+    existing_text: str,
+    spec: JsonMergeSpec,
+    new_val_json: str,
+) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    if existing_text.trim().is_empty() {
+        out.push_str("{")
+        if !spec.default_extra_key.is_empty() {
+            std.json.push_str(mut out, spec.default_extra_key)
+            out.push_str(":")
+            out.push_str(spec.default_extra_val_json)
+            out.push_str(",")
+        }
+        std.json.push_str(mut out, spec.target_key)
+        out.push_str(":")
+        out.push_str(new_val_json)
+        out.push_str("}")
+    } else {
+        let bytes = std.bytes.of_str(existing_text)
+        let cursor = std.json.Cursor.new(bytes.view_of())
+        let kind = cursor.kind() catch { e => fail std.Malformed { at: e.offset() } }
+        if kind != std.json.Kind.Object {
+            fail std.Malformed { at: cursor.offset() }
+        }
+        out.push_str("{")
+        let first = true
+        let replaced = false
+        try {
+            while cursor.next_field()? is .Some(field) {
+                let key = field.key_str()?
+                if !first {
+                    out.push_str(",")
+                }
+                first = false
+                std.json.push_str(mut out, key)
+                out.push_str(":")
+                if key == spec.target_key {
+                    out.push_str(new_val_json)
+                    replaced = true
+                } else {
+                    let raw_val = field.value.raw()?
+                    out.push_bytes(raw_val)
+                }
+            }
+        } catch {
+            e => fail std.Malformed { at: e.offset() }
+        }
+        if !replaced {
+            if !first {
+                out.push_str(",")
+            }
+            std.json.push_str(mut out, spec.target_key)
+            out.push_str(":")
+            out.push_str(new_val_json)
+        }
+        out.push_str("}")
+    }
+
+    let compact = out.to_str()?
+    let pretty = std.json.format_pretty(compact) catch { e => fail std.Malformed { at: e.offset() } }
+    "$pretty\n"
+}
+
+/// Appends a double-quoted basic TOML string literal with required escaping.
+priv fn push_toml_string(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+/// Returns true if `k` is a valid TOML bare key (`[A-Za-z0-9_-]+`).
+priv fn is_toml_bare_key(k: str) -> bool {
+    if k.is_empty() {
+        return false
+    }
+    for i in 0..k.len() {
+        let b = k.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Appends a TOML key, bare when valid or double-quoted otherwise.
+priv fn push_toml_key(mut out: std.bytes.Bytes, k: str) {
+    if is_toml_bare_key(k) {
+        out.push_str(k)
+    } else {
+        push_toml_string(mut out, k)
+    }
+}
