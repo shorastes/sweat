@@ -359,7 +359,7 @@ fn extract_message_content(msg: &Value) -> String {
     String::new()
 }
 
-fn map_embedded_json_error(err_val: &Value) -> FetcherError {
+pub(crate) fn map_embedded_json_error(err_val: &Value) -> FetcherError {
     let msg = err_val
         .get("message")
         .and_then(Value::as_str)
@@ -414,6 +414,7 @@ pub fn extract_error_snippet(raw_body: &str) -> String {
             .get("error")
             .and_then(|e| e.get("message").and_then(Value::as_str).or_else(|| e.as_str()))
             .or_else(|| val.get("message").and_then(Value::as_str))
+            .or_else(|| val.get("detail").and_then(Value::as_str))
         {
             return msg.trim().chars().take(200).collect();
         }

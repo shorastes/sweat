@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Once;
 use std::time::Duration;
 
@@ -10,9 +11,15 @@ use reqwest::{Client, Response as HttpResponse, StatusCode, Url};
 
 use crate::archive::{extract_tarball_safe, validate_dest_filename};
 use crate::detect::{detect_artifact, detect_single_file, sha256_bytes};
+use crate::image::{
+    build_fal_key_header, build_google_api_key_header, build_image_endpoint_url,
+    build_image_request_payload, normalize_image_mime, parse_image_response, sniff_image_mime,
+    ImageProvider, ParsedImageOutcome,
+};
 use crate::protocol::{
-    non_empty, normalize_repo_path, ChatCompletionData, ChatCompletionRequest, FetchArtifactData,
-    FetchFileRequest, FetchRegistryData, FetchRegistryRequest, FetchRepoRequest, FetcherError,
+    non_empty, normalize_repo_path, validate_image_model, validate_output_path, ChatCompletionData,
+    ChatCompletionRequest, FetchArtifactData, FetchFileRequest, FetchRegistryData,
+    FetchRegistryRequest, FetchRepoRequest, FetcherError, GenerateImageData, GenerateImageRequest,
     PingData, ProbeRouterData, ProbeRouterRequest, Request, Response, ResponseData,
     FETCHER_VERSION,
 };
@@ -24,6 +31,7 @@ use crate::router::{
 
 const USER_AGENT: &str = concat!("sweat-fetcher/", env!("CARGO_PKG_VERSION"));
 static INIT_CRYPTO: Once = Once::new();
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn ensure_rustls_provider() {
     INIT_CRYPTO.call_once(|| {
@@ -82,6 +90,10 @@ impl FetcherClient {
                 .chat_completion(&req)
                 .await
                 .map(ResponseData::ChatCompletion),
+            Request::GenerateImage(req) => self
+                .generate_image(&req)
+                .await
+                .map(ResponseData::GenerateImage),
         };
 
         match result {
@@ -477,6 +489,154 @@ impl FetcherClient {
         parse_chat_completion_response(&resp_bytes, &req.model)
     }
 
+    pub async fn generate_image(
+        &self,
+        req: &GenerateImageRequest,
+    ) -> Result<GenerateImageData, FetcherError> {
+        let provider = ImageProvider::parse(&req.provider)?;
+        validate_image_model(&req.model)?;
+        if req.prompt.trim().is_empty() {
+            return Err(FetcherError::InvalidRequest(
+                "generate_image requires non-empty 'prompt'".to_string(),
+            ));
+        }
+        validate_output_path("output_path", &req.output_path)?;
+
+        let url = build_image_endpoint_url(provider, non_empty(&req.base_url), &req.model);
+        let api_key_env = non_empty(&req.api_key_env);
+        let api_key = resolve_api_key(api_key_env);
+
+        let payload = build_image_request_payload(provider, req);
+        let body_bytes = serde_json::to_vec(&payload).map_err(|e| {
+            FetcherError::InvalidRequest(format!("failed serializing image request payload: {e}"))
+        })?;
+
+        let mut req_builder = self
+            .http
+            .post(&url)
+            .header(CONTENT_TYPE, "application/json")
+            .header(ACCEPT, "application/json")
+            .body(body_bytes);
+
+        // Security: ONLY attach provider key from api_key_env; NEVER attach GITHUB_TOKEN.
+        if let (Some(secret), Some(env_name)) = (&api_key, api_key_env) {
+            match provider {
+                ImageProvider::Gemini => {
+                    let val = build_google_api_key_header(secret, env_name)?;
+                    req_builder = req_builder.header("x-goog-api-key", val);
+                }
+                ImageProvider::OpenAi => {
+                    let val = build_bearer_header(secret, env_name)?;
+                    req_builder = req_builder.header(AUTHORIZATION, val);
+                }
+                ImageProvider::FalAi => {
+                    let val = build_fal_key_header(secret, env_name)?;
+                    req_builder = req_builder.header(AUTHORIZATION, val);
+                }
+            }
+        }
+
+        let resp = req_builder.send().await.map_err(|e| {
+            FetcherError::NetworkError(format!("image generation request failed: {e}"))
+        })?;
+
+        if !resp.status().is_success() {
+            return Err(
+                map_router_error_status(&url, resp, api_key_env, api_key.is_some()).await,
+            );
+        }
+
+        let resp_bytes = resp.bytes().await.map_err(|e| {
+            FetcherError::NetworkError(format!(
+                "failed reading image generation response body: {e}"
+            ))
+        })?;
+
+        let (image_bytes, mime_type) = match parse_image_response(provider, &resp_bytes)? {
+            ParsedImageOutcome::Bytes { bytes, mime_type } => (bytes, mime_type),
+            ParsedImageOutcome::DownloadUrl {
+                url: download_url,
+                hinted_mime,
+            } => {
+                self.download_generated_image(&download_url, hinted_mime)
+                    .await?
+            }
+        };
+
+        let dest_path = resolve_local_path(req.output_path.trim());
+        write_file_atomic(&dest_path, &image_bytes)?;
+        let sha256 = sha256_bytes(&image_bytes);
+
+        Ok(GenerateImageData {
+            provider: provider.as_str().to_string(),
+            model: req.model.trim().to_string(),
+            output_path: req.output_path.trim().to_string(),
+            mime_type,
+            bytes: image_bytes.len() as u64,
+            sha256,
+        })
+    }
+
+    async fn download_generated_image(
+        &self,
+        url: &str,
+        hinted_mime: Option<String>,
+    ) -> Result<(Vec<u8>, String), FetcherError> {
+        let parsed = Url::parse(url).map_err(|e| FetcherError::HttpError {
+            message: format!("invalid generated image URL '{url}': {e}"),
+            http_status: 200,
+            retryable: false,
+        })?;
+        if parsed.scheme() != "http" && parsed.scheme() != "https" {
+            return Err(FetcherError::HttpError {
+                message: format!(
+                    "unsupported generated image URL scheme '{}'; expected http or https",
+                    parsed.scheme()
+                ),
+                http_status: 200,
+                retryable: false,
+            });
+        }
+
+        // Security: NEVER send provider API keys or GITHUB_TOKEN to external image CDN URLs.
+        let resp = self.http.get(parsed).send().await.map_err(|e| {
+            FetcherError::NetworkError(format!("failed downloading generated image: {e}"))
+        })?;
+
+        if !resp.status().is_success() {
+            return Err(map_router_error_status(url, resp, None, false).await);
+        }
+
+        let header_mime = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(normalize_image_mime);
+
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| {
+                FetcherError::NetworkError(format!("failed reading generated image bytes: {e}"))
+            })?
+            .to_vec();
+
+        if bytes.is_empty() {
+            return Err(FetcherError::HttpError {
+                message: format!("downloaded generated image from {url} was empty"),
+                http_status: 200,
+                retryable: false,
+            });
+        }
+
+        let mime_type = hinted_mime
+            .or(header_mime)
+            .or_else(|| sniff_image_mime(&bytes).map(str::to_string))
+            .unwrap_or_else(|| "image/png".to_string());
+
+        Ok((bytes, mime_type))
+    }
+
     async fn get_with_optional_etag(
         &self,
         url: &str,
@@ -710,12 +870,14 @@ fn write_file_atomic(dest: &Path, data: &[u8]) -> Result<(), FetcherError> {
             fs::create_dir_all(parent)?;
         }
     }
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
-        ".{}.tmp.{}",
+        ".{}.tmp.{}.{}",
         dest.file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("sweat"),
-        std::process::id()
+        std::process::id(),
+        seq
     );
     let tmp_path = dest.with_file_name(tmp_name);
     fs::write(&tmp_path, data)?;
@@ -731,7 +893,6 @@ fn write_file_atomic(dest: &Path, data: &[u8]) -> Result<(), FetcherError> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -1277,6 +1438,448 @@ mod tests {
             assert_eq!(body.code, expected_code, "status {status_code}");
             assert_eq!(body.http_status, Some(status_code));
             assert_eq!(body.retryable, expected_retryable, "status {status_code}");
+        }
+    }
+
+    fn encode_b64_fixture(data: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in data.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+            out.push(TABLE[(b0 >> 2) as usize] as char);
+            out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(b2 & 0x3F) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn generate_image_gemini_base64_predict_writes_atomic_file() {
+        let env_key = "SWEAT_TEST_GEMINI_IMAGE_KEY";
+        std::env::set_var(env_key, "gemini-secret-xyz");
+
+        let png_bytes: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 1, 2, 3, 4,
+        ];
+        let b64 = encode_b64_fixture(&png_bytes);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (headers, body) = read_full_http_request(&mut sock).await;
+            assert!(
+                headers.starts_with("POST /v1beta/models/imagen-3.0-generate-002:predict "),
+                "unexpected gemini request line:\n{headers}"
+            );
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("x-goog-api-key: gemini-secret-xyz"),
+                "expected x-goog-api-key header, got:\n{headers}"
+            );
+            assert!(
+                !headers.contains("ghp_never_leak_img"),
+                "GITHUB_TOKEN must never be sent to Gemini"
+            );
+
+            let req_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(
+                req_json["instances"][0]["prompt"],
+                "Minimalist dark mode architecture diagram"
+            );
+            assert_eq!(req_json["parameters"]["sampleCount"], 1);
+            assert_eq!(req_json["parameters"]["aspectRatio"], "16:9");
+
+            let resp_body = format!(
+                r#"{{"predictions":[{{"bytesBase64Encoded":"{b64}","mimeType":"image/png"}}]}}"#
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let out_dir = temp_path("gemini_out_dir");
+        let out_file = out_dir.join("nested").join("diagram.png");
+        let _ = fs::remove_dir_all(&out_dir);
+
+        let client = FetcherClient::new(Some("ghp_never_leak_img".to_string())).unwrap();
+        let data = client
+            .generate_image(&GenerateImageRequest {
+                provider: "gemini".to_string(),
+                base_url: Some(format!("http://{addr}")),
+                model: "imagen-3.0-generate-002".to_string(),
+                api_key_env: Some(env_key.to_string()),
+                prompt: "Minimalist dark mode architecture diagram".to_string(),
+                aspect_ratio: Some("16:9".to_string()),
+                output_path: out_file.to_string_lossy().into_owned(),
+            })
+            .await
+            .expect("gemini generate_image should succeed");
+
+        std::env::remove_var(env_key);
+        server.await.unwrap();
+
+        assert_eq!(data.provider, "gemini");
+        assert_eq!(data.model, "imagen-3.0-generate-002");
+        assert_eq!(data.mime_type, "image/png");
+        assert_eq!(data.bytes, png_bytes.len() as u64);
+        assert_eq!(data.sha256, sha256_bytes(&png_bytes));
+        assert_eq!(fs::read(&out_file).unwrap(), png_bytes);
+
+        let _ = fs::remove_dir_all(&out_dir);
+    }
+
+    #[tokio::test]
+    async fn generate_image_openai_b64_json_and_url_download_fallback() {
+        let env_key = "SWEAT_TEST_OPENAI_IMAGE_KEY";
+        std::env::set_var(env_key, "openai-img-secret-42");
+
+        let png_bytes = b"\x89PNG\r\n\x1a\nOPENAI_B64_IMAGE".to_vec();
+        let b64 = encode_b64_fixture(&png_bytes);
+        let jpg_bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, b'J', b'F', b'I', b'F', 9, 8, 7];
+        let jpg_for_server = jpg_bytes.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // 1. OpenAI b64_json response
+            let (mut sock1, _) = listener.accept().await.unwrap();
+            let (h1, body1) = read_full_http_request(&mut sock1).await;
+            assert!(
+                h1.starts_with("POST /v1/images/generations "),
+                "expected POST /v1/images/generations, got:\n{h1}"
+            );
+            assert!(h1
+                .to_ascii_lowercase()
+                .contains("authorization: bearer openai-img-secret-42"));
+            let req1: serde_json::Value = serde_json::from_str(&body1).unwrap();
+            assert_eq!(req1["model"], "dall-e-3");
+            assert_eq!(req1["n"], 1);
+            assert_eq!(req1["size"], "1792x1024");
+            assert_eq!(req1["response_format"], "b64_json");
+
+            let resp1_body = format!(r#"{{"data":[{{"b64_json":"{b64}"}}]}}"#);
+            let resp1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp1_body.len(),
+                resp1_body
+            );
+            sock1.write_all(resp1.as_bytes()).await.unwrap();
+            drop(sock1);
+
+            // 2. OpenAI URL fallback response (base_url ends in /v1 -> must not duplicate /v1)
+            let (mut sock2, _) = listener.accept().await.unwrap();
+            let (h2, body2) = read_full_http_request(&mut sock2).await;
+            assert!(
+                h2.starts_with("POST /v1/images/generations "),
+                "must not duplicate /v1, got:\n{h2}"
+            );
+            let req2: serde_json::Value = serde_json::from_str(&body2).unwrap();
+            assert_eq!(req2["size"], "1024x1792");
+            let resp2_body = format!(r#"{{"data":[{{"url":"http://{addr}/cdn/photo.jpg"}}]}}"#);
+            let resp2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp2_body.len(),
+                resp2_body
+            );
+            sock2.write_all(resp2.as_bytes()).await.unwrap();
+            drop(sock2);
+
+            // 3. CDN GET download -> must NOT leak Authorization header!
+            let (mut sock3, _) = listener.accept().await.unwrap();
+            let (h3, _) = read_full_http_request(&mut sock3).await;
+            assert!(h3.starts_with("GET /cdn/photo.jpg "));
+            assert!(
+                !h3.to_ascii_lowercase().contains("authorization:"),
+                "API key must never be sent to image download CDN URL"
+            );
+            let mut resp3 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                jpg_for_server.len()
+            )
+            .into_bytes();
+            resp3.extend_from_slice(&jpg_for_server);
+            sock3.write_all(&resp3).await.unwrap();
+        });
+
+        let out_dir = temp_path("openai_out_dir");
+        let _ = fs::remove_dir_all(&out_dir);
+        let b64_file = out_dir.join("b64.png");
+        let url_file = out_dir.join("url.jpg");
+
+        let client = FetcherClient::new(None).unwrap();
+        let r1 = client
+            .generate_image(&GenerateImageRequest {
+                provider: "openai".to_string(),
+                base_url: Some(format!("http://{addr}")),
+                model: "dall-e-3".to_string(),
+                api_key_env: Some(env_key.to_string()),
+                prompt: "Geometric crimson icon".to_string(),
+                aspect_ratio: Some("16:9".to_string()),
+                output_path: b64_file.to_string_lossy().into_owned(),
+            })
+            .await
+            .expect("openai b64_json should succeed");
+
+        assert_eq!(r1.provider, "openai");
+        assert_eq!(r1.mime_type, "image/png");
+        assert_eq!(r1.bytes, png_bytes.len() as u64);
+        assert_eq!(r1.sha256, sha256_bytes(&png_bytes));
+        assert_eq!(fs::read(&b64_file).unwrap(), png_bytes);
+
+        let r2 = client
+            .generate_image(&GenerateImageRequest {
+                provider: "openai".to_string(),
+                base_url: Some(format!("http://{addr}/v1")),
+                model: "dall-e-3".to_string(),
+                api_key_env: Some(env_key.to_string()),
+                prompt: "Vertical poster".to_string(),
+                aspect_ratio: Some("9:16".to_string()),
+                output_path: url_file.to_string_lossy().into_owned(),
+            })
+            .await
+            .expect("openai URL fallback should succeed");
+
+        std::env::remove_var(env_key);
+        server.await.unwrap();
+
+        assert_eq!(r2.provider, "openai");
+        assert_eq!(r2.mime_type, "image/jpeg");
+        assert_eq!(r2.bytes, jpg_bytes.len() as u64);
+        assert_eq!(r2.sha256, sha256_bytes(&jpg_bytes));
+        assert_eq!(fs::read(&url_file).unwrap(), jpg_bytes);
+
+        let _ = fs::remove_dir_all(&out_dir);
+    }
+
+    #[tokio::test]
+    async fn generate_image_fal_ai_url_download_and_data_uri() {
+        let env_key = "SWEAT_TEST_FAL_IMAGE_KEY";
+        std::env::set_var(env_key, "fal-key-secret-77");
+
+        let png_bytes = b"\x89PNG\r\n\x1a\nFAL_CDN_IMAGE".to_vec();
+        let png_for_server = png_bytes.clone();
+        let webp_bytes = b"RIFF\x10\x00\x00\x00WEBP_DATA_URI".to_vec();
+        let webp_b64 = encode_b64_fixture(&webp_bytes);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // 1. fal-ai URL response
+            let (mut sock1, _) = listener.accept().await.unwrap();
+            let (h1, body1) = read_full_http_request(&mut sock1).await;
+            assert!(
+                h1.starts_with("POST /fal-ai/flux/schnell "),
+                "expected POST /fal-ai/flux/schnell, got:\n{h1}"
+            );
+            assert!(h1
+                .to_ascii_lowercase()
+                .contains("authorization: key fal-key-secret-77"));
+            let req1: serde_json::Value = serde_json::from_str(&body1).unwrap();
+            assert_eq!(req1["prompt"], "Dark terminal wallpaper");
+            assert_eq!(req1["image_size"], "landscape_16_9");
+            assert_eq!(req1["num_images"], 1);
+
+            let resp1_body = format!(
+                r#"{{"images":[{{"url":"http://{addr}/fal-media/out.png","content_type":"image/png"}}]}}"#
+            );
+            let resp1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp1_body.len(),
+                resp1_body
+            );
+            sock1.write_all(resp1.as_bytes()).await.unwrap();
+            drop(sock1);
+
+            // 2. fal-ai CDN download -> must NOT send Authorization: Key
+            let (mut sock2, _) = listener.accept().await.unwrap();
+            let (h2, _) = read_full_http_request(&mut sock2).await;
+            assert!(h2.starts_with("GET /fal-media/out.png "));
+            assert!(
+                !h2.to_ascii_lowercase().contains("authorization:"),
+                "fal-ai Key must never be leaked to CDN download"
+            );
+            let mut resp2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                png_for_server.len()
+            )
+            .into_bytes();
+            resp2.extend_from_slice(&png_for_server);
+            sock2.write_all(&resp2).await.unwrap();
+            drop(sock2);
+
+            // 3. fal-ai data URI response
+            let (mut sock3, _) = listener.accept().await.unwrap();
+            let (h3, body3) = read_full_http_request(&mut sock3).await;
+            assert!(h3.starts_with("POST /fal-ai/flux/schnell "));
+            let req3: serde_json::Value = serde_json::from_str(&body3).unwrap();
+            assert_eq!(req3["image_size"], "square_hd");
+            let resp3_body = format!(
+                r#"{{"images":[{{"url":"data:image/webp;base64,{webp_b64}"}}]}}"#
+            );
+            let resp3 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp3_body.len(),
+                resp3_body
+            );
+            sock3.write_all(resp3.as_bytes()).await.unwrap();
+        });
+
+        let out_dir = temp_path("fal_out_dir");
+        let _ = fs::remove_dir_all(&out_dir);
+        let url_file = out_dir.join("fal_url.png");
+        let uri_file = out_dir.join("fal_uri.webp");
+
+        let client = FetcherClient::new(None).unwrap();
+        let r1 = client
+            .generate_image(&GenerateImageRequest {
+                provider: "fal-ai".to_string(),
+                base_url: Some(format!("http://{addr}")),
+                model: "fal-ai/flux/schnell".to_string(),
+                api_key_env: Some(env_key.to_string()),
+                prompt: "Dark terminal wallpaper".to_string(),
+                aspect_ratio: Some("16:9".to_string()),
+                output_path: url_file.to_string_lossy().into_owned(),
+            })
+            .await
+            .expect("fal-ai URL download should succeed");
+
+        assert_eq!(r1.provider, "fal-ai");
+        assert_eq!(r1.model, "fal-ai/flux/schnell");
+        assert_eq!(r1.mime_type, "image/png");
+        assert_eq!(r1.bytes, png_bytes.len() as u64);
+        assert_eq!(r1.sha256, sha256_bytes(&png_bytes));
+        assert_eq!(fs::read(&url_file).unwrap(), png_bytes);
+
+        let r2 = client
+            .generate_image(&GenerateImageRequest {
+                provider: "fal-ai".to_string(),
+                base_url: Some(format!("http://{addr}")),
+                model: "fal-ai/flux/schnell".to_string(),
+                api_key_env: Some(env_key.to_string()),
+                prompt: "Square badge".to_string(),
+                aspect_ratio: None,
+                output_path: uri_file.to_string_lossy().into_owned(),
+            })
+            .await
+            .expect("fal-ai data URI should succeed");
+
+        std::env::remove_var(env_key);
+        server.await.unwrap();
+
+        assert_eq!(r2.mime_type, "image/webp");
+        assert_eq!(r2.bytes, webp_bytes.len() as u64);
+        assert_eq!(r2.sha256, sha256_bytes(&webp_bytes));
+        assert_eq!(fs::read(&uri_file).unwrap(), webp_bytes);
+
+        let _ = fs::remove_dir_all(&out_dir);
+    }
+
+    #[tokio::test]
+    async fn generate_image_maps_http_401_429_402_529_503_errors() {
+        use crate::protocol::ErrorCode;
+
+        let cases = [
+            (
+                401u16,
+                "Unauthorized",
+                r#"{"error":{"message":"invalid API key"}}"#,
+                ErrorCode::AuthRequired,
+                false,
+            ),
+            (
+                429u16,
+                "Too Many Requests",
+                r#"{"error":{"message":"quota exceeded"}}"#,
+                ErrorCode::RateLimited,
+                true,
+            ),
+            (
+                402u16,
+                "Payment Required",
+                r#"{"detail":"insufficient balance"}"#,
+                ErrorCode::PaymentRequired,
+                true,
+            ),
+            (
+                529u16,
+                "Overloaded",
+                r#"{"error":{"message":"backend overloaded"}}"#,
+                ErrorCode::Overloaded,
+                true,
+            ),
+            (
+                503u16,
+                "Service Unavailable",
+                r#"{"error":{"message":"temporarily unavailable"}}"#,
+                ErrorCode::Overloaded,
+                true,
+            ),
+        ];
+
+        for (status_code, reason, err_body, expected_code, expected_retryable) in cases {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let err_body_owned = err_body.to_string();
+
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let _ = read_full_http_request(&mut sock).await;
+                let resp = format!(
+                    "HTTP/1.1 {status_code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    err_body_owned.len(),
+                    err_body_owned
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            });
+
+            let out_file = temp_path(&format!("img_err_{status_code}.png"));
+            let _ = fs::remove_file(&out_file);
+
+            let client = FetcherClient::new(None).unwrap();
+            let err = client
+                .generate_image(&GenerateImageRequest {
+                    provider: "gemini".to_string(),
+                    base_url: Some(format!("http://{addr}")),
+                    model: "imagen-3.0-generate-002".to_string(),
+                    api_key_env: Some("SWEAT_MISSING_IMAGE_KEY".to_string()),
+                    prompt: "Test error mapping".to_string(),
+                    aspect_ratio: Some("16:9".to_string()),
+                    output_path: out_file.to_string_lossy().into_owned(),
+                })
+                .await
+                .expect_err("non-2xx status must error");
+
+            server.await.unwrap();
+
+            let body = err.to_error_body();
+            assert_eq!(body.code, expected_code, "status {status_code}");
+            assert_eq!(body.http_status, Some(status_code));
+            assert_eq!(body.retryable, expected_retryable, "status {status_code}");
+            assert!(
+                !out_file.exists(),
+                "failed image generation must not write output_path"
+            );
         }
     }
 }

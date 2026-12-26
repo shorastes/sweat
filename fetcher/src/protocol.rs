@@ -21,6 +21,7 @@ pub enum Request {
     FetchRepo(FetchRepoRequest),
     ProbeRouter(ProbeRouterRequest),
     ChatCompletion(ChatCompletionRequest),
+    GenerateImage(GenerateImageRequest),
 }
 
 impl Request {
@@ -32,6 +33,7 @@ impl Request {
             Request::FetchRepo(_) => "fetch_repo",
             Request::ProbeRouter(_) => "probe_router",
             Request::ChatCompletion(_) => "chat_completion",
+            Request::GenerateImage(_) => "generate_image",
         }
     }
 }
@@ -108,6 +110,24 @@ pub struct ChatCompletionRequest {
     pub temperature: Option<f64>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct GenerateImageRequest {
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub aspect_ratio: Option<String>,
+    #[serde(default)]
+    pub output_path: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Response<T> {
     pub protocol: u32,
@@ -125,6 +145,7 @@ pub enum ResponseData {
     Artifact(FetchArtifactData),
     ProbeRouter(ProbeRouterData),
     ChatCompletion(ChatCompletionData),
+    GenerateImage(GenerateImageData),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,6 +195,16 @@ pub struct ChatCompletionData {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenerateImageData {
+    pub provider: String,
+    pub model: String,
+    pub output_path: String,
+    pub mime_type: String,
+    pub bytes: u64,
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -554,6 +585,23 @@ fn validate_request(req: &Request) -> Result<(), FetcherError> {
             }
             Ok(())
         }
+        Request::GenerateImage(r) => {
+            crate::image::ImageProvider::parse(&r.provider)?;
+            if let Some(base_url) = non_empty(&r.base_url) {
+                validate_http_base_url("base_url", base_url)?;
+            }
+            validate_image_model(&r.model)?;
+            if let Some(env_name) = non_empty(&r.api_key_env) {
+                validate_env_var_name("api_key_env", env_name)?;
+            }
+            if r.prompt.trim().is_empty() {
+                return Err(FetcherError::InvalidRequest(
+                    "generate_image requires non-empty 'prompt'".to_string(),
+                ));
+            }
+            validate_output_path("output_path", &r.output_path)?;
+            Ok(())
+        }
     }
 }
 
@@ -572,6 +620,10 @@ fn check_forbidden_secret_keys(value: &serde_json::Value) -> Option<FetcherError
                     || key.eq_ignore_ascii_case("api-key")
                     || key.eq_ignore_ascii_case("bearer_token")
                     || key.eq_ignore_ascii_case("authorization")
+                    || key.eq_ignore_ascii_case("x-goog-api-key")
+                    || key.eq_ignore_ascii_case("x_goog_api_key")
+                    || key.eq_ignore_ascii_case("fal_key")
+                    || key.eq_ignore_ascii_case("fal-key")
                 {
                     return Some(FetcherError::InvalidRequest(format!(
                         "'{key}' must not be passed in JSON; pass the environment variable name via 'api_key_env'"
@@ -625,6 +677,72 @@ pub fn validate_env_var_name(field: &str, raw: &str) -> Result<(), FetcherError>
     if !valid_first || !valid_rest {
         return Err(FetcherError::InvalidRequest(format!(
             "invalid environment variable name in '{field}'; pass an env var identifier (e.g. CUSTOM_ROUTER_KEY), not a raw secret"
+        )));
+    }
+    Ok(())
+}
+
+pub fn validate_image_model(raw: &str) -> Result<(), FetcherError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(FetcherError::InvalidRequest(
+            "generate_image requires non-empty 'model'".to_string(),
+        ));
+    }
+    if trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains('\0')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return Err(FetcherError::InvalidRequest(format!(
+            "invalid 'model' identifier '{trimmed}'"
+        )));
+    }
+    Ok(())
+}
+
+pub fn validate_output_path(field: &str, raw: &str) -> Result<(), FetcherError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(FetcherError::InvalidRequest(format!(
+            "generate_image requires non-empty '{field}'"
+        )));
+    }
+    if trimmed.contains('\0') {
+        return Err(FetcherError::InvalidRequest(format!(
+            "'{field}' contains null byte"
+        )));
+    }
+    if trimmed.ends_with('/') || trimmed.ends_with('\\') {
+        return Err(FetcherError::InvalidRequest(format!(
+            "'{field}' must be a file path, not a directory"
+        )));
+    }
+    for segment in trimmed.split(['/', '\\']) {
+        if segment == ".." {
+            return Err(FetcherError::InvalidRequest(format!(
+                "'{field}' must not contain path traversal '..' components"
+            )));
+        }
+    }
+    let path = std::path::Path::new(trimmed);
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(FetcherError::InvalidRequest(format!(
+            "'{field}' must not contain path traversal '..' components"
+        )));
+    }
+    let file_name = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("");
+    if file_name.is_empty() || file_name == "." || file_name == ".." || file_name.ends_with(':') {
+        return Err(FetcherError::InvalidRequest(format!(
+            "'{field}' must include a valid output filename"
         )));
     }
     Ok(())
@@ -1007,5 +1125,101 @@ mod tests {
         assert_eq!(ov["error"]["code"], "OVERLOADED");
         assert_eq!(ov["error"]["http_status"], 529);
         assert_eq!(ov["error"]["retryable"], true);
+    }
+
+    #[test]
+    fn parses_generate_image_and_serializes_response() {
+        let raw = r#"{
+            "protocol": 1,
+            "op": "generate_image",
+            "provider": "gemini",
+            "base_url": null,
+            "model": "imagen-3.0-generate-002",
+            "api_key_env": "GEMINI_API_KEY",
+            "prompt": "Minimalist dark mode architecture diagram",
+            "aspect_ratio": "16:9",
+            "output_path": "C:/path/to/assets/images/diagram.png"
+        }"#;
+        let req = parse_request(raw).expect("valid generate_image request");
+        match req {
+            Request::GenerateImage(r) => {
+                assert_eq!(r.provider, "gemini");
+                assert!(r.base_url.is_none());
+                assert_eq!(r.model, "imagen-3.0-generate-002");
+                assert_eq!(r.api_key_env.as_deref(), Some("GEMINI_API_KEY"));
+                assert_eq!(r.prompt, "Minimalist dark mode architecture diagram");
+                assert_eq!(r.aspect_ratio.as_deref(), Some("16:9"));
+                assert_eq!(r.output_path, "C:/path/to/assets/images/diagram.png");
+            }
+            _ => panic!("expected GenerateImage"),
+        }
+
+        // Allow filenames containing double dots when not a '..' traversal component.
+        let benign_dots = r#"{"protocol":1,"op":"generate_image","provider":"fal-ai","model":"fal-ai/flux/schnell","api_key_env":"FAL_KEY","prompt":"Diagram","output_path":"/mnt/c/out/diagram..v2.png"}"#;
+        assert!(parse_request(benign_dots).is_ok());
+
+        let resp = Response::ok(
+            "generate_image",
+            ResponseData::GenerateImage(GenerateImageData {
+                provider: "gemini".to_string(),
+                model: "imagen-3.0-generate-002".to_string(),
+                output_path: "C:/path/to/assets/images/diagram.png".to_string(),
+                mime_type: "image/png".to_string(),
+                bytes: 12345,
+                sha256: "abc123".to_string(),
+            }),
+        );
+        let v: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&resp).unwrap()).unwrap();
+        assert_eq!(v["protocol"], 1);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["op"], "generate_image");
+        assert_eq!(v["data"]["provider"], "gemini");
+        assert_eq!(v["data"]["model"], "imagen-3.0-generate-002");
+        assert_eq!(
+            v["data"]["output_path"],
+            "C:/path/to/assets/images/diagram.png"
+        );
+        assert_eq!(v["data"]["mime_type"], "image/png");
+        assert_eq!(v["data"]["bytes"], 12345);
+        assert_eq!(v["data"]["sha256"], "abc123");
+        assert!(v["error"].is_null());
+    }
+
+    #[test]
+    fn rejects_invalid_generate_image_inputs_and_inline_secrets() {
+        let bad_cases = [
+            // Inline secrets
+            r#"{"protocol":1,"op":"generate_image","provider":"gemini","model":"imagen-3.0-generate-002","api_key":"AIza-secret","prompt":"x","output_path":"/tmp/a.png"}"#,
+            r#"{"protocol":1,"op":"generate_image","provider":"openai","model":"dall-e-3","authorization":"Bearer sk-secret","prompt":"x","output_path":"/tmp/a.png"}"#,
+            r#"{"protocol":1,"op":"generate_image","provider":"fal-ai","model":"fal-ai/flux/schnell","bearer_token":"fal-secret","prompt":"x","output_path":"/tmp/a.png"}"#,
+            r#"{"protocol":1,"op":"generate_image","provider":"gemini","model":"imagen-3.0-generate-002","x-goog-api-key":"AIza-secret","prompt":"x","output_path":"/tmp/a.png"}"#,
+            r#"{"protocol":1,"op":"generate_image","provider":"gemini","model":"imagen-3.0-generate-002","api_key_env":"AIza-not-an-env","prompt":"x","output_path":"/tmp/a.png"}"#,
+            // Empty prompt / output_path / model
+            r#"{"protocol":1,"op":"generate_image","provider":"gemini","model":"imagen-3.0-generate-002","prompt":"   ","output_path":"/tmp/a.png"}"#,
+            r#"{"protocol":1,"op":"generate_image","provider":"gemini","model":"imagen-3.0-generate-002","prompt":"hello","output_path":""}"#,
+            r#"{"protocol":1,"op":"generate_image","provider":"gemini","model":"","prompt":"hello","output_path":"/tmp/a.png"}"#,
+            // Path traversal in output_path (both / and \)
+            r#"{"protocol":1,"op":"generate_image","provider":"gemini","model":"imagen-3.0-generate-002","prompt":"hello","output_path":"../escape.png"}"#,
+            r#"{"protocol":1,"op":"generate_image","provider":"gemini","model":"imagen-3.0-generate-002","prompt":"hello","output_path":"C:/safe/../escape.png"}"#,
+            r#"{"protocol":1,"op":"generate_image","provider":"gemini","model":"imagen-3.0-generate-002","prompt":"hello","output_path":"C:\\safe\\..\\escape.png"}"#,
+            r#"{"protocol":1,"op":"generate_image","provider":"gemini","model":"imagen-3.0-generate-002","prompt":"hello","output_path":"/mnt/c/dir/"}"#,
+            // Unknown provider
+            r#"{"protocol":1,"op":"generate_image","provider":"midjourney","model":"v6","prompt":"hello","output_path":"/tmp/a.png"}"#,
+        ];
+
+        for raw in bad_cases {
+            let (op, err) = parse_request(raw).expect_err(&format!("must reject: {raw}"));
+            assert_eq!(op, "generate_image");
+            let body = err.to_error_body();
+            assert_eq!(body.code, ErrorCode::InvalidRequest, "case: {raw}");
+            assert!(
+                !body.message.contains("AIza-secret")
+                    && !body.message.contains("sk-secret")
+                    && !body.message.contains("fal-secret"),
+                "secret must never be echoed in error: {}",
+                body.message
+            );
+        }
     }
 }

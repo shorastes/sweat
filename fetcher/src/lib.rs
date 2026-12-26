@@ -1,6 +1,7 @@
 pub mod archive;
 pub mod client;
 pub mod detect;
+pub mod image;
 pub mod protocol;
 pub mod router;
 

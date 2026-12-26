@@ -203,3 +203,161 @@ fn binary_rejects_raw_api_key_in_json_with_exit_zero() {
         "rejected secret must never be echoed back"
     );
 }
+
+#[tokio::test]
+async fn binary_generate_image_end_to_end_and_error_mapping() {
+    let png_bytes = b"\x89PNG\r\n\x1a\nBINARY_INTEGRATION_IMG".to_vec();
+    let encoded_png = {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in png_bytes.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+            out.push(TABLE[(b0 >> 2) as usize] as char);
+            out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(b2 & 0x3F) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        // 1. Gemini Imagen predict success
+        let (mut sock1, _) = listener.accept().await.unwrap();
+        let (h1, body1) = read_request(&mut sock1).await;
+        assert!(h1.starts_with("POST /v1beta/models/imagen-3.0-generate-002:predict "));
+        assert!(h1
+            .to_ascii_lowercase()
+            .contains("x-goog-api-key: super-secret-gemini-key"));
+        let req1: serde_json::Value = serde_json::from_str(&body1).unwrap();
+        assert_eq!(req1["instances"][0]["prompt"], "Dark architecture diagram");
+        assert_eq!(req1["parameters"]["aspectRatio"], "16:9");
+
+        let resp1_body = format!(
+            r#"{{"predictions":[{{"bytesBase64Encoded":"{encoded_png}","mimeType":"image/png"}}]}}"#
+        );
+        let resp1 = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            resp1_body.len(),
+            resp1_body
+        );
+        sock1.write_all(resp1.as_bytes()).await.unwrap();
+        drop(sock1);
+
+        // 2. fal-ai HTTP 429 RATE_LIMITED
+        let (mut sock2, _) = listener.accept().await.unwrap();
+        let (h2, _) = read_request(&mut sock2).await;
+        assert!(h2.starts_with("POST /fal-ai/flux/schnell "));
+        assert!(h2
+            .to_ascii_lowercase()
+            .contains("authorization: key super-secret-fal-key"));
+        let err_body = r#"{"detail":"rate limit exceeded"}"#;
+        let resp2 = format!(
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            err_body.len(),
+            err_body
+        );
+        sock2.write_all(resp2.as_bytes()).await.unwrap();
+    });
+
+    let out_dir = std::env::temp_dir().join(format!(
+        "sweat_fetcher_img_bin_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&out_dir);
+    let out_file = out_dir.join("assets").join("diagram.png");
+    let out_file_str = out_file.to_string_lossy().replace('\\', "/");
+
+    let gemini_req = serde_json::json!({
+        "protocol": 1,
+        "op": "generate_image",
+        "provider": "gemini",
+        "base_url": format!("http://{addr}"),
+        "model": "imagen-3.0-generate-002",
+        "api_key_env": "GEMINI_API_KEY",
+        "prompt": "Dark architecture diagram",
+        "aspect_ratio": "16:9",
+        "output_path": out_file_str,
+    })
+    .to_string();
+
+    let gemini_resp = tokio::task::spawn_blocking(move || {
+        run_fetcher_bin(
+            &gemini_req,
+            Some(("GEMINI_API_KEY", "super-secret-gemini-key")),
+        )
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(gemini_resp["protocol"], 1);
+    assert_eq!(gemini_resp["ok"], true);
+    assert_eq!(gemini_resp["op"], "generate_image");
+    assert_eq!(gemini_resp["data"]["provider"], "gemini");
+    assert_eq!(gemini_resp["data"]["model"], "imagen-3.0-generate-002");
+    assert_eq!(gemini_resp["data"]["mime_type"], "image/png");
+    assert_eq!(gemini_resp["data"]["bytes"], png_bytes.len() as u64);
+    assert_eq!(gemini_resp["data"]["sha256"].as_str().unwrap().len(), 64);
+    assert!(gemini_resp["error"].is_null());
+    assert_eq!(std::fs::read(&out_file).unwrap(), png_bytes);
+
+    let fal_out = out_dir.join("fal_should_not_exist.png");
+    let fal_req = serde_json::json!({
+        "protocol": 1,
+        "op": "generate_image",
+        "provider": "fal-ai",
+        "base_url": format!("http://{addr}"),
+        "model": "fal-ai/flux/schnell",
+        "api_key_env": "FAL_KEY",
+        "prompt": "Rate limit test",
+        "aspect_ratio": "16:9",
+        "output_path": fal_out.to_string_lossy().replace('\\', "/"),
+    })
+    .to_string();
+
+    let fal_resp = tokio::task::spawn_blocking(move || {
+        run_fetcher_bin(&fal_req, Some(("FAL_KEY", "super-secret-fal-key")))
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(fal_resp["ok"], false);
+    assert_eq!(fal_resp["op"], "generate_image");
+    assert_eq!(fal_resp["error"]["code"], "RATE_LIMITED");
+    assert_eq!(fal_resp["error"]["http_status"], 429);
+    assert_eq!(fal_resp["error"]["retryable"], true);
+    assert!(!fal_out.exists());
+
+    let _ = std::fs::remove_dir_all(&out_dir);
+    server.await.unwrap();
+}
+
+#[test]
+fn binary_generate_image_rejects_inline_secrets_and_path_traversal() {
+    let secret_req = r#"{"protocol":1,"op":"generate_image","provider":"gemini","model":"imagen-3.0-generate-002","api_key":"AIza-inline-secret","prompt":"test","output_path":"C:/tmp/a.png"}"#;
+    let resp = run_fetcher_bin(secret_req, None);
+    assert_eq!(resp["protocol"], 1);
+    assert_eq!(resp["ok"], false);
+    assert_eq!(resp["op"], "generate_image");
+    assert_eq!(resp["error"]["code"], "INVALID_REQUEST");
+    assert!(!resp.to_string().contains("AIza-inline-secret"));
+
+    let traversal_req = r#"{"protocol":1,"op":"generate_image","provider":"openai","model":"dall-e-3","api_key_env":"OPENAI_API_KEY","prompt":"test","output_path":"C:/safe/../escape.png"}"#;
+    let resp2 = run_fetcher_bin(traversal_req, None);
+    assert_eq!(resp2["ok"], false);
+    assert_eq!(resp2["op"], "generate_image");
+    assert_eq!(resp2["error"]["code"], "INVALID_REQUEST");
+}
