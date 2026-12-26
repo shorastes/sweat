@@ -50,6 +50,18 @@ pub struct SyncRecord {
     pub synced_at: str
 }
 
+/// A cached MCP tool schema stored in `mcp_tools_cache`.
+@derive(std.Json, Eq, Show)
+pub struct CachedMcpTool {
+    pub server_id: str
+    pub tool_name: str
+    @std.Json(omit_empty)
+    pub description: str = ""
+    pub input_schema: str = "{}"
+    @std.Json(omit_empty)
+    pub updated_at: str = ""
+}
+
 priv fn json_opt_str(obj: view std.json.Value, key: str) -> Option<str> fails { CoreError } {
     let .Some(v) = obj.get_view(key) else { return .None }
     if v.is_null() {
@@ -297,6 +309,14 @@ CREATE TABLE IF NOT EXISTS sync_history (
     mcp_servers_synced INTEGER NOT NULL,
     files_written TEXT NOT NULL,
     synced_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mcp_tools_cache (
+    server_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    description TEXT NOT NULL,
+    input_schema TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (server_id, tool_name)
 );
 """
     let _ = db.exec(ddl) catch {
@@ -614,4 +634,153 @@ pub fn list_sync_history(db_path: str, limit: i64) -> Vec<SyncRecord> needs { st
         })
     }
     out
+}
+
+priv fn decode_row_to_cached_mcp_tool(rows: bsqlite.RowSet, i: u64) -> CachedMcpTool {
+    let schema = cell_str(rows, i, 3)
+    CachedMcpTool {
+        server_id: cell_str(rows, i, 0),
+        tool_name: cell_str(rows, i, 1),
+        description: cell_str(rows, i, 2),
+        input_schema: if schema.is_empty() { "{}" } else { schema },
+        updated_at: cell_str(rows, i, 4),
+    }
+}
+
+/// Atomically replaces all cached MCP tool schemas for `server_id` in `mcp_tools_cache`.
+pub fn replace_mcp_tools_for_server(
+    db_path: str,
+    server_id: str,
+    tools: Vec<CachedMcpTool>,
+    updated_at: str,
+) needs { std.sys.Fs } fails { CoreError } {
+    let db = open_db(db_path)?
+    defer bsqlite.Database.close(move db)
+    exec_schema(mut db)?
+
+    let _ = db.exec("BEGIN") catch {
+        e => {
+            fail .StoreError { message: "failed to begin mcp_tools_cache update transaction" }
+        }
+    }
+    let del_params: Vec<bsqlite.OwnedVal> = [db_text(server_id)]
+    let del_res = try db.exec_params(
+        "DELETE FROM mcp_tools_cache WHERE server_id = ?1",
+        del_params.view_of(),
+    )
+    if del_res is .Err(err) {
+        rollback_or_fail(mut db, "failed to clear mcp_tools_cache for '$server_id': $err")?
+    }
+
+    for tool in tools {
+        let schema_str = if tool.input_schema.trim().is_empty() { "{}" } else { tool.input_schema }
+        let ts = if !tool.updated_at.is_empty() { tool.updated_at } else { updated_at }
+        let params: Vec<bsqlite.OwnedVal> = [
+            db_text(server_id),
+            db_text(tool.tool_name),
+            db_text(tool.description),
+            db_text(schema_str),
+            db_text(ts),
+        ]
+        let ins_res = try db.exec_params(
+            "INSERT OR REPLACE INTO mcp_tools_cache (server_id, tool_name, description, input_schema, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params.view_of(),
+        )
+        if ins_res is .Err(err) {
+            rollback_or_fail(mut db, "failed to insert mcp tool '${tool.tool_name}': $err")?
+        }
+    }
+
+    let commit_res = try db.exec("COMMIT")
+    if commit_res is .Err(err) {
+        rollback_or_fail(mut db, "failed to commit mcp_tools_cache update: $err")?
+    }
+}
+
+/// Lists cached MCP tool schemas from `mcp_tools_cache` (all servers when `server_id` is empty).
+pub fn list_cached_mcp_tools(
+    db_path: str,
+    server_id: str = "",
+) -> Vec<CachedMcpTool> needs { std.sys.Fs } fails { CoreError } {
+    let db = open_db(db_path)?
+    defer bsqlite.Database.close(move db)
+    exec_schema(mut db)?
+
+    let rows = if server_id.trim().is_empty() {
+        let empty_params: Vec<bsqlite.OwnedVal> = []
+        db.query_params(
+            "SELECT server_id, tool_name, description, input_schema, updated_at FROM mcp_tools_cache ORDER BY server_id ASC, tool_name ASC",
+            empty_params.view_of(),
+        ) catch {
+            e => {
+                fail .StoreError { message: "failed to list mcp_tools_cache" }
+            }
+        }
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [db_text(server_id.trim())]
+        db.query_params(
+            "SELECT server_id, tool_name, description, input_schema, updated_at FROM mcp_tools_cache WHERE server_id = ?1 ORDER BY tool_name ASC",
+            params.view_of(),
+        ) catch {
+            e => {
+                fail .StoreError { message: "failed to list mcp_tools_cache for '$server_id'" }
+            }
+        }
+    }
+
+    let out: Vec<CachedMcpTool> = []
+    for i in 0..rows.len() {
+        out.push(decode_row_to_cached_mcp_tool(rows, i))
+    }
+    out
+}
+
+/// Looks up one cached MCP tool by exact `(server_id, tool_name)`.
+pub fn get_cached_mcp_tool(
+    db_path: str,
+    server_id: str,
+    tool_name: str,
+) -> Option<CachedMcpTool> needs { std.sys.Fs } fails { CoreError } {
+    let db = open_db(db_path)?
+    defer bsqlite.Database.close(move db)
+    exec_schema(mut db)?
+
+    let params: Vec<bsqlite.OwnedVal> = [db_text(server_id), db_text(tool_name)]
+    let rows = db.query_params(
+        "SELECT server_id, tool_name, description, input_schema, updated_at FROM mcp_tools_cache WHERE server_id = ?1 AND tool_name = ?2",
+        params.view_of(),
+    ) catch {
+        e => {
+            fail .StoreError { message: "failed to query mcp_tools_cache for '$server_id/$tool_name'" }
+        }
+    }
+    if rows.len() == 0 {
+        return .None
+    }
+    .Some(decode_row_to_cached_mcp_tool(rows, 0))
+}
+
+/// Searches cached MCP tools by case-insensitive substring across server_id, tool_name,
+/// qualified name (`server/tool`), and description.
+pub fn search_cached_mcp_tools(
+    db_path: str,
+    query: str,
+) -> Vec<CachedMcpTool> needs { std.sys.Fs } fails { CoreError } {
+    let all = list_cached_mcp_tools(db_path, "")?
+    let needle = to_ascii_lower(query.trim())
+    if needle.is_empty() {
+        return all
+    }
+    let matches: Vec<CachedMcpTool> = []
+    for tool in all {
+        let qualified = "${tool.server_id}/${tool.tool_name}"
+        let hit = to_ascii_lower(tool.server_id).contains(needle)
+            || to_ascii_lower(tool.tool_name).contains(needle)
+            || to_ascii_lower(qualified).contains(needle)
+            || to_ascii_lower(tool.description).contains(needle)
+        if hit {
+            matches.push(tool.clone())
+        }
+    }
+    matches
 }

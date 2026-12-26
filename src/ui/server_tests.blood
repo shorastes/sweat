@@ -43,6 +43,24 @@ priv struct UpdateResp {
 }
 
 @derive(std.Json)
+priv struct DetectResp {
+    pub ok: bool
+    pub data: DetectData
+}
+
+@derive(std.Json)
+priv struct ImportApiResp {
+    pub ok: bool
+    pub data: ImportApiData
+}
+
+@derive(std.Json)
+priv struct SyncGlobalApiResp {
+    pub ok: bool
+    pub data: SyncGlobalApiData
+}
+
+@derive(std.Json)
 priv struct ErrorDetail {
     pub code: str
     pub message: str
@@ -489,6 +507,132 @@ test "ui api status items content toggle search update sync and errors" {
             let err_400 = std.json.decode<ErrorResp>(response_body_text(r_bad_sync)?)?
             assert !err_400.ok
             assert err_400.error.code == "INVALID_TARGET"
+        }
+    }
+}
+
+test "ui api detect import and sync global endpoints" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-ui-detect-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let user_home = std.path.join(root, "user")
+        let sweat_home = std.path.join(user_home, ".sweat")
+        let proj_dir = std.path.join(root, "proj")
+        let ui_dir = std.path.join(root, "ui")
+        std.sys.Fs.make_dir_all(sweat_home)?
+        std.sys.Fs.make_dir_all(proj_dir)?
+        std.sys.Fs.make_dir_all(ui_dir)?
+        std.sys.write_text(std.path.join(ui_dir, "index.html"), "<html></html>")?
+
+        let manifest_path = std.path.join(proj_dir, "sweat.yaml")
+        sweat.core.write_manifest_file(manifest_path, sweat.core.default_manifest())?
+
+        // Create OpenCode project config with 1 skill, 1 MCP server, and AGENTS.md
+        let oc_skill = std.path.join(proj_dir, ".opencode/skills/my-skill")
+        std.sys.Fs.make_dir_all(oc_skill)?
+        std.sys.write_text(std.path.join(oc_skill, "SKILL.md"), "# My Skill\n")?
+        std.sys.write_text(std.path.join(proj_dir, "AGENTS.md"), "# Project Rules\n")?
+        std.sys.write_text(
+            std.path.join(proj_dir, "opencode.json"),
+            "{\"mcp\":{\"fs\":{\"type\":\"local\",\"command\":[\"npx\",\"-y\",\"fs-mcp\"],\"enabled\":true}}}\n",
+        )?
+
+        // Create Claude global marker under user_home so it is detected in global scope
+        std.sys.Fs.make_dir_all(std.path.join(user_home, ".claude"))?
+
+        let cfg = UiConfig {
+            opts: sweat.core.GlobalOpts {
+                manifest_path,
+                home_dir: sweat_home,
+                fetcher_path: "",
+            },
+            ui_dir,
+        }
+
+        provide { SweatUiApp(cfg) } {
+            // 1. GET /api/detect
+            let r_det = http.call(.Get, "/api/detect")
+            assert r_det.status == 200u16
+            let det = std.json.decode<DetectResp>(response_body_text(r_det)?)?
+            assert det.ok
+            assert det.data.total_targets == 12u64
+            assert det.data.detected_count >= 2u64
+
+            let saw_oc = false
+            let saw_claude = false
+            for a in det.data.agents {
+                if a.target == "opencode" {
+                    assert a.name == "OpenCode"
+                    assert a.detected
+                    assert a.scope == "project"
+                    assert a.skills_count == 1u64
+                    assert a.mcps_count == 1u64
+                    assert a.instructions_found
+                    assert !a.paths.is_empty()
+                    saw_oc = true
+                }
+                if a.target == "claude" {
+                    assert a.name == "Claude Code"
+                    assert a.detected
+                    assert a.scope == "global"
+                    saw_claude = true
+                }
+            }
+            assert saw_oc
+            assert saw_claude
+
+            // 2. POST /api/import
+            let r_imp = http.call(
+                .Post,
+                "/api/import",
+                "Content-Type: application/json",
+                "{\"target\":\"opencode\"}",
+            )
+            assert r_imp.status == 200u16
+            let imp = std.json.decode<ImportApiResp>(response_body_text(r_imp)?)?
+            assert imp.ok
+            assert imp.data.source_target == "opencode"
+            assert imp.data.skills_imported == 1u64
+            assert imp.data.mcps_imported == 1u64
+            assert imp.data.synced_targets.len() >= 2u64
+            assert !imp.data.files_written.is_empty()
+
+            // Invalid target returns 400 INVALID_TARGET
+            let r_bad_imp = http.call(
+                .Post,
+                "/api/import",
+                "Content-Type: application/json",
+                "{\"target\":\"not-an-agent\"}",
+            )
+            assert r_bad_imp.status == 400u16
+            let err_imp = std.json.decode<ErrorResp>(response_body_text(r_bad_imp)?)?
+            assert !err_imp.ok
+            assert err_imp.error.code == "INVALID_TARGET"
+
+            // 3. POST /api/sync/global
+            let r_sg = http.call(
+                .Post,
+                "/api/sync/global",
+                "Content-Type: application/json",
+                "{}",
+            )
+            assert r_sg.status == 200u16
+            let sg = std.json.decode<SyncGlobalApiResp>(response_body_text(r_sg)?)?
+            assert sg.ok
+            assert sg.data.synced_count >= 2u64
+            assert sg.data.results.len() == sg.data.synced_count
+            let saw_claude_sync = false
+            for res in sg.data.results {
+                if res.target == "claude" {
+                    assert res.skills_synced == 1u64
+                    assert res.mcp_servers_synced == 1u64
+                    assert !res.files_written.is_empty()
+                    saw_claude_sync = true
+                }
+            }
+            assert saw_claude_sync
         }
     }
 }

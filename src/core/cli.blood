@@ -27,6 +27,28 @@ pub enum Command {
     Detect
     Sync { target: str }
     SyncGlobal { target: str }
+    McpSearch {
+        query: str
+        refresh: bool
+        global_scope: bool
+    }
+    McpInspect {
+        spec: str
+        refresh: bool
+        global_scope: bool
+    }
+    McpCall {
+        spec: str
+        args_json: str
+        global_scope: bool
+    }
+    Serve {
+        http_mode: bool
+        port: u16
+        host: str
+        backend: str
+        global_scope: bool
+    }
     Harness { command: str }
     Ui {
         port: u16
@@ -164,6 +186,10 @@ COMMANDS:
   sync --global [target]     Sync ~/.sweat/global.yaml to all detected agents (or one target)
                              Targets: opencode, codex, claude, antigravity, hermes, cursor,
                              grok, zcode, windsurf, copilot, gemini, cline
+  mcp search [query]         Search tools across enabled MCP servers (use --refresh to re-probe)
+  mcp inspect <server>/<tool> Inspect full description and JSON inputSchema of an MCP tool
+  mcp call <server>/<tool>   Invoke an upstream MCP tool (pass JSON object via --args '<json>')
+  serve [SERVE_OPTIONS]      Start the local multiplexed MCP gateway (stdio default, or --http :3334)
   ui [UI_OPTIONS]            Launch the local Sweat Hub dark-mode Web UI (default :3333)
   harness <command>          Sweat Harness entry point (v0.4 commands)
   help                       Show this help message
@@ -175,9 +201,13 @@ OPTIONS:
   --json                     Emit machine-readable JSON output on every command
   --yes, -y                  Non-interactive mode: accept defaults without prompting
   --no-tty                   Non-interactive mode: disable terminal prompts/ANSI output
-  --global                   Select Sweat Global scope (used with 'sync')
-  --port <port>              Port for 'sweat ui' (default: 3333)
-  --host <addr>              Bind address for 'sweat ui' (default: 127.0.0.1)
+  --global                   Select Sweat Global scope (used with 'sync', 'mcp', 'serve')
+  --refresh                  Force fresh upstream MCP discovery (used with 'mcp search|inspect')
+  --args <json>              JSON arguments object for 'mcp call' (default: '{}')
+  --http                     Expose 'sweat serve' over HTTP (POST /mcp, GET /health)
+  --backend <native|mcpfs>   MCP gateway backend for 'sweat serve' (default: native)
+  --port <port>              Port for 'sweat ui' (default: 3333) or 'sweat serve --http' (default: 3334)
+  --host <addr>              Bind address for 'sweat ui' or 'sweat serve --http' (default: 127.0.0.1)
   --ui-dir <dir>             Static UI assets directory for 'sweat ui' (default: auto)
   --no-open                  Do not attempt to auto-open a browser for 'sweat ui'
   -h, --help                 Show help information
@@ -197,10 +227,18 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
     let home_dir = ""
     let fetcher_path = ""
     let ui_port: u16 = 3333u16
+    let port_explicit = false
     let ui_host = "127.0.0.1"
+    let host_explicit = false
     let ui_dir = ""
     let ui_no_open = false
-    let saw_ui_flag = false
+    let saw_ui_only_flag = false
+    let serve_http = false
+    let serve_backend = "native"
+    let saw_serve_only_flag = false
+    let mcp_refresh = false
+    let mcp_args = "{}"
+    let saw_mcp_args = false
     let json_mode = false
     let yes_mode = false
     let no_tty_mode = false
@@ -283,7 +321,7 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
                 fail .InvalidArgs { message: "invalid --port '$raw_port' (expected 1-65535)" }
             }
             ui_port = parsed_port.to_u16()
-            saw_ui_flag = true
+            port_explicit = true
             i += 2
             continue
         }
@@ -295,7 +333,7 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
             if ui_host.is_empty() {
                 fail .InvalidArgs { message: "--host cannot be empty" }
             }
-            saw_ui_flag = true
+            host_explicit = true
             i += 2
             continue
         }
@@ -304,14 +342,46 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
                 fail .InvalidArgs { message: "--ui-dir requires a directory path" }
             }
             ui_dir = args[i + 1].trim()
-            saw_ui_flag = true
+            saw_ui_only_flag = true
             i += 2
             continue
         }
         if arg == "--no-open" {
             ui_no_open = true
-            saw_ui_flag = true
+            saw_ui_only_flag = true
             i += 1
+            continue
+        }
+        if arg == "--http" {
+            serve_http = true
+            saw_serve_only_flag = true
+            i += 1
+            continue
+        }
+        if arg == "--backend" {
+            if i + 1 >= args.len() {
+                fail .InvalidArgs { message: "--backend requires 'native' or 'mcpfs'" }
+            }
+            serve_backend = to_ascii_lower(args[i + 1].trim())
+            if serve_backend != "native" && serve_backend != "mcpfs" {
+                fail .InvalidArgs { message: "unsupported --backend '${args[i + 1]}' (expected 'native' or 'mcpfs')" }
+            }
+            saw_serve_only_flag = true
+            i += 2
+            continue
+        }
+        if arg == "--refresh" {
+            mcp_refresh = true
+            i += 1
+            continue
+        }
+        if arg == "--args" {
+            if i + 1 >= args.len() {
+                fail .InvalidArgs { message: "--args requires a JSON object string" }
+            }
+            mcp_args = args[i + 1].clone()
+            saw_mcp_args = true
+            i += 2
             continue
         }
         if arg.starts_with("-") {
@@ -342,9 +412,16 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
         }
         positionals = positionals.slice(1, positionals.len())
     }
+    let saw_net_flag = port_explicit || host_explicit
     if positionals.is_empty() {
-        if saw_ui_flag {
-            fail .InvalidArgs { message: "UI options (--port/--host/--ui-dir/--no-open) require the 'ui' subcommand" }
+        if saw_ui_only_flag || saw_net_flag {
+            fail .InvalidArgs { message: "UI/server options (--port/--host/--ui-dir/--no-open) require 'ui' or 'serve'" }
+        }
+        if saw_serve_only_flag {
+            fail .InvalidArgs { message: "gateway options (--http/--backend) require the 'serve' subcommand" }
+        }
+        if mcp_refresh || saw_mcp_args {
+            fail .InvalidArgs { message: "MCP options (--refresh/--args) require the 'mcp' subcommand" }
         }
         return ParsedCli { opts, cmd: .Help }
     }
@@ -353,6 +430,9 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
     if sub == "ui" {
         if positionals.len() > 1 {
             fail .InvalidArgs { message: "'sweat ui' takes no positional arguments" }
+        }
+        if saw_serve_only_flag || mcp_refresh || saw_mcp_args || global_flag {
+            fail .InvalidArgs { message: "'sweat ui' does not accept --http/--backend/--refresh/--args/--global" }
         }
         return ParsedCli {
             opts,
@@ -364,8 +444,90 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
             },
         }
     }
-    if saw_ui_flag {
-        fail .InvalidArgs { message: "UI options (--port/--host/--ui-dir/--no-open) are only valid with 'sweat ui'" }
+    if sub == "serve" {
+        if positionals.len() > 1 {
+            fail .InvalidArgs { message: "'sweat serve' takes no positional arguments" }
+        }
+        if saw_ui_only_flag || mcp_refresh || saw_mcp_args {
+            fail .InvalidArgs { message: "'sweat serve' does not accept --ui-dir/--no-open/--refresh/--args" }
+        }
+        let serve_port = if port_explicit { ui_port } else { sweat.mcp.DEFAULT_SERVE_PORT }
+        return ParsedCli {
+            opts,
+            cmd: .Serve {
+                http_mode: serve_http,
+                port: serve_port,
+                host: ui_host,
+                backend: serve_backend,
+                global_scope: global_flag,
+            },
+        }
+    }
+    if saw_ui_only_flag || saw_net_flag {
+        fail .InvalidArgs { message: "UI/server options (--port/--host/--ui-dir/--no-open) are only valid with 'sweat ui' or 'sweat serve'" }
+    }
+    if saw_serve_only_flag {
+        fail .InvalidArgs { message: "gateway options (--http/--backend) are only valid with 'sweat serve'" }
+    }
+    if sub == "mcp" {
+        if positionals.len() < 2 {
+            fail .InvalidArgs { message: "usage: sweat mcp <search|inspect|call> [args]" }
+        }
+        let mcp_sub = positionals[1].clone()
+        if mcp_sub == "search" {
+            if saw_mcp_args {
+                fail .InvalidArgs { message: "'--args' is only valid with 'sweat mcp call'" }
+            }
+            let query = if positionals.len() >= 3 {
+                std.text.join(positionals.slice(2, positionals.len()), " ")
+            } else {
+                ""
+            }
+            return ParsedCli {
+                opts,
+                cmd: .McpSearch {
+                    query,
+                    refresh: mcp_refresh,
+                    global_scope: global_flag,
+                },
+            }
+        }
+        if mcp_sub == "inspect" {
+            if saw_mcp_args {
+                fail .InvalidArgs { message: "'--args' is only valid with 'sweat mcp call'" }
+            }
+            if positionals.len() != 3 {
+                fail .InvalidArgs { message: "usage: sweat mcp inspect <server>/<tool> [--refresh]" }
+            }
+            return ParsedCli {
+                opts,
+                cmd: .McpInspect {
+                    spec: positionals[2].clone(),
+                    refresh: mcp_refresh,
+                    global_scope: global_flag,
+                },
+            }
+        }
+        if mcp_sub == "call" {
+            if mcp_refresh {
+                fail .InvalidArgs { message: "'--refresh' is only valid with 'sweat mcp search' or 'sweat mcp inspect'" }
+            }
+            if positionals.len() != 3 {
+                fail .InvalidArgs { message: "usage: sweat mcp call <server>/<tool> [--args '<json>']" }
+            }
+            return ParsedCli {
+                opts,
+                cmd: .McpCall {
+                    spec: positionals[2].clone(),
+                    args_json: mcp_args,
+                    global_scope: global_flag,
+                },
+            }
+        }
+        fail .InvalidArgs { message: "unknown 'mcp' subcommand '$mcp_sub' (expected: search, inspect, call)" }
+    }
+    if mcp_refresh || saw_mcp_args {
+        fail .InvalidArgs { message: "MCP options (--refresh/--args) are only valid with 'sweat mcp'" }
     }
     if sub == "help" {
         return ParsedCli { opts, cmd: .Help }
@@ -410,7 +572,7 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
         return ParsedCli { opts, cmd: .Sync { target } }
     }
     if global_flag {
-        fail .InvalidArgs { message: "'--global' is only valid with 'sweat sync'" }
+        fail .InvalidArgs { message: "'--global' is only valid with 'sweat sync', 'sweat mcp', or 'sweat serve'" }
     }
     if sub == "init" {
         if positionals.len() > 1 {
@@ -1179,6 +1341,91 @@ priv fn cmd_import(opts: GlobalOpts, agent: str) needs { std.sys.Fs, std.sys.Env
     }
 }
 
+priv fn cmd_mcp_search(
+    opts: GlobalOpts,
+    query: str,
+    refresh: bool,
+    global_scope: bool,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { CoreError } {
+    let out = sweat.mcp.search_mcp_tools(
+        opts,
+        sweat.mcp.McpSearchQuery {
+            query: query.clone(),
+            refresh,
+            global_scope,
+        },
+    )?
+    if opts.json {
+        write_json_envelope("mcp search", std.json.encode(out))?
+        return
+    }
+    for warn in out.warnings {
+        std.sys.Stdio.eprintln("warning: $warn")
+    }
+    if out.tools.is_empty() {
+        if query.trim().is_empty() {
+            write_stdout("No MCP tools discovered across enabled servers.\n")?
+        } else {
+            write_stdout("No MCP tools found matching '$query'.\n")?
+        }
+        return
+    }
+    write_stdout("Found ${out.count} MCP tool(s):\n")?
+    for t in out.tools {
+        if t.description.is_empty() {
+            write_stdout("  ${t.qualified_name}\n")?
+        } else {
+            write_stdout("  ${t.qualified_name} — ${t.description}\n")?
+        }
+    }
+}
+
+priv fn cmd_mcp_inspect(
+    opts: GlobalOpts,
+    spec: str,
+    refresh: bool,
+    global_scope: bool,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { CoreError } {
+    let info = sweat.mcp.inspect_mcp_tool(
+        opts,
+        sweat.mcp.McpInspectQuery {
+            spec: spec.clone(),
+            refresh,
+            global_scope,
+        },
+    )?
+    if opts.json {
+        write_json_envelope("mcp inspect", std.json.encode(info))?
+        return
+    }
+    write_stdout("Tool: ${info.qualified_name}\n")?
+    if !info.description.is_empty() {
+        write_stdout("Description: ${info.description}\n")?
+    }
+    let pretty = std.json.format_pretty(info.input_schema) catch {
+        std.json.Bad { .. } => info.input_schema.clone()
+    }
+    write_stdout("inputSchema:\n$pretty\n")?
+}
+
+priv fn cmd_mcp_call(
+    opts: GlobalOpts,
+    spec: str,
+    args_json: str,
+    global_scope: bool,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { CoreError } {
+    let res = sweat.mcp.call_mcp_tool(opts, global_scope, spec, args_json)?
+    if opts.json {
+        write_json_envelope("mcp call", std.json.encode(res))?
+        return
+    }
+    if res.text.ends_with("\n") {
+        write_stdout(res.text)?
+    } else {
+        write_stdout("${res.text}\n")?
+    }
+}
+
 priv fn cmd_harness(opts: GlobalOpts, command: str) needs { std.sys.Stdio } fails { CoreError } {
     if command == "help" || command == "" || command == "--help" || command == "-h" {
         let message = "Sweat Harness commands (run, swarm, probe, proxy, telemetry) are planned for v0.4."
@@ -1201,7 +1448,7 @@ priv fn cmd_harness(opts: GlobalOpts, command: str) needs { std.sys.Stdio } fail
     }
 }
 
-priv fn dispatch(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals } fails { CoreError } {
+priv fn dispatch(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { CoreError } {
     let parsed = parse_cli(args)?
     let opts = parsed.opts
     match parsed.cmd {
@@ -1233,6 +1480,21 @@ priv fn dispatch(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Proces
         .Detect => cmd_detect(opts)?,
         .Sync { target } => cmd_sync(opts, target)?,
         .SyncGlobal { target } => cmd_sync_global(opts, target)?,
+        .McpSearch { query, refresh, global_scope } => cmd_mcp_search(opts, query, refresh, global_scope)?,
+        .McpInspect { spec, refresh, global_scope } => cmd_mcp_inspect(opts, spec, refresh, global_scope)?,
+        .McpCall { spec, args_json, global_scope } => cmd_mcp_call(opts, spec, args_json, global_scope)?,
+        .Serve { http_mode, port, host, backend, global_scope } => {
+            sweat.mcp.run_serve(
+                opts,
+                sweat.mcp.ServeOpts {
+                    http_mode,
+                    port,
+                    host,
+                    backend,
+                    global_scope,
+                },
+            )?
+        },
         .Harness { command } => cmd_harness(opts, command)?,
         .Ui { port, host, ui_dir, no_open } => {
             sweat.ui.serve_ui(
@@ -1259,7 +1521,7 @@ priv fn args_have_json(args: Vec<str>) -> bool {
 
 /// Top-level CLI runner returning standardized exit codes:
 /// 0 = success, 1 = configuration/generic error, 2 = rate limit reached.
-pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals } {
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
     let json_mode = args_have_json(args)
     let res = try dispatch(args)
     match res {

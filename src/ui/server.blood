@@ -9,6 +9,9 @@ priv const ROUTE_API_SEARCH: u32 = 6u32
 priv const ROUTE_API_ADD: u32 = 7u32
 priv const ROUTE_API_SYNC: u32 = 8u32
 priv const ROUTE_API_UPDATE: u32 = 9u32
+priv const ROUTE_API_DETECT: u32 = 10u32
+priv const ROUTE_API_IMPORT: u32 = 11u32
+priv const ROUTE_API_SYNC_GLOBAL: u32 = 12u32
 priv const ROUTE_STATIC: u32 = 100u32
 
 /// CLI options for `sweat ui`.
@@ -135,6 +138,53 @@ pub struct UpdateData {
     pub indexed_count: u64
 }
 
+/// Single detected agent item returned by `GET /api/detect`.
+@derive(std.Json, Eq, Show)
+pub struct DetectedAgentItem {
+    pub target: str
+    pub name: str
+    pub detected: bool
+    pub scope: str
+    pub skills_count: u64
+    pub mcps_count: u64
+    pub instructions_found: bool
+    pub paths: Vec<str>
+}
+
+/// Payload returned by `GET /api/detect`.
+@derive(std.Json, Eq, Show)
+pub struct DetectData {
+    pub detected_count: u64
+    pub total_targets: u64
+    pub agents: Vec<DetectedAgentItem>
+}
+
+/// Payload returned by `POST /api/import`.
+@derive(std.Json, Eq, Show)
+pub struct ImportApiData {
+    pub source_target: str
+    pub skills_imported: u64
+    pub mcps_imported: u64
+    pub synced_targets: Vec<str>
+    pub files_written: Vec<str>
+}
+
+/// Per-target result returned inside `POST /api/sync/global`.
+@derive(std.Json, Eq, Show)
+pub struct SyncGlobalTargetResult {
+    pub target: str
+    pub files_written: Vec<str>
+    pub skills_synced: u64
+    pub mcp_servers_synced: u64
+}
+
+/// Payload returned by `POST /api/sync/global`.
+@derive(std.Json, Eq, Show)
+pub struct SyncGlobalApiData {
+    pub synced_count: u64
+    pub results: Vec<SyncGlobalTargetResult>
+}
+
 @derive(std.Json)
 priv struct ApiErrorBody {
     pub code: str
@@ -167,6 +217,16 @@ priv struct SyncRequest {
 @derive(std.Json)
 priv struct UpdateRequest {
     pub url: str = ""
+}
+
+@derive(std.Json)
+priv struct ImportRequest {
+    pub target: str
+}
+
+@derive(std.Json)
+priv struct SyncGlobalRequest {
+    pub target: str = ""
 }
 
 priv struct ResolvedFile {
@@ -1037,6 +1097,219 @@ priv fn handle_update(cfg: UiConfig, req: http.Request) -> http.Response needs {
     })
 }
 
+priv fn target_display_name(target: str) -> str {
+    if target == "opencode" { return "OpenCode" }
+    if target == "codex" { return "OpenAI Codex" }
+    if target == "claude" { return "Claude Code" }
+    if target == "antigravity" { return "Antigravity" }
+    if target == "hermes" { return "Hermes Agent" }
+    if target == "cursor" { return "Cursor" }
+    if target == "grok" { return "Grok CLI" }
+    if target == "zcode" { return "ZCode" }
+    if target == "windsurf" { return "Windsurf" }
+    if target == "copilot" { return "GitHub Copilot" }
+    if target == "gemini" { return "Gemini CLI" }
+    if target == "cline" { return "Cline" }
+    target.clone()
+}
+
+priv fn push_unique_str(mut items: Vec<str>, val: str) {
+    for existing in items {
+        if existing == val {
+            return
+        }
+    }
+    items.push(val.clone())
+}
+
+priv fn has_str(items: Vec<str>, needle: str) -> bool {
+    for it in items {
+        if it == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn handle_detect(cfg: UiConfig) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let home = sweat.core.resolve_home_dir(cfg.opts) catch {
+        err => return core_error_response(err)
+    }
+    let project_dir = sweat.core.project_dir_for_manifest(cfg.opts.manifest_path)
+    let global_root = sweat.core.global_sync_root(home)
+    let detected_list = sweat.core.detect_agents(home, project_dir)
+
+    let agents: Vec<DetectedAgentItem> = []
+    let detected_count: u64 = 0u64
+
+    for a in detected_list {
+        let has_proj = has_str(a.roots, "project")
+        let has_glob = has_str(a.roots, "global")
+        let scope = if has_proj && has_glob {
+            "both"
+        } else if has_proj {
+            "project"
+        } else if has_glob {
+            "global"
+        } else {
+            "none"
+        }
+
+        let layout = sweat.adapters.target_layout(a.target)
+        let markers = sweat.adapters.target_detect_markers(a.target)
+        let paths: Vec<str> = []
+        let instructions_found = false
+
+        let active_roots: Vec<str> = []
+        if has_proj && !project_dir.is_empty() {
+            push_unique_str(mut active_roots, project_dir)
+        }
+        if has_glob && !global_root.is_empty() {
+            push_unique_str(mut active_roots, global_root)
+        }
+
+        for root in active_roots {
+            for marker in markers {
+                let mp = std.path.join(root, marker)
+                if sweat.core.fs_exists(mp) {
+                    push_unique_str(mut paths, mp)
+                }
+            }
+            if !layout.skills_dir.is_empty() {
+                let sp = std.path.join(root, layout.skills_dir)
+                if is_dir(sp) {
+                    push_unique_str(mut paths, sp)
+                }
+            }
+            if !layout.mcp_path.is_empty() {
+                let mcp_p = std.path.join(root, layout.mcp_path)
+                if sweat.core.fs_exists(mcp_p) {
+                    push_unique_str(mut paths, mcp_p)
+                }
+            }
+            if !layout.instructions_file.is_empty() {
+                let ip = std.path.join(root, layout.instructions_file)
+                if sweat.core.fs_exists(ip) {
+                    instructions_found = true
+                    push_unique_str(mut paths, ip)
+                }
+            }
+        }
+
+        if a.detected {
+            detected_count += 1u64
+        }
+        agents.push(DetectedAgentItem {
+            target: a.target.clone(),
+            name: target_display_name(a.target),
+            detected: a.detected,
+            scope,
+            skills_count: a.skills_count,
+            mcps_count: a.mcp_count,
+            instructions_found,
+            paths,
+        })
+    }
+
+    let total_targets = agents.len()
+    ok_response(DetectData {
+        detected_count,
+        total_targets,
+        agents,
+    })
+}
+
+priv fn handle_import(cfg: UiConfig, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let body_str = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return err_response(400u16, "INVALID_UTF8", "request body must be valid UTF-8")
+    }
+    let payload = std.json.decode<ImportRequest>(body_str) catch {
+        std.json.Bad { .. } => {
+            return err_response(400u16, "INVALID_JSON", "expected JSON body {\"target\": \"<agent>\"}")
+        }
+    }
+    let canonical = sweat.adapters.canonical_target(payload.target)
+    if canonical.is_empty() {
+        return err_response(
+            400u16,
+            "INVALID_TARGET",
+            "unsupported import target '${payload.target}' (expected one of: ${sweat.adapters.SUPPORTED_TARGETS_LIST})",
+        )
+    }
+
+    let home = sweat.core.resolve_home_dir(cfg.opts) catch {
+        err => return core_error_response(err)
+    }
+    let project_dir = sweat.core.project_dir_for_manifest(cfg.opts.manifest_path)
+    let res = sweat.core.import_agent(home, project_dir, canonical) catch {
+        err => return core_error_response(err)
+    }
+
+    let files_written: Vec<str> = []
+    for summary in res.sync_summaries {
+        for f in summary.files_written {
+            push_unique_str(mut files_written, f)
+        }
+    }
+
+    ok_response(ImportApiData {
+        source_target: res.target,
+        skills_imported: res.imported_skills.len(),
+        mcps_imported: res.imported_mcp_servers.len(),
+        synced_targets: res.synced_targets,
+        files_written,
+    })
+}
+
+priv fn handle_sync_global(cfg: UiConfig, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let body_str = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return err_response(400u16, "INVALID_UTF8", "request body must be valid UTF-8")
+    }
+    let only_target = ""
+    if !body_str.trim().is_empty() {
+        let payload = std.json.decode<SyncGlobalRequest>(body_str) catch {
+            std.json.Bad { .. } => {
+                return err_response(400u16, "INVALID_JSON", "expected JSON object for /api/sync/global")
+            }
+        }
+        let raw_t = payload.target.trim()
+        if !raw_t.is_empty() {
+            let canon = sweat.adapters.canonical_target(raw_t)
+            if canon.is_empty() {
+                return err_response(
+                    400u16,
+                    "INVALID_TARGET",
+                    "unsupported sync target '$raw_t' (expected one of: ${sweat.adapters.SUPPORTED_TARGETS_LIST})",
+                )
+            }
+            only_target = canon
+        }
+    }
+
+    let home = sweat.core.resolve_home_dir(cfg.opts) catch {
+        err => return core_error_response(err)
+    }
+    let project_dir = sweat.core.project_dir_for_manifest(cfg.opts.manifest_path)
+    let summaries = sweat.core.sync_global_from(home, project_dir, only_target) catch {
+        err => return core_error_response(err)
+    }
+
+    let results: Vec<SyncGlobalTargetResult> = []
+    for s in summaries {
+        results.push(SyncGlobalTargetResult {
+            target: s.target,
+            files_written: s.files_written,
+            skills_synced: s.skills_synced,
+            mcp_servers_synced: s.mcp_servers_synced,
+        })
+    }
+
+    ok_response(SyncGlobalApiData {
+        synced_count: results.len(),
+        results,
+    })
+}
+
 priv fn serve_static_asset(ui_dir: str, rel_raw: str) -> http.Response needs { std.sys.Fs } {
     if rel_raw == "api" || rel_raw.starts_with("api/") {
         return err_response(404u16, "NOT_FOUND", "API endpoint '/$rel_raw' not found")
@@ -1089,7 +1362,10 @@ pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/api/search", ROUTE_API_SEARCH)?
     b.add(.Post, "/api/add", ROUTE_API_ADD)?
     b.add(.Post, "/api/sync", ROUTE_API_SYNC)?
+    b.add(.Post, "/api/sync/global", ROUTE_API_SYNC_GLOBAL)?
     b.add(.Post, "/api/update", ROUTE_API_UPDATE)?
+    b.add(.Get, "/api/detect", ROUTE_API_DETECT)?
+    b.add(.Post, "/api/import", ROUTE_API_IMPORT)?
     b.add(.Get, "/*path", ROUTE_STATIC)?
 }
 
@@ -1110,7 +1386,10 @@ pub fn handle_request(
         ROUTE_API_SEARCH => handle_search(cfg, req),
         ROUTE_API_ADD => handle_add(cfg, req),
         ROUTE_API_SYNC => handle_sync(cfg, req),
+        ROUTE_API_SYNC_GLOBAL => handle_sync_global(cfg, req),
         ROUTE_API_UPDATE => handle_update(cfg, req),
+        ROUTE_API_DETECT => handle_detect(cfg),
+        ROUTE_API_IMPORT => handle_import(cfg, req),
         ROUTE_STATIC => {
             let rel = req.param(0u64) ?? ""
             serve_static_asset(cfg.ui_dir, rel)

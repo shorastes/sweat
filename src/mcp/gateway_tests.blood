@@ -1,0 +1,572 @@
+namespace sweat.mcp
+
+priv fn response_body_text(resp: http.Response) -> str fails { std.Malformed } {
+    match resp.body {
+        .Text(s) => s.clone(),
+        .Bytes(v) => std.text.from_utf8_slice(v.view_of())?,
+        _ => "",
+    }
+}
+
+priv fn write_mock_mcp_script(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let script_path = std.path.join(dir, "mock_mcp.py")
+    let script = """
+import json
+import os
+import sys
+
+# Emit a non-JSON startup line to prove the client skips stray output cleanly.
+print("mock-mcp-starting", flush=True)
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method", "")
+    req_id = msg.get("id")
+    if req_id is None or method.startswith("notifications/"):
+        continue
+    if method == "initialize":
+        # Also send a notification before the response to test filtering.
+        print(json.dumps({"jsonrpc": "2.0", "method": "notifications/tools/list_changed", "params": {}}), flush=True)
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "mock-py-mcp", "version": "1.0.0"},
+            },
+        }
+        print(json.dumps(resp), flush=True)
+    elif method == "tools/list":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "tools": [
+                    {
+                        "name": "echo",
+                        "description": "Echoes message and injected env value",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {"message": {"type": "string"}},
+                            "required": ["message"],
+                        },
+                    },
+                    {
+                        "name": "add",
+                        "description": "Adds two numbers",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "a": {"type": "number"},
+                                "b": {"type": "number"},
+                            },
+                            "required": ["a", "b"],
+                        },
+                    },
+                ]
+            },
+        }
+        print(json.dumps(resp), flush=True)
+    elif method == "tools/call":
+        params = msg.get("params", {})
+        name = params.get("name", "")
+        args = params.get("arguments", {})
+        if name == "echo":
+            secret = os.environ.get("MOCK_TOKEN", "missing")
+            text = f"echo:{args.get('message', '')}|token={secret}"
+            resp = {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": text}],
+                    "isError": False,
+                },
+            }
+        elif name == "add":
+            total = args.get("a", 0) + args.get("b", 0)
+            resp = {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": str(total)}],
+                    "isError": False,
+                },
+            }
+        else:
+            resp = {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": f"unknown tool {name}"},
+            }
+        print(json.dumps(resp), flush=True)
+"""
+    std.sys.write_text(script_path, script)?
+    script_path
+}
+
+test "mcp jsonrpc 2.0 encoding decoding and sse extraction" {
+    let req = encode_jsonrpc_request(1u64, "tools/list", "{}")
+    assert req == "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}"
+
+    let parsed_req = parse_jsonrpc_request(req)?
+    assert parsed_req.has_id
+    assert parsed_req.id_raw == "1"
+    assert parsed_req.method == "tools/list"
+    assert parsed_req.params_raw == "{}"
+
+    let str_id_req = parse_jsonrpc_request("{\"jsonrpc\":\"2.0\",\"id\":\"req-42\",\"method\":\"ping\",\"params\":{}}")?
+    assert str_id_req.has_id
+    assert str_id_req.id_raw == "\"req-42\""
+    assert str_id_req.method == "ping"
+
+    let notif = encode_jsonrpc_notification("notifications/initialized", "{}")
+    let parsed_notif = parse_jsonrpc_request(notif)?
+    assert !parsed_notif.has_id
+    assert parsed_notif.method == "notifications/initialized"
+
+    let ok_line = encode_jsonrpc_result("1", "{\"tools\":[]}")
+    let .Some(ok_resp) = parse_jsonrpc_response(ok_line) else { assert false }
+    assert ok_resp.id_raw == "1"
+    assert !ok_resp.is_error
+    assert ok_resp.result_raw == "{\"tools\":[]}"
+
+    let err_line = encode_jsonrpc_error("\"req-9\"", -32601, "method not found")
+    let .Some(err_resp) = parse_jsonrpc_response(err_line) else { assert false }
+    assert err_resp.id_raw == "\"req-9\""
+    assert err_resp.is_error
+    assert err_resp.error_code == -32601
+    assert err_resp.error_message == "method not found"
+
+    // Non-JSON lines and notifications must be cleanly ignored by parse_jsonrpc_response.
+    assert parse_jsonrpc_response("debug: server started") is .None
+    assert parse_jsonrpc_response("") is .None
+    assert parse_jsonrpc_response("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/log\",\"params\":{}}") is .None
+
+    // SSE extraction
+    let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}\n\n"
+    let extracted = extract_http_jsonrpc_body(sse, "text/event-stream")
+    assert extracted == "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}"
+}
+
+test "mcp sqlite tool schema cache round-trip and search" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-mcp-cache-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let db_path = std.path.join(tmp.path(), "index.db")
+        sweat.core.init_store(db_path)?
+
+        let tools: Vec<sweat.core.CachedMcpTool> = [
+            sweat.core.CachedMcpTool {
+                server_id: "fs",
+                tool_name: "read_file",
+                description: "Read UTF-8 file contents",
+                input_schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}",
+                updated_at: "2026-12-26T00:00:00Z",
+            },
+            sweat.core.CachedMcpTool {
+                server_id: "fs",
+                tool_name: "list_dir",
+                description: "List directory entries",
+                input_schema: "{\"type\":\"object\"}",
+                updated_at: "2026-12-26T00:00:00Z",
+            },
+        ]
+        sweat.core.replace_mcp_tools_for_server(db_path, "fs", tools, "2026-12-26T00:00:00Z")?
+
+        let all = sweat.core.list_cached_mcp_tools(db_path, "fs")?
+        assert all.len() == 2u64
+        assert all[0].tool_name == "list_dir"
+        assert all[1].tool_name == "read_file"
+
+        let .Some(one) = sweat.core.get_cached_mcp_tool(db_path, "fs", "read_file")? else { assert false }
+        assert one.description == "Read UTF-8 file contents"
+        assert one.input_schema.contains("\"path\"")
+
+        let hits = sweat.core.search_cached_mcp_tools(db_path, "utf-8")?
+        assert hits.len() == 1u64
+        assert hits[0].tool_name == "read_file"
+
+        // Replacing server tools atomically clears stale entries.
+        sweat.core.replace_mcp_tools_for_server(
+            db_path,
+            "fs",
+            [
+                sweat.core.CachedMcpTool {
+                    server_id: "fs",
+                    tool_name: "stat",
+                    description: "Stat a path",
+                    input_schema: "{\"type\":\"object\"}",
+                    updated_at: "2026-12-26T01:00:00Z",
+                },
+            ],
+            "2026-12-26T01:00:00Z",
+        )?
+        let after = sweat.core.list_cached_mcp_tools(db_path, "fs")?
+        assert after.len() == 1u64
+        assert after[0].tool_name == "stat"
+    }
+}
+
+test "mcp http upstream client handles json and sse responses" {
+    let srv_json = sweat.types.McpServer {
+        id: "remote-json",
+        command: "",
+        args: [],
+        env: [],
+        url: "http://mcp.test/rpc",
+        enabled: true,
+        description: "Remote JSON MCP",
+    }
+
+    let cfg1 = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Post,
+            .Exact { path: "/rpc" },
+            200u16,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"ping_remote\",\"description\":\"Remote ping\",\"inputSchema\":{\"type\":\"object\"}}]}}",
+        ))
+
+    provide { http.Client.Stub(move cfg1) } {
+        let resp = invoke_http_mcp_with_client(srv_json, "tools/list", "{}")?
+        assert !resp.is_error
+        let tools = parse_tools_list_result("remote-json", resp.result_raw, "2026-12-26T00:00:00Z")?
+        assert tools.len() == 1u64
+        assert tools[0].tool_name == "ping_remote"
+    }
+
+    let sse_headers = http.ClientHeaders.new()
+    sse_headers.set("Content-Type", "text/event-stream")?
+    let sse_body = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"sse-ok\"}],\"isError\":false}}\n\n"
+    let cfg2 = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(
+            .Post,
+            .Exact { path: "/sse" },
+            200u16,
+            move sse_headers,
+            std.bytes.of_str(sse_body),
+        ))
+
+    let srv_sse = sweat.types.McpServer {
+        id: "remote-sse",
+        command: "",
+        args: [],
+        env: [],
+        url: "http://mcp.test/sse",
+        enabled: true,
+        description: "Remote SSE MCP",
+    }
+
+    provide { http.Client.Stub(move cfg2) } {
+        let resp = invoke_http_mcp_with_client(srv_sse, "tools/call", "{\"name\":\"demo\",\"arguments\":{}}")?
+        let out = parse_tool_call_result("remote-sse", "demo", resp.result_raw)
+        assert !out.is_error
+        assert out.text == "sse-ok"
+    }
+}
+
+test "mcp stdio real mock server round-trip cache gateway and cli" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-mcp-e2e-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let home_dir = std.path.join(root, "home")
+        let proj_dir = std.path.join(root, "proj")
+        std.sys.Fs.make_dir_all(proj_dir)?
+        let script_path = write_mock_mcp_script(root)?
+
+        let manifest_path = std.path.join(proj_dir, "sweat.yaml")
+        let manifest = sweat.types.Manifest {
+            version: 1,
+            registry_url: sweat.core.DEFAULT_REGISTRY_URL,
+            instructions: [],
+            skills: [],
+            plugins: [],
+            mcp_servers: [
+                sweat.types.McpServer {
+                    id: "mock",
+                    command: "python3",
+                    args: [script_path],
+                    env: [sweat.types.EnvVar { key: "MOCK_TOKEN", value: "blood-secret-7" }],
+                    url: "",
+                    enabled: true,
+                    description: "Mock stdio MCP server",
+                },
+            ],
+        }
+        sweat.core.write_manifest_file(manifest_path, manifest)?
+
+        let opts = sweat.core.GlobalOpts {
+            manifest_path: manifest_path.clone(),
+            home_dir: home_dir.clone(),
+            fetcher_path: "",
+        }
+
+        // 1. Live discovery via search_mcp_tools (populates SQLite mcp_tools_cache)
+        let search_all = search_mcp_tools(opts, McpSearchQuery {})?
+        assert search_all.warnings.is_empty()
+        assert search_all.count == 2u64
+
+        let search_echo = search_mcp_tools(opts, McpSearchQuery { query: "echo" })?
+        assert search_echo.count == 1u64
+        assert search_echo.tools[0].qualified_name == "mock/echo"
+
+        // 2. Inspect both qualified <server>/<tool> and unique bare <tool>
+        let insp_q = inspect_mcp_tool(opts, McpInspectQuery { spec: "mock/echo" })?
+        assert insp_q.name == "echo"
+        assert insp_q.input_schema.contains("\"message\"")
+
+        let insp_bare = inspect_mcp_tool(opts, McpInspectQuery { spec: "add" })?
+        assert insp_bare.server_id == "mock"
+        assert insp_bare.name == "add"
+
+        // 3. Real stdio tools/call including env injection verification
+        let call_echo = call_mcp_tool(opts, false, "mock/echo", "{\"message\":\"hello\"}")?
+        assert !call_echo.is_error
+        assert call_echo.text == "echo:hello|token=blood-secret-7"
+
+        let call_add = call_mcp_tool(opts, false, "add", "{\"a\":19,\"b\":23}")?
+        assert !call_add.is_error
+        assert call_add.text == "42"
+
+        // 4. Gateway JSON-RPC dispatch: initialize, notification, ping, tools/list, meta-tools, proxied tool
+        let ctx = GatewayContext { opts: opts.clone(), global_scope: false, backend: "native" }
+
+        let .Some(init_out) = handle_gateway_message(
+            ctx,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}",
+        ) else { assert false }
+        assert init_out.contains("\"sweat-mcp-gateway\"")
+        assert init_out.contains("\"tools\":{}")
+
+        assert handle_gateway_message(
+            ctx,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}",
+        ) is .None
+
+        let .Some(ping_out) = handle_gateway_message(
+            ctx,
+            "{\"jsonrpc\":\"2.0\",\"id\":\"p1\",\"method\":\"ping\",\"params\":{}}",
+        ) else { assert false }
+        assert ping_out == "{\"jsonrpc\":\"2.0\",\"id\":\"p1\",\"result\":{}}"
+
+        let .Some(list_out) = handle_gateway_message(
+            ctx,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}",
+        ) else { assert false }
+        assert list_out.contains("\"sweat_mcp_search\"")
+        assert list_out.contains("\"sweat_mcp_inspect\"")
+        assert list_out.contains("\"sweat_mcp_call\"")
+        assert list_out.contains("\"mock__echo\"")
+        assert list_out.contains("\"mock__add\"")
+
+        let .Some(meta_search) = handle_gateway_message(
+            ctx,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"sweat_mcp_search\",\"arguments\":{\"query\":\"echo\"}}}",
+        ) else { assert false }
+        assert meta_search.contains("mock/echo")
+
+        let .Some(meta_inspect) = handle_gateway_message(
+            ctx,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"sweat_mcp_inspect\",\"arguments\":{\"tool\":\"mock/add\"}}}",
+        ) else { assert false }
+        assert meta_inspect.contains("Adds two numbers")
+
+        let .Some(proxied_call) = handle_gateway_message(
+            ctx,
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"mock__echo\",\"arguments\":{\"message\":\"via-gateway\"}}}",
+        ) else { assert false }
+        assert proxied_call.contains("echo:via-gateway|token=blood-secret-7")
+
+        // 5. Gateway HTTP transport via http.call (GET /health and POST /mcp)
+        provide { SweatMcpHttpApp(ctx) } {
+            let r_health = http.call(.Get, "/health")
+            assert r_health.status == 200u16
+            let h_body = response_body_text(r_health)?
+            assert h_body.contains("\"sweat-mcp-gateway\"")
+            assert h_body.contains("\"enabled_servers\":1")
+
+            let r_mcp = http.call(
+                .Post,
+                "/mcp",
+                "Content-Type: application/json",
+                "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\",\"params\":{}}",
+            )
+            assert r_mcp.status == 200u16
+            assert response_body_text(r_mcp)? == "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{}}"
+
+            let r_notif = http.call(
+                .Post,
+                "/mcp",
+                "Content-Type: application/json",
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}",
+            )
+            assert r_notif.status == 202u16
+        }
+
+        // 6. CLI commands (`sweat mcp search|inspect|call` with --json)
+        assert sweat.core.run_cli([
+            "--home",
+            home_dir.clone(),
+            "--manifest",
+            manifest_path.clone(),
+            "--json",
+            "mcp",
+            "search",
+            "echo",
+        ]) == 0
+        assert sweat.core.run_cli([
+            "--home",
+            home_dir.clone(),
+            "--manifest",
+            manifest_path.clone(),
+            "--json",
+            "mcp",
+            "inspect",
+            "mock/echo",
+        ]) == 0
+        assert sweat.core.run_cli([
+            "--home",
+            home_dir.clone(),
+            "--manifest",
+            manifest_path.clone(),
+            "--json",
+            "mcp",
+            "call",
+            "mock/add",
+            "--args",
+            "{\"a\":10,\"b\":5}",
+        ]) == 0
+    }
+}
+
+test "mcp cli parsing for serve and mcp subcommands" {
+    let p_serve_default = sweat.core.parse_cli(["serve"])?
+    assert p_serve_default.cmd == .Serve {
+        http_mode: false,
+        port: 3334u16,
+        host: "127.0.0.1",
+        backend: "native",
+        global_scope: false,
+    }
+
+    let p_serve_http = sweat.core.parse_cli([
+        "serve",
+        "--http",
+        "--port",
+        "4455",
+        "--host",
+        "127.0.0.1",
+        "--backend",
+        "mcpfs",
+        "--global",
+    ])?
+    assert p_serve_http.cmd == .Serve {
+        http_mode: true,
+        port: 4455u16,
+        host: "127.0.0.1",
+        backend: "mcpfs",
+        global_scope: true,
+    }
+
+    let p_mcp_search = sweat.core.parse_cli(["mcp", "search", "read", "--refresh", "--global", "--json"])?
+    assert p_mcp_search.opts.json
+    assert p_mcp_search.cmd == .McpSearch {
+        query: "read",
+        refresh: true,
+        global_scope: true,
+    }
+
+    let p_mcp_search_all = sweat.core.parse_cli(["mcp", "search"])?
+    assert p_mcp_search_all.cmd == .McpSearch {
+        query: "",
+        refresh: false,
+        global_scope: false,
+    }
+
+    let p_mcp_inspect = sweat.core.parse_cli(["mcp", "inspect", "fs/read_file"])?
+    assert p_mcp_inspect.cmd == .McpInspect {
+        spec: "fs/read_file",
+        refresh: false,
+        global_scope: false,
+    }
+
+    let p_mcp_call = sweat.core.parse_cli([
+        "mcp",
+        "call",
+        "fs/read_file",
+        "--args",
+        "{\"path\":\"README.md\"}",
+    ])?
+    assert p_mcp_call.cmd == .McpCall {
+        spec: "fs/read_file",
+        args_json: "{\"path\":\"README.md\"}",
+        global_scope: false,
+    }
+
+    assert (try sweat.core.parse_cli(["serve", "--backend", "invalid"])).is_err()
+    assert (try sweat.core.parse_cli(["mcp", "unknown"])).is_err()
+    assert (try sweat.core.parse_cli(["list", "--http"])).is_err()
+}
+
+test "mcp serve stdio loop and mcpfs backend fallback" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-mcp-stdio-gw-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let home_dir = std.path.join(root, "home")
+        let manifest_path = std.path.join(root, "sweat.yaml")
+        sweat.core.write_manifest_file(manifest_path, sweat.core.default_manifest())?
+
+        let opts = sweat.core.GlobalOpts {
+            manifest_path,
+            home_dir,
+            fetcher_path: "",
+        }
+        let stdin_payload = """
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}
+{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}
+{"jsonrpc":"2.0","id":2,"method":"ping","params":{}}
+{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}
+"""
+
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(stdin_payload)
+            run_serve(
+                opts,
+                ServeOpts {
+                    http_mode: false,
+                    port: 3334u16,
+                    host: "127.0.0.1",
+                    backend: "mcpfs",
+                    global_scope: false,
+                },
+            )?
+            let out_text = std.sys.Stdio.Capture.stdout_text()?
+            let err_text = std.sys.Stdio.Capture.stderr_text()?
+            assert err_text.contains("mcpfs")
+            assert err_text.contains("native")
+
+            let lines: Vec<str> = []
+            for ln in out_text.split("\n") {
+                let t = ln.trim()
+                if !t.is_empty() {
+                    lines.push(t)
+                }
+            }
+            // 3 requests produce 3 responses; notifications/initialized produces none.
+            assert lines.len() == 3u64
+            assert lines[0].contains("\"sweat-mcp-gateway\"")
+            assert lines[1] == "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}"
+            assert lines[2].contains("\"sweat_mcp_search\"")
+            assert lines[2].contains("\"sweat_mcp_inspect\"")
+            assert lines[2].contains("\"sweat_mcp_call\"")
+        }
+    }
+}

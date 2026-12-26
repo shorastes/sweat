@@ -47,6 +47,7 @@ Sweat Hub uses a lean hybrid architecture pairing **[Blood](https://github.com/a
 |  - CLI & argument parsing        (src/main.blood, src/core/)      |
 |  - sweat.yaml manifest engine    (src/core/manifest.blood)        |
 |  - Local SQLite index (bsqlite)  (~/.sweat/index.db)              |
+|  - Native MCP Gateway & client   (src/mcp/gateway.blood)          |
 |  - Agent sync adapters (12)      (src/adapters/{opencode,codex,   |
 |                                   claude,providers}.blood)        |
 |  - Local HTTP server & Web UI    (src/ui/, ui/)                   |
@@ -119,7 +120,7 @@ All commands support global flags:
 - `--json` — emit a machine-readable JSON envelope (`{"ok":true,"command":"...","data":...}` on success, `{"ok":false,"error":{...}}` on failure)
 - `--yes`, `-y` — non-interactive mode: accept defaults without prompting
 - `--no-tty` — non-interactive mode: disable terminal prompts/ANSI output
-- `--global` — select Sweat Global scope (used with `sync`)
+- `--global` — select Sweat Global scope (used with `sync`, `mcp`, `serve`)
 
 Every Hub command can also be invoked through the unified CLI prefix `sweat hub <command>` (for example `sweat hub sync --global`).
 
@@ -215,6 +216,51 @@ sweat sync --global antigravity
 sweat hub sync --global --json
 ```
 
+### `sweat mcp search [query] [--refresh]`
+Discover and search tools across all enabled `mcp_servers` (project `sweat.yaml` by default, or `~/.sweat/global.yaml` with `--global`). Discovered tool schemas are cached in SQLite (`~/.sweat/index.db` table `mcp_tools_cache`) for instant subsequent searches; pass `--refresh` to force a fresh upstream `tools/list` probe.
+
+```bash
+sweat mcp search
+sweat mcp search read_file
+sweat mcp search --refresh --json
+sweat mcp search --global
+```
+
+### `sweat mcp inspect <server>/<tool> [--refresh]`
+Display the full description and pretty-printed JSON `inputSchema` for a specific MCP tool. Also accepts a bare `<tool>` name when it uniquely matches one enabled server.
+
+```bash
+sweat mcp inspect filesystem/read_file
+sweat mcp inspect read_file --json
+```
+
+### `sweat mcp call <server>/<tool> [--args '<json>']`
+Invoke a tool directly on the configured upstream MCP server (via stdio with `McpServer.env` injection, or HTTP/SSE JSON-RPC 2.0 when `url` is configured) and print its output (or a structured JSON envelope with `--json`).
+
+```bash
+sweat mcp call filesystem/read_file --args '{"path":"README.md"}'
+sweat mcp call read_file --args '{"path":"README.md"}' --json
+```
+
+### `sweat serve [--http --port 3334 --host 127.0.0.1] [--backend native|mcpfs]`
+Start the local multiplexed MCP Gateway exposing all enabled `mcp_servers` through a single MCP server endpoint:
+
+- **Default (`stdio`)**: Reads newline-delimited JSON-RPC 2.0 requests from `stdin` and writes responses to `stdout`. Implements `initialize` (`sweat-mcp-gateway`), `notifications/initialized`, `ping`, `tools/list`, and `tools/call`.
+- **Token-saving meta-tools + upstream proxy**: `tools/list` exposes `sweat_mcp_search`, `sweat_mcp_inspect`, and `sweat_mcp_call` plus cached upstream tools prefixed as `<server>__<tool>`. `tools/call` dispatches both meta-tools and `<server>__<tool>` calls directly to the upstream server.
+- **HTTP mode (`--http`)**: Serves `POST /mcp` (JSON-RPC 2.0 handler) and `GET /health` using Blood's native HTTP server (default `http://127.0.0.1:3334`).
+- **Backend flag (`--backend native|mcpfs`)**: Defaults to `native`. Passing `--backend mcpfs` emits a non-fatal notice on `stderr` and falls back cleanly to `native`.
+
+```bash
+# Run as a stdio MCP gateway (for Claude, Cursor, OpenCode, Codex, etc.)
+sweat serve
+
+# Run as a local HTTP MCP gateway (POST /mcp, GET /health)
+sweat serve --http --port 3334 --host 127.0.0.1
+
+# Serve MCP servers declared in ~/.sweat/global.yaml
+sweat serve --global
+```
+
 ### `sweat harness <command>`
 Entry point reserved for the Sweat Harness meta-orchestrator commands (`run`, `swarm`, `probe`, `proxy`, `telemetry`) planned for v0.4. Running without arguments prints harness help.
 
@@ -247,6 +293,7 @@ Phase 3 ships an embedded developer-first dark-mode interface served straight fr
 - **Installed** — Compact overview of all instructions, skills, plugins, and MCP servers with category filter pills, live search, crimson enable/disable toggles (persisted immediately to `sweat.yaml`), and a slide-over **Inspector Drawer** to read `SKILL.md` / instruction Markdown or formatted MCP JSON configs.
 - **Explore** — Instant search across the local SQLite registry cache alongside a **Direct GitHub Install** bar (`github:owner/repo[@ref][/path]`) and 1-click **Update Registry** refresh.
 - **MCPs** — Dedicated view for configured MCP servers showing stdio commands / remote URLs, inline toggles, and quick JSON inspection.
+- **Agents** — Live scan of all 12 AI coding agents detected in project and machine-global roots, displaying scope (`project`/`global`/`both`), skill/MCP counts, instruction status, detected paths, 1-click **Import**, and **Sync Global**.
 - **Sync** — 1-click sync cards for all **12 AI coding agents** (**OpenCode**, **OpenAI Codex**, **Claude Code**, **Antigravity**, **Hermes Agent**, **Cursor**, **Grok CLI**, **ZCode**, **Windsurf**, **GitHub Copilot**, **Gemini CLI**, and **Cline**) with category filters (CLI / IDE / Agent), live search, batch **Sync All / Sync Selected**, and a monospace activity log listing every written or updated project file.
 
 ### Local REST API
@@ -262,6 +309,9 @@ All endpoints return JSON envelopes (`{ "ok": true, "data": ... }` or `{ "ok": f
 | `GET /api/search?q=<term>` | Search cached SQLite `registry_entries` (empty `q` lists all cached entries) |
 | `POST /api/add` | Install a registry ID or direct GitHub source (`{ "source" }`) via `sweat-fetcher` |
 | `POST /api/sync` | Run the target adapter (`{ "target": "opencode" \| "codex" \| "claude" \| "antigravity" \| "hermes" \| "cursor" \| "grok" \| "zcode" \| "windsurf" \| "copilot" \| "gemini" \| "cline" }`) and return written files |
+| `POST /api/sync/global` | Sync `~/.sweat/global.yaml` to all detected agents (`{}` or `{ "target": "<id>" }`) and return per-target sync counts and written files |
+| `GET /api/detect` | Scan project and global roots for all 12 supported agents (`detected_count`, `total_targets`, `agents` with `scope`, `skills_count`, `mcps_count`, `instructions_found`, `paths`) |
+| `POST /api/import` | Import skills and MCP servers from a detected agent (`{ "target": "<id>" }`) into `~/.sweat/global.yaml` and replicate globally |
 | `POST /api/update` | Refresh `registry.json` via ETag (default: `https://raw.githubusercontent.com/shorastes/sweat-registry/main/registry.json`) or local `file://` path and update SQLite `registry_entries` |
 
 ---
@@ -297,6 +347,9 @@ Sweat/
     ├── main.blood            # CLI entrypoint
     ├── types.blood           # Shared data types
     ├── core/                 # CLI, manifest, SQLite store, fetcher bridge
+    ├── mcp/                  # Native MCP Gateway (`sweat serve`, `sweat mcp ...`)
+    │   ├── gateway.blood     # Stdio/HTTP MCP client, SQLite cache integration & gateway server
+    │   └── gateway_tests.blood
     ├── ui/                   # Native Blood HTTP server & REST API (`sweat ui`)
     │   ├── server.blood      # HTTP router, static assets & /api/* handlers
     │   └── server_tests.blood
@@ -310,7 +363,7 @@ Sweat/
 ```
 
 Local state lives under `~/.sweat/`:
-- `~/.sweat/index.db` — SQLite cache of registry entries, installed packages, ETag metadata, and sync history
+- `~/.sweat/index.db` — SQLite cache of registry entries, installed packages, ETag metadata, sync history, and MCP tool schemas (`mcp_tools_cache`)
 - `~/.sweat/packages/` — Downloaded package snapshots organized by slug and ref
 - `~/.sweat/cache/` — Downloaded registry cache files
 
@@ -318,8 +371,9 @@ Local state lives under `~/.sweat/`:
 
 ## Roadmap
 
-- **v0.1 (Current)** — Core CLI (`init`, `update`, `search`, `add`, `list`, `sync`), native SQLite index, zero-rate-limit Rust fetcher, adapters for all 12 AI coding agents (OpenCode, OpenAI Codex, Claude Code, Antigravity, Hermes Agent, Cursor, Grok CLI, ZCode, Windsurf, GitHub Copilot, Gemini CLI, and Cline), and the **Local Web UI (`sweat ui`)** served natively by Blood with zero build step (Phase 3).
-- **v0.2 — Local MCP Gateway (`sweat serve`)** — Expose all enabled `mcp_servers` from `sweat.yaml` through a unified local MCP multiplexer with centralized environment injection, health checks, and tool routing.
+- **v0.1 (Implemented)** — Core CLI (`init`, `update`, `search`, `add`, `list`, `detect`, `import`, `sync`, `sync --global`), native SQLite index, zero-rate-limit Rust fetcher, adapters for all 12 AI coding agents, and the **Local Web UI (`sweat ui`)** with Detected Agents view, 1-click Import, and Sync Global.
+- **v0.3 — Native Pluggable MCP Gateway (Implemented)** — `sweat serve` (stdio + `--http` `POST /mcp` & `GET /health`), `sweat mcp search|inspect|call`, SQLite tool schema cache (`mcp_tools_cache`), real stdio/HTTP+SSE upstream JSON-RPC 2.0 client, token-saving meta-tools (`sweat_mcp_search`, `sweat_mcp_inspect`, `sweat_mcp_call`), and `<server>__<tool>` routing (with optional Linux FUSE `--backend mcpfs` planned).
+- **v0.4 — Sweat Harness (Planned)** — Multi-provider routers, smart probing, hybrid workers, swarm orchestration, and auto-failover (see [`LIMITATIONS.md`](LIMITATIONS.md)).
 
 ---
 

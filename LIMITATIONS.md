@@ -12,7 +12,7 @@ Este documento registra, de forma honesta e incremental, o que já está impleme
 | :---- | :---- | :---- | :---- |
 | Fases 1 & 2 | v0.1 | Sweat Agent Hub CLI, fetcher Rust, cache SQLite, Sweat Global, adapters dos 12 targets, contrato `--json`/`--yes`/`--no-tty` e exit codes | **Implementado** (com limitações pontuais abaixo) |
 | Fase 3 | v0.2 | Sweat Desktop App via Tauri, bandeja, auto-update, instaladores nativos | **Não implementado** (apenas o modo web `sweat ui` existe) |
-| Fase 4 | v0.3 | MCP Gateway plugável (`sweat serve`, `sweat mcp search/inspect/call`, backend `mcpfs` opcional) | **Em implementação** (backend nativo em andamento; `mcpfs` opcional ainda não existe) |
+| Fase 4 | v0.3 | MCP Gateway plugável (`sweat serve`, `sweat mcp search/inspect/call`, backend `mcpfs` opcional) | **Implementado (backend nativo)** (`sweat serve` stdio/HTTP, `sweat mcp search/inspect/call`, cache SQLite `mcp_tools_cache`; backend opcional `mcpfs` cai em fallback para `native`) |
 | Fase 5 | v0.4 | Sweat Harness, workers híbridos, Smart Probing, Swarm, Auto-Failover, Proxy local, Instruction Forge, perfis comunitários, `sweat-mcp-image` | **Não implementado** (apenas o esqueleto de comando `sweat harness` existe) |
 
 ---
@@ -34,7 +34,7 @@ Este documento registra, de forma honesta e incremental, o que já está impleme
 - A importação de MCPs lê `command`/`args`/`env`/`url`/`enabled`; opções específicas de cada cliente que não estejam nesses campos não são preservadas.
 - Skills importadas são **copiadas** para `~/.sweat/packages/<id>` e replicadas por cópia pelos adapters. Não há uso de symlinks para `~/.sweat/store/` (o diretório `store/` também não é criado).
 - `sweat import` executa sincronização global automática para todos os agentes detectados; não existe ainda um modo de importação sem replicação imediata.
-- Configurações remotas de MCP (`url`) são sincronizadas como HTTP nos adapters, mas o gateway nativo para servidores remotos ainda está em implementação (ver Fase 4).
+- Configurações remotas de MCP (`url`) são sincronizadas como HTTP nos adapters e agora suportadas pelo gateway nativo via transporte HTTP JSON-RPC 2.0 + extração SSE `data:` (ver limitações pontuais na Seção 4).
 
 ### Adaptadores e sync
 
@@ -44,7 +44,7 @@ Este documento registra, de forma honesta e incremental, o que já está impleme
 
 ### Testes e ambiente
 
-- A suíte Blood foi executada e validada em WSL Ubuntu (`blood 0.0.23`): `blood check` (`ok: check`), `blood lint` (`ok: 0 lint findings`), `blood test` (`33 passed, 0 failed`) e `blood build sweat.main -o ./sweat`, além dos smoke tests `./sweat detect --json` e `./sweat --help`. Não foi executado um `sweat.exe` nativo do Windows nesta rodada.
+- A suíte Blood foi executada e validada em WSL Ubuntu (`blood 0.0.23`): `blood check` (`ok: check`), `blood lint` (`ok: 0 lint findings`), `blood test` (`40 passed, 0 failed`) e `blood build sweat.main -o ./sweat`, além dos smoke tests do binário `./sweat` (incluindo `sweat serve`, `sweat mcp` e `--help`/`--version --json`). Não foi executado um `sweat.exe` nativo do Windows nesta rodada.
 - Os testes Rust do fetcher e a integração real com o GitHub não foram executados nesta rodada.
 - A licença OSI MIT (`LICENSE`) e o `README.md` em inglês estão presentes na raiz do repositório; workflows automatizados de release e a publicação da tag `v0.1.0` ainda estão pendentes.
 
@@ -56,19 +56,23 @@ Este documento registra, de forma honesta e incremental, o que já está impleme
   - janela nativa desktop;
   - bandeja do sistema (*system tray*);
   - auto-update nativo;
-  - instaladores `.exe`/`.msi`/`.AppImage`/`.dmg`;
-  - aba nativa dedicada de Agentes Detectados com importação em 1 clique.
-- O modo web local (`sweat ui`) existe e cobre parte do dashboard, mas o roadmap ainda prevê integração desktop nativa.
-- O endpoint de detector/importação no servidor web pode não expor todos os mesmos recursos da CLI; a CLI é a fonte de verdade atual.
+  - instaladores `.exe`/`.msi`/`.AppImage`/`.dmg`.
+- O modo web local (`sweat ui`) existe e agora inclui a aba de Agentes Detectados com importação em 1 clique e sincronização global via endpoints `GET /api/detect`, `POST /api/import` e `POST /api/sync/global`, mas o empacotamento desktop nativo (Tauri) continua pendente.
 
 ---
 
 ## 4. Limitações da Fase 4 (v0.3 — MCP Gateway)
 
-- O backend `mcpfs` (FUSE 3 / `virtio-fs`, Linux-only) não foi implementado; o backend nativo é o único.
-- A descoberta sob demanda de ferramentas MCP, inspeção e chamada serão expostas pela CLI (`sweat mcp search/inspect/call`) e pelo gateway local (`sweat serve`), conforme implementação em andamento.
-- Ainda não há cache persistente de schemas/ferramentas MCP em SQLite; cada descoberta pode exigir handshake com os servidores configurados.
-- Servidores MCP remotos por `url` dependem de transporte HTTP/JSON-RPC; SSE/streamable HTTP completo e autenticação avançada podem não estar cobertos.
+O **backend nativo** do MCP Gateway está implementado (`src/mcp/gateway.blood`):
+- `sweat serve` (modo `stdio` padrão e modo `--http --port 3334 --host 127.0.0.1` com `POST /mcp` e `GET /health`), expondo as 3 meta-ferramentas economizadoras de tokens (`sweat_mcp_search`, `sweat_mcp_inspect`, `sweat_mcp_call`) e as ferramentas em cache dos servidores habilitados com prefixo `<server>__<tool>`.
+- Comandos sob demanda `sweat mcp search [query] [--refresh]`, `sweat mcp inspect <server>/<tool>` (ou `<tool>` único) e `sweat mcp call <server>/<tool> [--args '<json>']` com suporte a `--json`, `--yes`, `--no-tty` e `--global`.
+- Cache persistente de schemas em SQLite na tabela `mcp_tools_cache` (`~/.sweat/index.db`).
+- Cliente upstream JSON-RPC 2.0 real para servidores `stdio` (com injeção de `McpServer.env` sobre o ambiente herdado) e servidores remotos HTTP (`url`, suportando `application/json`, `text/event-stream` via linhas `data:` e propagação de `Mcp-Session-Id`).
+
+Limitações restantes da Fase 4:
+- O backend opcional `--backend mcpfs` (FUSE 3 / `virtio-fs`, Linux-only) não está implementado; ao passar `--backend mcpfs`, o gateway emite um aviso não fatal em `stderr` e faz fallback automático para o backend `native`.
+- Servidores MCP `stdio` upstream são iniciados sob demanda a cada chamada `tools/list` ou `tools/call` (sem pool persistente de processos filhos entre chamadas), o que adiciona latência de spawn/handshake em chamadas frequentes.
+- O transporte remoto HTTP/SSE cobre troca requisição/resposta JSON e extração de frames `data:` em respostas `text/event-stream` com `Mcp-Session-Id`, mas não mantém streams SSE persistentes bidirecionais (notificações proativas do servidor, sampling/elicitation) nem fluxos OAuth 2.1/headers customizados de autenticação.
 - `enable_image_tool` / `sweat-mcp-image` pertencem à Fase 5 e não estão disponíveis.
 
 ---

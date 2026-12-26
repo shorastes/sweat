@@ -1,0 +1,1722 @@
+namespace sweat.mcp
+
+pub const MCP_PROTOCOL_VERSION: str = "2024-11-05"
+pub const GATEWAY_SERVER_NAME: str = "sweat-mcp-gateway"
+pub const GATEWAY_SERVER_VERSION: str = "0.1.0"
+pub const DEFAULT_SERVE_PORT: u16 = 3334u16
+
+priv const DEFAULT_STDIO_TIMEOUT_NS: u64 = 15_000_000_000u64
+priv const MAX_PENDING_BYTES: u64 = 8_388_608u64
+priv const MAX_SKIPPED_LINES: u64 = 128u64
+
+priv const ROUTE_MCP_HEALTH: u32 = 1u32
+priv const ROUTE_MCP_RPC: u32 = 2u32
+
+/// Options for `sweat serve`.
+@derive(Eq, Show)
+pub struct ServeOpts {
+    pub http_mode: bool = false
+    pub port: u16 = 3334u16
+    pub host: str = "127.0.0.1"
+    pub backend: str = "native"
+    pub global_scope: bool = false
+}
+
+/// Runtime context for the local MCP gateway (`stdio` or `--http`).
+@derive(Eq, Show)
+pub struct GatewayContext {
+    pub opts: sweat.core.GlobalOpts
+    pub global_scope: bool = false
+    pub backend: str = "native"
+}
+
+/// Decoded JSON-RPC 2.0 request (or notification when `has_id == false`).
+@derive(Eq, Show)
+pub struct JsonRpcRequest {
+    pub has_id: bool
+    pub id_raw: str
+    pub method: str
+    pub params_raw: str
+}
+
+/// Decoded JSON-RPC 2.0 response payload.
+@derive(Eq, Show)
+pub struct JsonRpcResponse {
+    pub id_raw: str
+    pub is_error: bool
+    pub error_code: i64 = 0
+    pub error_message: str = ""
+    pub result_raw: str = ""
+}
+
+/// Tool summary returned by `sweat mcp search` and `sweat mcp inspect`.
+@derive(std.Json, Eq, Show)
+pub struct McpToolInfo {
+    pub server_id: str
+    pub name: str
+    pub qualified_name: str
+    @std.Json(omit_empty)
+    pub description: str = ""
+    pub input_schema: str = "{}"
+    @std.Json(omit_empty)
+    pub updated_at: str = ""
+}
+
+/// Query parameters for `search_mcp_tools`.
+@derive(Eq, Show)
+pub struct McpSearchQuery {
+    pub query: str = ""
+    pub refresh: bool = false
+    pub global_scope: bool = false
+}
+
+/// Query parameters for `inspect_mcp_tool`.
+@derive(Eq, Show)
+pub struct McpInspectQuery {
+    pub spec: str
+    pub refresh: bool = false
+    pub global_scope: bool = false
+}
+
+/// Output payload for `sweat mcp search`.
+@derive(std.Json, Eq, Show)
+pub struct McpSearchOutput {
+    pub query: str
+    pub refreshed: bool
+    pub count: u64
+    pub tools: Vec<McpToolInfo>
+    @std.Json(omit_empty)
+    pub warnings: Vec<str> = []
+}
+
+/// Output payload for `sweat mcp call`.
+@derive(std.Json, Eq, Show)
+pub struct McpCallOutput {
+    pub server_id: str
+    pub tool_name: str
+    pub is_error: bool = false
+    pub text: str = ""
+    pub raw_result: str = "{}"
+}
+
+@derive(std.Json)
+priv struct HealthPayload {
+    pub ok: bool
+    pub status: str
+    pub server: str
+    pub version: str
+    pub backend: str
+    pub transport: str
+    pub enabled_servers: u64
+}
+
+@derive(std.Json)
+priv struct HttpErrorBody {
+    pub code: str
+    pub message: str
+}
+
+@derive(std.Json)
+priv struct HttpErrorEnvelope {
+    pub ok: bool
+    pub error: HttpErrorBody
+}
+
+priv struct SplitToolTarget {
+    server_id: str
+    tool_name: str
+    explicit_server: bool
+}
+
+priv struct HttpRpcReply {
+    session_id: Option<str>
+    response: Option<JsonRpcResponse>
+}
+
+priv fn utf8_opt(bytes: [u8]) -> Option<str> {
+    (try std.text.from_utf8_slice(bytes)).ok()
+}
+
+priv fn bytes_str_opt(b: std.bytes.Bytes) -> Option<str> {
+    (try b.to_str()).ok()
+}
+
+priv fn mcp_initialize_params_json() -> str {
+    "{\"protocolVersion\":\"$MCP_PROTOCOL_VERSION\",\"capabilities\":{},\"clientInfo\":{\"name\":\"sweat\",\"version\":\"${sweat.core.SWEAT_VERSION}\"}}"
+}
+
+/// Encodes a JSON-RPC 2.0 request with a numeric `id`.
+pub fn encode_jsonrpc_request(id: u64, method: str, params_json: str) -> str {
+    let params = if params_json.trim().is_empty() { "{}" } else { params_json.trim() }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"method\":")
+    std.json.push_str(mut out, method)
+    out.push_str(",\"params\":")
+    out.push_str(params)
+    out.push_str("}")
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+/// Encodes a JSON-RPC 2.0 notification (omitting `id`).
+pub fn encode_jsonrpc_notification(method: str, params_json: str) -> str {
+    let params = if params_json.trim().is_empty() { "{}" } else { params_json.trim() }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"method\":")
+    std.json.push_str(mut out, method)
+    out.push_str(",\"params\":")
+    out.push_str(params)
+    out.push_str("}")
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+/// Encodes a JSON-RPC 2.0 success response echoing `id_raw` verbatim.
+pub fn encode_jsonrpc_result(id_raw: str, result_json: str) -> str {
+    let id_tok = if id_raw.trim().is_empty() { "null" } else { id_raw.trim() }
+    let res = if result_json.trim().is_empty() { "{}" } else { result_json.trim() }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id_tok)
+    out.push_str(",\"result\":")
+    out.push_str(res)
+    out.push_str("}")
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+/// Encodes a JSON-RPC 2.0 error response echoing `id_raw` (or `null`).
+pub fn encode_jsonrpc_error(id_raw: str, code: i64, message: str) -> str {
+    let id_tok = if id_raw.trim().is_empty() { "null" } else { id_raw.trim() }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id_tok)
+    out.push_str(",\"error\":{\"code\":$code,\"message\":")
+    std.json.push_str(mut out, message)
+    out.push_str("}}")
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+/// Parses a JSON-RPC 2.0 request or notification object from JSON text.
+pub fn parse_jsonrpc_request(raw: str) -> JsonRpcRequest fails { sweat.core.CoreError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail .InvalidArgs { message: "empty JSON-RPC message" }
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let kind = cursor.kind() catch {
+        std.json.Bad { .. } => {
+            fail .InvalidArgs { message: "invalid JSON in JSON-RPC request" }
+        }
+    }
+    if kind != std.json.Kind.Object {
+        fail .InvalidArgs { message: "JSON-RPC request must be a JSON object" }
+    }
+
+    let has_id = false
+    let id_raw = ""
+    let method = ""
+    let params_raw = "{}"
+    let version = ""
+    let bad_utf8 = false
+
+    let scan_res = try {
+        while cursor.next_field()? is .Some(field) {
+            let key = field.key_str()?
+            if key == "id" {
+                let raw_bytes = field.value.raw()?
+                if utf8_opt(raw_bytes) is .Some(s) {
+                    has_id = true
+                    id_raw = s.trim()
+                } else {
+                    bad_utf8 = true
+                }
+            } else if key == "method" {
+                method = field.value.as_str()?
+            } else if key == "params" {
+                let raw_bytes = field.value.raw()?
+                if utf8_opt(raw_bytes) is .Some(s) {
+                    params_raw = s.trim()
+                } else {
+                    bad_utf8 = true
+                }
+            } else if key == "jsonrpc" {
+                version = field.value.as_str()?
+            } else {
+                let _ = field.value.raw()?
+            }
+        }
+    }
+    if scan_res is .Err(_) || bad_utf8 {
+        fail .InvalidArgs { message: "malformed fields in JSON-RPC request" }
+    }
+    if !version.is_empty() && version != "2.0" {
+        fail .InvalidArgs { message: "unsupported jsonrpc version '$version'" }
+    }
+    if method.is_empty() {
+        fail .InvalidArgs { message: "JSON-RPC request missing required 'method' field" }
+    }
+
+    JsonRpcRequest {
+        has_id,
+        id_raw,
+        method,
+        params_raw: if params_raw.is_empty() { "{}" } else { params_raw },
+    }
+}
+
+/// Parses a single line as a JSON-RPC 2.0 response.
+/// Returns `.None` for blank lines, non-JSON output, or notifications without `result`/`error`.
+pub fn parse_jsonrpc_response(line: str) -> Option<JsonRpcResponse> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() || !trimmed.starts_with("{") {
+        return .None
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let kind_res = try cursor.kind()
+    let .Ok(kind) = kind_res else { return .None }
+    if kind != std.json.Kind.Object {
+        return .None
+    }
+
+    let has_id = false
+    let id_raw = ""
+    let has_result = false
+    let result_raw = ""
+    let has_error = false
+    let error_raw = ""
+
+    let scan_res = try {
+        while cursor.next_field()? is .Some(field) {
+            let key = field.key_str()?
+            if key == "id" {
+                let raw_bytes = field.value.raw()?
+                if utf8_opt(raw_bytes) is .Some(s) {
+                    has_id = true
+                    id_raw = s.trim()
+                }
+            } else if key == "result" {
+                let raw_bytes = field.value.raw()?
+                if utf8_opt(raw_bytes) is .Some(s) {
+                    has_result = true
+                    result_raw = s.trim()
+                }
+            } else if key == "error" {
+                let raw_bytes = field.value.raw()?
+                if utf8_opt(raw_bytes) is .Some(s) {
+                    has_error = true
+                    error_raw = s.trim()
+                }
+            } else {
+                let _ = field.value.raw()?
+            }
+        }
+    }
+    if scan_res is .Err(_) {
+        return .None
+    }
+    if !has_id || (!has_result && !has_error) {
+        return .None
+    }
+
+    if has_error {
+        let code: i64 = -32603
+        let msg = "upstream MCP error"
+        if (try std.json.Value.parse(error_raw)) is .Ok(err_val) {
+            if err_val.get_view("code") is .Some(cv) {
+                if cv.as_i64() is .Some(n) {
+                    code = n
+                }
+            }
+            if err_val.get_view("message") is .Some(mv) {
+                if mv.as_str() is .Some(s) {
+                    msg = s
+                }
+            }
+        }
+        return .Some(JsonRpcResponse {
+            id_raw,
+            is_error: true,
+            error_code: code,
+            error_message: msg,
+            result_raw: "",
+        })
+    }
+
+    .Some(JsonRpcResponse {
+        id_raw,
+        is_error: false,
+        error_code: 0,
+        error_message: "",
+        result_raw: if result_raw.is_empty() { "{}" } else { result_raw },
+    })
+}
+
+/// Extracts the JSON-RPC JSON payload from an HTTP response body (supporting both
+/// `application/json` and `text/event-stream` SSE `data:` frames).
+pub fn extract_http_jsonrpc_body(raw_body: str, content_type: str) -> str {
+    let trimmed = raw_body.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let lower_ct = sweat.core.to_ascii_lower(content_type)
+    let looks_sse = lower_ct.contains("text/event-stream")
+        || trimmed.starts_with("data:")
+        || trimmed.starts_with("event:")
+    if !looks_sse {
+        return trimmed
+    }
+
+    let best_json = ""
+    let current_data = std.bytes.Bytes.new()
+    for raw_line in raw_body.split("\n") {
+        let line = raw_line.trim()
+        if line.is_empty() {
+            if !current_data.is_empty() {
+                if bytes_str_opt(current_data) is .Some(cand) {
+                    let clean = cand.trim()
+                    if !clean.is_empty() && clean != "[DONE]" && clean.starts_with("{") {
+                        best_json = clean
+                    }
+                }
+                current_data.clear()
+            }
+            continue
+        }
+        if line.starts_with("data:") {
+            let payload = line[5..line.len()].trim()
+            if !payload.is_empty() && payload != "[DONE]" {
+                if !current_data.is_empty() {
+                    current_data.push_str("\n")
+                }
+                current_data.push_str(payload)
+            }
+        }
+    }
+    if !current_data.is_empty() {
+        if bytes_str_opt(current_data) is .Some(cand) {
+            let clean = cand.trim()
+            if !clean.is_empty() && clean != "[DONE]" && clean.starts_with("{") {
+                best_json = clean
+            }
+        }
+    }
+    if !best_json.is_empty() {
+        return best_json
+    }
+    trimmed
+}
+
+/// Parses the `result` JSON of `tools/list` into `CachedMcpTool` rows for `server_id`.
+pub fn parse_tools_list_result(
+    server_id: str,
+    result_raw: str,
+    updated_at: str,
+) -> Vec<sweat.core.CachedMcpTool> fails { sweat.core.CoreError } {
+    let out: Vec<sweat.core.CachedMcpTool> = []
+    let bytes = std.bytes.of_str(result_raw)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let kind = cursor.kind() catch {
+        std.json.Bad { .. } => {
+            fail .StoreError { message: "invalid JSON in tools/list result from '$server_id'" }
+        }
+    }
+    if kind != std.json.Kind.Object {
+        fail .StoreError { message: "tools/list result from '$server_id' must be a JSON object" }
+    }
+
+    let tools_arr_raw = ""
+    let top_res = try {
+        while cursor.next_field()? is .Some(field) {
+            let key = field.key_str()?
+            if key == "tools" {
+                let raw_b = field.value.raw()?
+                tools_arr_raw = std.text.from_utf8_slice(raw_b) catch { std.Malformed { .. } => "[]" }
+            } else {
+                let _ = field.value.raw()?
+            }
+        }
+    }
+    if top_res is .Err(_) {
+        fail .StoreError { message: "failed to read tools/list fields from '$server_id'" }
+    }
+    if tools_arr_raw.trim().is_empty() {
+        return out
+    }
+
+    let arr_bytes = std.bytes.of_str(tools_arr_raw)
+    let arr_cursor = std.json.Cursor.new(arr_bytes.view_of())
+    let arr_kind = arr_cursor.kind() catch {
+        std.json.Bad { .. } => {
+            fail .StoreError { message: "invalid 'tools' array from '$server_id'" }
+        }
+    }
+    if arr_kind != std.json.Kind.Array {
+        fail .StoreError { message: "'tools' field from '$server_id' must be an array" }
+    }
+
+    let arr_res = try {
+        while arr_cursor.next_elem()? is .Some(elem) {
+            let elem_raw_b = elem.raw()?
+            let elem_raw = std.text.from_utf8_slice(elem_raw_b) catch { std.Malformed { .. } => continue }
+            if parse_single_tool_object(server_id, elem_raw, updated_at) is .Some(tool) {
+                out.push(move tool)
+            }
+        }
+    }
+    if arr_res is .Err(_) {
+        fail .StoreError { message: "failed to parse tool entry from '$server_id'" }
+    }
+    out
+}
+
+priv fn parse_single_tool_object(
+    server_id: str,
+    elem_raw: str,
+    updated_at: str,
+) -> Option<sweat.core.CachedMcpTool> {
+    let bytes = std.bytes.of_str(elem_raw)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let kind_res = try cursor.kind()
+    let .Ok(kind) = kind_res else { return .None }
+    if kind != std.json.Kind.Object {
+        return .None
+    }
+
+    let tool_name = ""
+    let description = ""
+    let input_schema = "{}"
+
+    let scan_res = try {
+        while cursor.next_field()? is .Some(field) {
+            let key = field.key_str()?
+            if key == "name" {
+                tool_name = field.value.as_str()?
+            } else if key == "description" {
+                if (try field.value.as_str()) is .Ok(d) {
+                    description = d
+                }
+            } else if key == "inputSchema" || key == "input_schema" {
+                let raw_b = field.value.raw()?
+                if utf8_opt(raw_b) is .Some(s) {
+                    if !s.trim().is_empty() {
+                        input_schema = s.trim()
+                    }
+                }
+            } else {
+                let _ = field.value.raw()?
+            }
+        }
+    }
+    if scan_res is .Err(_) || tool_name.is_empty() {
+        return .None
+    }
+
+    .Some(sweat.core.CachedMcpTool {
+        server_id: server_id.clone(),
+        tool_name,
+        description,
+        input_schema,
+        updated_at: updated_at.clone(),
+    })
+}
+
+/// Extracts human-readable text and `isError` flag from a `tools/call` JSON-RPC result.
+pub fn parse_tool_call_result(
+    server_id: str,
+    tool_name: str,
+    result_raw: str,
+) -> McpCallOutput {
+    let is_error = false
+    let texts: Vec<str> = []
+
+    if (try std.json.Value.parse(result_raw)) is .Ok(root) {
+        if root.get_view("isError") is .Some(ev) {
+            if ev.as_bool() is .Some(b) {
+                is_error = b
+            }
+        }
+        if root.get_view("content") is .Some(cv) {
+            if cv.is_array() {
+                for i in 0..cv.len() {
+                    if cv.at_view(i) is .Some(item) {
+                        if item.get_view("text") is .Some(tv) {
+                            if tv.as_str() is .Some(t) {
+                                texts.push(t)
+                            }
+                        } else if item.get_view("data") is .Some(dv) {
+                            if dv.as_str() is .Some(d) {
+                                texts.push(d)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let text = if !texts.is_empty() {
+        std.text.join(texts, "\n")
+    } else {
+        std.json.format_pretty(result_raw) catch { std.json.Bad { .. } => result_raw.clone() }
+    }
+
+    McpCallOutput {
+        server_id: server_id.clone(),
+        tool_name: tool_name.clone(),
+        is_error,
+        text,
+        raw_result: result_raw.clone(),
+    }
+}
+
+priv fn has_env_override(extra: Vec<sweat.types.EnvVar>, key: str) -> bool {
+    for ev in extra {
+        if ev.key == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_valid_env_pair(key: str, val: str) -> bool {
+    if key.is_empty() || key.contains("=") {
+        return false
+    }
+    for i in 0..key.len() {
+        if key.byte(i) == 0u8 {
+            return false
+        }
+    }
+    for i in 0..val.len() {
+        if val.byte(i) == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn build_merged_env(extra: Vec<sweat.types.EnvVar>) -> Vec<str> needs { std.sys.Env } {
+    let merged: Vec<str> = []
+    let inherited = std.sys.Env.vars_bytes()
+    for entry in inherited {
+        let k_res = try entry.key.to_str()
+        let v_res = try entry.value.to_str()
+        if k_res is .Ok(k) {
+            if v_res is .Ok(v) {
+                if !has_env_override(extra, k) && is_valid_env_pair(k, v) {
+                    merged.push("$k=$v")
+                }
+            }
+        }
+    }
+    for ev in extra {
+        if is_valid_env_pair(ev.key, ev.value) {
+            merged.push("${ev.key}=${ev.value}")
+        }
+    }
+    merged
+}
+
+priv fn pop_next_line(mut pending: std.bytes.Bytes) -> Option<str> {
+    let n = pending.len()
+    let nl_opt: Option<u64> = for i in 0..n {
+        if pending.byte(i) == 10u8 {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let .Some(nl_pos) = nl_opt else { return .None }
+
+    let line_end = if nl_pos > 0u64 && pending.byte(nl_pos - 1u64) == 13u8 {
+        nl_pos - 1u64
+    } else {
+        nl_pos
+    }
+    let line = (try pending.to_str_range(0u64, line_end)).ok() ?? ""
+
+    let rem_start = nl_pos + 1u64
+    let rem_len = n - rem_start
+    if rem_len == 0u64 {
+        pending.clear()
+    } else {
+        let next_buf = std.bytes.Bytes.with_capacity(rem_len)
+        next_buf.push_bytes(pending.view_range(rem_start, n))
+        pending.clear()
+        pending.push_bytes(next_buf.view_of())
+    }
+    .Some(line)
+}
+
+priv fn write_stdio_line(
+    mut child: std.sys.IoChild,
+    server_id: str,
+    line: str,
+) fails { sweat.core.CoreError } {
+    let payload = "$line\n"
+    child.write_all(std.bytes.of_str(payload).view_of()) catch {
+        std.sys.IoError { .. } => {
+            fail .Io { message: "failed to write JSON-RPC message to MCP server '$server_id'" }
+        }
+    }
+}
+
+priv fn read_stdio_response(
+    mut child: std.sys.IoChild,
+    mut pending: std.bytes.Bytes,
+    server_id: str,
+    expected_id: str,
+) -> JsonRpcResponse fails { sweat.core.CoreError } {
+    let skipped: u64 = 0u64
+    while true {
+        while pop_next_line(mut pending) is .Some(line) {
+            if parse_jsonrpc_response(line) is .Some(resp) {
+                if resp.id_raw == expected_id {
+                    return resp
+                }
+            }
+            skipped += 1u64
+            if skipped > MAX_SKIPPED_LINES {
+                fail .Io {
+                    message: "MCP server '$server_id' emitted too many non-response lines waiting for id=$expected_id",
+                }
+            }
+        }
+
+        if pending.len() > MAX_PENDING_BYTES {
+            fail .Io { message: "MCP server '$server_id' response exceeded 8 MiB buffer limit" }
+        }
+
+        let n = child.read_stdout_within(mut pending, DEFAULT_STDIO_TIMEOUT_NS) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.TimedOut {
+                    fail .Io { message: "MCP server '$server_id' timed out waiting for response id=$expected_id" }
+                }
+                fail .Io { message: "I/O error reading from MCP server '$server_id'" }
+            }
+        }
+
+        if n == 0u64 {
+            if !pending.is_empty() {
+                let tail_opt = bytes_str_opt(pending)
+                pending.clear()
+                if tail_opt is .Some(tail) {
+                    if parse_jsonrpc_response(tail) is .Some(resp) {
+                        if resp.id_raw == expected_id {
+                            return resp
+                        }
+                    }
+                }
+            }
+            fail .Io { message: "MCP server '$server_id' closed stdout before responding to id=$expected_id" }
+        }
+    }
+    fail .Io { message: "MCP server '$server_id' terminated unexpectedly" }
+}
+
+/// Executes a single MCP JSON-RPC 2.0 session over stdio (`initialize` -> `notifications/initialized` -> `method`).
+pub fn invoke_stdio_mcp(
+    server: sweat.types.McpServer,
+    method: str,
+    params_json: str,
+) -> JsonRpcResponse needs { std.sys.Process, std.sys.Env } fails { sweat.core.CoreError } {
+    if server.command.trim().is_empty() {
+        fail .ManifestError { message: "MCP server '${server.id}' has neither 'command' nor 'url' configured" }
+    }
+    let cmd = std.sys.command(server.command)
+    for a in server.args {
+        std.sys.arg(mut cmd, a)
+    }
+    if !server.env.is_empty() {
+        cmd.env = .Some(build_merged_env(server.env))
+    }
+
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, spawn_opts) catch {
+        std.sys.IoError { .. } => {
+            fail .Io {
+                message: "failed to spawn MCP server '${server.id}' (command '${server.command}')",
+            }
+        }
+    }
+    defer std.sys.IoChild.abort(move child)
+
+    let pending = std.bytes.Bytes.new()
+
+    // 1. initialize (id = 1)
+    let init_req = encode_jsonrpc_request(1u64, "initialize", mcp_initialize_params_json())
+    write_stdio_line(mut child, server.id, init_req)?
+    let init_resp = read_stdio_response(mut child, mut pending, server.id, "1")?
+    if init_resp.is_error {
+        fail .Io {
+            message: "MCP server '${server.id}' rejected initialize (${init_resp.error_code}): ${init_resp.error_message}",
+        }
+    }
+
+    // 2. notifications/initialized
+    let notif = encode_jsonrpc_notification("notifications/initialized", "{}")
+    write_stdio_line(mut child, server.id, notif)?
+
+    // 3. Target request (id = 2)
+    let op_req = encode_jsonrpc_request(2u64, method, params_json)
+    write_stdio_line(mut child, server.id, op_req)?
+    let op_resp = read_stdio_response(mut child, mut pending, server.id, "2")?
+
+    // Polite stdin EOF close + short grace period before deferred abort cleans up.
+    child.close_stdin()
+    let wait_res = try child.wait_within(150_000_000u64)
+    if wait_res is .Ok(.Some(_)) {
+        return op_resp
+    }
+    op_resp
+}
+
+priv fn post_http_jsonrpc(
+    url: str,
+    body_json: str,
+    session_id: Option<str>,
+    expect_response: bool,
+) -> HttpRpcReply needs { http.Client } fails { sweat.core.CoreError } {
+    let req = http.ClientRequest.post(url)
+        .with_json_body(body_json)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 10_000u64,
+            headers_ms: 15_000u64,
+            total_ms: 30_000u64,
+            idle_ms: 15_000u64,
+        })
+    req = req.with_header("Accept", "application/json, text/event-stream") catch {
+        _ => fail .Io { message: "failed to set Accept header for MCP HTTP request" }
+    }
+    if session_id is .Some(sid) {
+        if !sid.is_empty() {
+            req = req.with_header("Mcp-Session-Id", sid) catch {
+                _ => fail .Io { message: "failed to set Mcp-Session-Id header" }
+            }
+        }
+    }
+
+    let resp = http.Client.execute(req) catch {
+        err => {
+            fail .Io { message: "MCP HTTP request to '$url' failed: ${err.describe()}" }
+        }
+    }
+
+    let next_sid: Option<str> = match resp.header("mcp-session-id") {
+        .Some(s) => .Some(s),
+        .None => resp.header("Mcp-Session-Id"),
+    }
+    let ct: str = match resp.header("content-type") {
+        .Some(s) => s,
+        .None => resp.header("Content-Type") ?? "",
+    }
+
+    if resp.status >= 400u16 {
+        fail .Io { message: "MCP HTTP server '$url' returned HTTP ${resp.status}" }
+    }
+    if !expect_response {
+        return HttpRpcReply {
+            session_id: next_sid,
+            response: .None,
+        }
+    }
+
+    let text = resp.text() catch {
+        _ => fail .Io { message: "MCP HTTP server '$url' returned non-UTF-8 response body" }
+    }
+    let extracted = extract_http_jsonrpc_body(text, ct)
+    let .Some(parsed) = parse_jsonrpc_response(extracted) else {
+        fail .Io { message: "MCP HTTP server '$url' did not return a valid JSON-RPC 2.0 response" }
+    }
+    HttpRpcReply {
+        session_id: next_sid,
+        response: .Some(parsed),
+    }
+}
+
+/// Executes an MCP JSON-RPC 2.0 session over HTTP using the active `http.Client` capability.
+pub fn invoke_http_mcp_with_client(
+    server: sweat.types.McpServer,
+    method: str,
+    params_json: str,
+) -> JsonRpcResponse needs { http.Client } fails { sweat.core.CoreError } {
+    // 1. initialize (id = 1)
+    let init_req = encode_jsonrpc_request(1u64, "initialize", mcp_initialize_params_json())
+    let init_reply = post_http_jsonrpc(server.url, init_req, .None, true)?
+    if init_reply.response is .Some(ir) {
+        if ir.is_error {
+            fail .Io {
+                message: "remote MCP server '${server.id}' rejected initialize (${ir.error_code}): ${ir.error_message}",
+            }
+        }
+    }
+
+    // 2. notifications/initialized (capture updated session ID if returned; stateless endpoints may reject)
+    let session_id = init_reply.session_id
+    let notif = encode_jsonrpc_notification("notifications/initialized", "{}")
+    if (try post_http_jsonrpc(server.url, notif, session_id, false)) is .Ok(notif_reply) {
+        if notif_reply.session_id is .Some(sid) {
+            session_id = .Some(sid)
+        }
+    }
+
+    // 3. Target request (id = 2)
+    let op_req = encode_jsonrpc_request(2u64, method, params_json)
+    let op_reply = post_http_jsonrpc(server.url, op_req, session_id, true)?
+    let .Some(op_resp) = op_reply.response else {
+        fail .Io { message: "remote MCP server '${server.id}' returned empty response for '$method'" }
+    }
+    op_resp
+}
+
+/// Executes an MCP JSON-RPC 2.0 session over HTTP using Blood's live `http.ClientFetch`.
+pub fn invoke_http_mcp(
+    server: sweat.types.McpServer,
+    method: str,
+    params_json: str,
+) -> JsonRpcResponse needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { sweat.core.CoreError } {
+    provide {
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig {
+            allow_http: true,
+            allow_private_ips: true,
+        }),
+    } {
+        invoke_http_mcp_with_client(server, method, params_json)?
+    }
+}
+
+/// Dispatches an upstream MCP JSON-RPC request over HTTP (if `server.url != ""`) or stdio.
+pub fn invoke_upstream_mcp(
+    server: sweat.types.McpServer,
+    method: str,
+    params_json: str,
+) -> JsonRpcResponse needs { std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { sweat.core.CoreError } {
+    if !server.url.trim().is_empty() {
+        return invoke_http_mcp(server, method, params_json)?
+    }
+    invoke_stdio_mcp(server, method, params_json)?
+}
+
+/// Queries `tools/list` from an upstream MCP server and returns normalized `CachedMcpTool` rows.
+pub fn fetch_server_tools(
+    server: sweat.types.McpServer,
+    updated_at: str,
+) -> Vec<sweat.core.CachedMcpTool> needs { std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { sweat.core.CoreError } {
+    let resp = invoke_upstream_mcp(server, "tools/list", "{}")?
+    if resp.is_error {
+        fail .Io {
+            message: "MCP server '${server.id}' tools/list error (${resp.error_code}): ${resp.error_message}",
+        }
+    }
+    parse_tools_list_result(server.id, resp.result_raw, updated_at)?
+}
+
+/// Invokes `tools/call` on an upstream MCP server and returns the decoded result.
+pub fn call_upstream_tool(
+    server: sweat.types.McpServer,
+    tool_name: str,
+    args_json: str,
+) -> McpCallOutput needs { std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { sweat.core.CoreError } {
+    let clean_args = validate_args_object_json(args_json)?
+    let params = std.bytes.Bytes.new()
+    params.push_str("{\"name\":")
+    std.json.push_str(mut params, tool_name)
+    params.push_str(",\"arguments\":")
+    params.push_str(clean_args)
+    params.push_str("}")
+    let params_str = params.to_str() catch {
+        std.Malformed { .. } => fail .InvalidArgs { message: "failed to encode tools/call params" }
+    }
+
+    let resp = invoke_upstream_mcp(server, "tools/call", params_str)?
+    if resp.is_error {
+        fail .Io {
+            message: "MCP server '${server.id}' tool '$tool_name' error (${resp.error_code}): ${resp.error_message}",
+        }
+    }
+    parse_tool_call_result(server.id, tool_name, resp.result_raw)
+}
+
+/// Validates that `raw` is empty (normalized to `"{}"`) or a valid JSON object.
+pub fn validate_args_object_json(raw: str) -> str fails { sweat.core.CoreError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return "{}"
+    }
+    let val = std.json.Value.parse(trimmed) catch {
+        std.json.Bad { .. } => {
+            fail .InvalidArgs { message: "--args must be a valid JSON object (e.g. '{\"path\":\".\"}')" }
+        }
+    }
+    if !val.is_object() {
+        fail .InvalidArgs { message: "--args must be a JSON object (not an array or scalar)" }
+    }
+    trimmed
+}
+
+/// Loads the manifest supplying MCP servers (`--global` -> `~/.sweat/global.yaml`,
+/// otherwise `opts.manifest_path`, falling back to `global.yaml` or empty manifest).
+pub fn load_mcp_manifest(
+    opts: sweat.core.GlobalOpts,
+    global_scope: bool,
+) -> sweat.types.Manifest needs { std.sys.Fs, std.sys.Env } fails { sweat.core.CoreError } {
+    let home = sweat.core.resolve_home_dir(opts)?
+    if global_scope {
+        return sweat.core.read_global_manifest(home)?
+    }
+    if sweat.core.fs_exists(opts.manifest_path) {
+        return sweat.core.read_manifest_file(opts.manifest_path)?
+    }
+    let global_path = sweat.core.global_manifest_path(home)
+    if sweat.core.fs_exists(global_path) {
+        return sweat.core.read_global_manifest(home)?
+    }
+    sweat.core.default_manifest()
+}
+
+priv fn enabled_mcp_servers(manifest: sweat.types.Manifest) -> Vec<sweat.types.McpServer> {
+    let out: Vec<sweat.types.McpServer> = []
+    for srv in manifest.mcp_servers {
+        if srv.enabled {
+            out.push(srv.clone())
+        }
+    }
+    out
+}
+
+priv fn find_enabled_server(
+    servers: Vec<sweat.types.McpServer>,
+    server_id: str,
+) -> Option<sweat.types.McpServer> {
+    for srv in servers {
+        if srv.id == server_id {
+            return .Some(srv.clone())
+        }
+    }
+    .None
+}
+
+priv fn to_tool_info(c: sweat.core.CachedMcpTool) -> McpToolInfo {
+    McpToolInfo {
+        server_id: c.server_id.clone(),
+        name: c.tool_name.clone(),
+        qualified_name: "${c.server_id}/${c.tool_name}",
+        description: c.description.clone(),
+        input_schema: c.input_schema.clone(),
+        updated_at: c.updated_at.clone(),
+    }
+}
+
+priv fn tool_matches_query(t: sweat.core.CachedMcpTool, needle: str) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    let qualified = "${t.server_id}/${t.tool_name}"
+    let gateway_name = "${t.server_id}__${t.tool_name}"
+    sweat.core.to_ascii_lower(t.server_id).contains(needle)
+        || sweat.core.to_ascii_lower(t.tool_name).contains(needle)
+        || sweat.core.to_ascii_lower(qualified).contains(needle)
+        || sweat.core.to_ascii_lower(gateway_name).contains(needle)
+        || sweat.core.to_ascii_lower(t.description).contains(needle)
+}
+
+/// Splits `<server>/<tool>`, `<server>__<tool>`, or bare `<tool>`.
+priv fn split_tool_spec(raw: str) -> SplitToolTarget fails { sweat.core.CoreError } {
+    let clean = raw.trim()
+    if clean.is_empty() {
+        fail .InvalidArgs { message: "tool specifier cannot be empty (expected <server>/<tool> or <tool>)" }
+    }
+    let slash_opt: Option<u64> = try { .Some(clean.find("/")?) } catch { NotFound { .. } => .None }
+    if slash_opt is .Some(pos) {
+        let srv = clean[0..pos].trim()
+        let tool = clean[(pos + 1u64)..clean.len()].trim()
+        if srv.is_empty() || tool.is_empty() {
+            fail .InvalidArgs { message: "invalid tool specifier '$raw' (expected <server>/<tool>)" }
+        }
+        return SplitToolTarget { server_id: srv, tool_name: tool, explicit_server: true }
+    }
+    let dunder_opt: Option<u64> = try { .Some(clean.find("__")?) } catch { NotFound { .. } => .None }
+    if dunder_opt is .Some(pos) {
+        let srv = clean[0..pos].trim()
+        let tool = clean[(pos + 2u64)..clean.len()].trim()
+        if !srv.is_empty() && !tool.is_empty() {
+            return SplitToolTarget { server_id: srv, tool_name: tool, explicit_server: true }
+        }
+    }
+    SplitToolTarget { server_id: "", tool_name: clean, explicit_server: false }
+}
+
+priv fn ensure_server_tools_cached(
+    db_path: str,
+    server: sweat.types.McpServer,
+    refresh: bool,
+) -> Vec<sweat.core.CachedMcpTool> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { sweat.core.CoreError } {
+    if !refresh {
+        let cached = sweat.core.list_cached_mcp_tools(db_path, server.id)?
+        if !cached.is_empty() {
+            return cached
+        }
+    }
+    let now = sweat.core.now_rfc3339()
+    let fresh = fetch_server_tools(server, now)?
+    sweat.core.replace_mcp_tools_for_server(db_path, server.id, fresh, now)?
+    fresh
+}
+
+/// Discovers and filters tools across all enabled MCP servers, backed by SQLite `mcp_tools_cache`.
+pub fn search_mcp_tools(
+    opts: sweat.core.GlobalOpts,
+    req: McpSearchQuery,
+) -> McpSearchOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { sweat.core.CoreError } {
+    let home = sweat.core.resolve_home_dir(opts)?
+    let db_path = sweat.core.ensure_home_layout(home)?
+    let manifest = load_mcp_manifest(opts, req.global_scope)?
+    let servers = enabled_mcp_servers(manifest)
+
+    let warnings: Vec<str> = []
+    for srv in servers {
+        let res = try ensure_server_tools_cached(db_path, srv, req.refresh)
+        if res is .Err(err) {
+            warnings.push("${srv.id}: ${sweat.core.format_error(err)}")
+        }
+    }
+
+    let cached_hits = sweat.core.search_cached_mcp_tools(db_path, req.query)?
+    let needle = sweat.core.to_ascii_lower(req.query.trim())
+    let tools: Vec<McpToolInfo> = []
+    for t in cached_hits {
+        if find_enabled_server(servers, t.server_id) is .Some(_) {
+            if tool_matches_query(t, needle) {
+                tools.push(to_tool_info(t))
+            }
+        }
+    }
+
+    McpSearchOutput {
+        query: req.query.trim(),
+        refreshed: req.refresh,
+        count: tools.len(),
+        tools,
+        warnings,
+    }
+}
+
+/// Inspects a single MCP tool (`<server>/<tool>` or unique bare `<tool>`), populating cache on miss.
+pub fn inspect_mcp_tool(
+    opts: sweat.core.GlobalOpts,
+    req: McpInspectQuery,
+) -> McpToolInfo needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { sweat.core.CoreError } {
+    let home = sweat.core.resolve_home_dir(opts)?
+    let db_path = sweat.core.ensure_home_layout(home)?
+    let manifest = load_mcp_manifest(opts, req.global_scope)?
+    let servers = enabled_mcp_servers(manifest)
+    let target = split_tool_spec(req.spec)?
+
+    if target.explicit_server {
+        let .Some(srv) = find_enabled_server(servers, target.server_id) else {
+            fail .NotFound {
+                message: "enabled MCP server '${target.server_id}' not found in manifest",
+            }
+        }
+        if !req.refresh {
+            if sweat.core.get_cached_mcp_tool(db_path, srv.id, target.tool_name)? is .Some(hit) {
+                return to_tool_info(hit)
+            }
+        }
+        let fresh = ensure_server_tools_cached(db_path, srv, true)?
+        for t in fresh {
+            if t.tool_name == target.tool_name {
+                return to_tool_info(t)
+            }
+        }
+        fail .NotFound {
+            message: "MCP tool '${target.server_id}/${target.tool_name}' not found",
+        }
+    }
+
+    let matches: Vec<McpToolInfo> = []
+    for srv in servers {
+        let res = try ensure_server_tools_cached(db_path, srv, req.refresh)
+        if res is .Ok(srv_tools) {
+            for t in srv_tools {
+                if t.tool_name == target.tool_name {
+                    matches.push(to_tool_info(t))
+                }
+            }
+        }
+    }
+
+    if matches.is_empty() {
+        fail .NotFound {
+            message: "MCP tool '${target.tool_name}' not found across enabled servers",
+        }
+    }
+    if matches.len() > 1u64 {
+        let names: Vec<str> = []
+        for m in matches {
+            names.push(m.qualified_name.clone())
+        }
+        let joined = std.text.join(names, ", ")
+        fail .InvalidArgs {
+            message: "ambiguous tool '${target.tool_name}' found in multiple servers ($joined); specify <server>/<tool>",
+        }
+    }
+    matches[0].clone()
+}
+
+/// Calls an upstream MCP tool (`<server>/<tool>`, `<server>__<tool>`, or unique bare `<tool>`).
+pub fn call_mcp_tool(
+    opts: sweat.core.GlobalOpts,
+    global_scope: bool,
+    spec: str,
+    args_json: str,
+) -> McpCallOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { sweat.core.CoreError } {
+    let clean_args = validate_args_object_json(args_json)?
+    let manifest = load_mcp_manifest(opts, global_scope)?
+    let servers = enabled_mcp_servers(manifest)
+    let target = split_tool_spec(spec)?
+
+    let resolved_server_id = target.server_id.clone()
+    let resolved_tool = target.tool_name.clone()
+
+    if !target.explicit_server {
+        let info = inspect_mcp_tool(
+            opts,
+            McpInspectQuery {
+                spec: spec.clone(),
+                refresh: false,
+                global_scope,
+            },
+        )?
+        resolved_server_id = info.server_id
+        resolved_tool = info.name
+    }
+
+    let .Some(srv) = find_enabled_server(servers, resolved_server_id) else {
+        fail .NotFound {
+            message: "enabled MCP server '$resolved_server_id' not found in manifest",
+        }
+    }
+    call_upstream_tool(srv, resolved_tool, clean_args)?
+}
+
+priv fn push_gateway_tool_def(
+    mut out: std.bytes.Bytes,
+    name: str,
+    description: str,
+    schema_raw: str,
+) {
+    let valid_schema = if (try std.json.Value.parse(schema_raw)) is .Ok(v) {
+        if v.is_object() { schema_raw.trim() } else { "{\"type\":\"object\"}" }
+    } else {
+        "{\"type\":\"object\"}"
+    }
+    out.push_str("{\"name\":")
+    std.json.push_str(mut out, name)
+    out.push_str(",\"description\":")
+    std.json.push_str(mut out, description)
+    out.push_str(",\"inputSchema\":")
+    out.push_str(valid_schema)
+    out.push_str("}")
+}
+
+priv fn build_gateway_tools_list_json(
+    ctx: GatewayContext,
+) -> str needs { std.sys.Fs, std.sys.Env } fails { sweat.core.CoreError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"tools\":[")
+
+    push_gateway_tool_def(
+        mut out,
+        "sweat_mcp_search",
+        "Search available tools across all enabled Sweat MCP servers (SQLite cached).",
+        "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Optional case-insensitive filter\"},\"refresh\":{\"type\":\"boolean\",\"description\":\"Force upstream re-discovery\"}}}",
+    )
+    out.push_str(",")
+    push_gateway_tool_def(
+        mut out,
+        "sweat_mcp_inspect",
+        "Inspect full description and JSON inputSchema of an MCP tool (<server>/<tool> or unique <tool>).",
+        "{\"type\":\"object\",\"properties\":{\"tool\":{\"type\":\"string\",\"description\":\"Tool identifier as <server>/<tool> or unique <tool>\"}},\"required\":[\"tool\"]}",
+    )
+    out.push_str(",")
+    push_gateway_tool_def(
+        mut out,
+        "sweat_mcp_call",
+        "Invoke a tool on an enabled upstream MCP server via Sweat Gateway.",
+        "{\"type\":\"object\",\"properties\":{\"tool\":{\"type\":\"string\",\"description\":\"Tool identifier as <server>/<tool> or unique <tool>\"},\"arguments\":{\"type\":\"object\",\"description\":\"JSON arguments object passed to the tool\"}},\"required\":[\"tool\"]}",
+    )
+
+    // Append all cached upstream tools for currently enabled servers prefixed as `<server>__<tool>`.
+    let home = sweat.core.resolve_home_dir(ctx.opts)?
+    let db_path = std.path.join(home, "index.db")
+    if sweat.core.fs_exists(db_path) {
+        let manifest = load_mcp_manifest(ctx.opts, ctx.global_scope)?
+        let servers = enabled_mcp_servers(manifest)
+        for srv in servers {
+            let cached_res = try sweat.core.list_cached_mcp_tools(db_path, srv.id)
+            if cached_res is .Ok(cached_tools) {
+                for t in cached_tools {
+                    out.push_str(",")
+                    let prefixed = "${t.server_id}__${t.tool_name}"
+                    let desc = if t.description.is_empty() {
+                        "[${t.server_id}] ${t.tool_name}"
+                    } else {
+                        "[${t.server_id}] ${t.description}"
+                    }
+                    push_gateway_tool_def(mut out, prefixed, desc, t.input_schema)
+                }
+            }
+        }
+    }
+
+    out.push_str("]}")
+    out.to_str() catch { std.Malformed { .. } => "{\"tools\":[]}" }
+}
+
+priv fn wrap_mcp_text_result(text: str, is_error: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
+    std.json.push_str(mut out, text)
+    out.push_str("}],\"isError\":")
+    out.push_str(if is_error { "true" } else { "false" })
+    out.push_str("}")
+    out.to_str() catch { std.Malformed { .. } => "{\"content\":[],\"isError\":true}" }
+}
+
+priv fn extract_json_raw_field(obj_json: str, target_key: str) -> Option<str> {
+    let bytes = std.bytes.of_str(obj_json)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let kind_res = try cursor.kind()
+    let .Ok(kind) = kind_res else { return .None }
+    if kind != std.json.Kind.Object {
+        return .None
+    }
+    let found: Option<str> = .None
+    let scan_res = try {
+        while cursor.next_field()? is .Some(field) {
+            let key = field.key_str()?
+            if key == target_key {
+                let raw_b = field.value.raw()?
+                if utf8_opt(raw_b) is .Some(s) {
+                    found = .Some(s.trim())
+                }
+            } else {
+                let _ = field.value.raw()?
+            }
+        }
+    }
+    if scan_res is .Err(_) {
+        return .None
+    }
+    found
+}
+
+priv fn dispatch_gateway_tools_call(
+    ctx: GatewayContext,
+    id_raw: str,
+    params_raw: str,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let params_val = std.json.Value.parse(params_raw) catch {
+        std.json.Bad { .. } => return encode_jsonrpc_error(id_raw, -32602, "invalid params JSON for tools/call")
+    }
+    if !params_val.is_object() {
+        return encode_jsonrpc_error(id_raw, -32602, "tools/call params must be a JSON object")
+    }
+    let tool_name = ""
+    if params_val.get_view("name") is .Some(nv) {
+        if nv.as_str() is .Some(s) {
+            tool_name = s.trim()
+        }
+    }
+    if tool_name.is_empty() {
+        return encode_jsonrpc_error(id_raw, -32602, "tools/call params missing required 'name'")
+    }
+    let args_raw = extract_json_raw_field(params_raw, "arguments") ?? "{}"
+    let args_val = std.json.Value.parse(args_raw) catch {
+        std.json.Bad { .. } => return encode_jsonrpc_error(id_raw, -32602, "tools/call 'arguments' must be valid JSON")
+    }
+
+    if tool_name == "sweat_mcp_search" {
+        let query = ""
+        let refresh = false
+        if args_val.get_view("query") is .Some(qv) {
+            if qv.as_str() is .Some(s) { query = s }
+        }
+        if args_val.get_view("refresh") is .Some(rv) {
+            if rv.as_bool() is .Some(b) { refresh = b }
+        }
+        let res = try search_mcp_tools(
+            ctx.opts,
+            McpSearchQuery {
+                query,
+                refresh,
+                global_scope: ctx.global_scope,
+            },
+        )
+        return match res {
+            .Ok(out) => encode_jsonrpc_result(id_raw, wrap_mcp_text_result(std.json.encode(out), false)),
+            .Err(err) => encode_jsonrpc_result(id_raw, wrap_mcp_text_result(sweat.core.format_error(err), true)),
+        }
+    }
+
+    if tool_name == "sweat_mcp_inspect" {
+        let spec = ""
+        let refresh = false
+        if args_val.get_view("tool") is .Some(tv) {
+            if tv.as_str() is .Some(s) { spec = s.trim() }
+        }
+        if spec.is_empty() {
+            if args_val.get_view("name") is .Some(nv) {
+                if nv.as_str() is .Some(s) { spec = s.trim() }
+            }
+        }
+        if args_val.get_view("refresh") is .Some(rv) {
+            if rv.as_bool() is .Some(b) { refresh = b }
+        }
+        if spec.is_empty() {
+            return encode_jsonrpc_error(id_raw, -32602, "sweat_mcp_inspect requires 'tool' argument")
+        }
+        let res = try inspect_mcp_tool(
+            ctx.opts,
+            McpInspectQuery {
+                spec,
+                refresh,
+                global_scope: ctx.global_scope,
+            },
+        )
+        return match res {
+            .Ok(info) => encode_jsonrpc_result(id_raw, wrap_mcp_text_result(std.json.encode(info), false)),
+            .Err(err) => encode_jsonrpc_result(id_raw, wrap_mcp_text_result(sweat.core.format_error(err), true)),
+        }
+    }
+
+    if tool_name == "sweat_mcp_call" {
+        let spec = ""
+        if args_val.get_view("tool") is .Some(tv) {
+            if tv.as_str() is .Some(s) { spec = s.trim() }
+        }
+        if spec.is_empty() {
+            return encode_jsonrpc_error(id_raw, -32602, "sweat_mcp_call requires 'tool' argument")
+        }
+        let inner_args = extract_json_raw_field(args_raw, "arguments") ?? "{}"
+        let res = try call_mcp_tool(ctx.opts, ctx.global_scope, spec, inner_args)
+        return match res {
+            .Ok(call_out) => encode_jsonrpc_result(id_raw, format_upstream_call_result(call_out)),
+            .Err(err) => encode_jsonrpc_result(id_raw, wrap_mcp_text_result(sweat.core.format_error(err), true)),
+        }
+    }
+
+    // Direct proxied upstream tool: `<server>__<tool>`
+    let dunder_opt: Option<u64> = try { .Some(tool_name.find("__")?) } catch { NotFound { .. } => .None }
+    if dunder_opt is .Some(_) {
+        let res = try call_mcp_tool(ctx.opts, ctx.global_scope, tool_name, args_raw)
+        return match res {
+            .Ok(call_out) => encode_jsonrpc_result(id_raw, format_upstream_call_result(call_out)),
+            .Err(err) => encode_jsonrpc_result(id_raw, wrap_mcp_text_result(sweat.core.format_error(err), true)),
+        }
+    }
+
+    encode_jsonrpc_error(id_raw, -32602, "unknown tool '$tool_name'")
+}
+
+priv fn format_upstream_call_result(out: McpCallOutput) -> str {
+    if (try std.json.Value.parse(out.raw_result)) is .Ok(v) {
+        if v.is_object() && v.get_view("content") is .Some(_) {
+            return out.raw_result.clone()
+        }
+    }
+    wrap_mcp_text_result(out.text, out.is_error)
+}
+
+/// Processes a single MCP JSON-RPC 2.0 request line against the local Sweat gateway.
+/// Returns `.None` for notifications (no response required), or `.Some(response_json)`.
+pub fn handle_gateway_message(
+    ctx: GatewayContext,
+    raw_message: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let trimmed = raw_message.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let req = parse_jsonrpc_request(trimmed) catch {
+        err => {
+            return .Some(encode_jsonrpc_error("null", -32700, sweat.core.format_error(err)))
+        }
+    }
+
+    // Notifications (no id, or notifications/*) produce no response.
+    if !req.has_id || req.method.starts_with("notifications/") {
+        return .None
+    }
+
+    if req.method == "initialize" {
+        let res_json = "{\"protocolVersion\":\"$MCP_PROTOCOL_VERSION\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"$GATEWAY_SERVER_NAME\",\"version\":\"$GATEWAY_SERVER_VERSION\"}}"
+        return .Some(encode_jsonrpc_result(req.id_raw, res_json))
+    }
+
+    if req.method == "ping" {
+        return .Some(encode_jsonrpc_result(req.id_raw, "{}"))
+    }
+
+    if req.method == "tools/list" {
+        let list_res = try build_gateway_tools_list_json(ctx)
+        return match list_res {
+            .Ok(json_str) => .Some(encode_jsonrpc_result(req.id_raw, json_str)),
+            .Err(err) => .Some(encode_jsonrpc_error(req.id_raw, -32603, sweat.core.format_error(err))),
+        }
+    }
+
+    if req.method == "tools/call" {
+        return .Some(dispatch_gateway_tools_call(ctx, req.id_raw, req.params_raw))
+    }
+
+    .Some(encode_jsonrpc_error(req.id_raw, -32601, "method not found: '${req.method}'"))
+}
+
+/// Runs the stdio JSON-RPC 2.0 MCP gateway loop reading newline-delimited messages from stdin
+/// and writing responses to stdout until EOF.
+pub fn serve_gateway_stdio(
+    ctx: GatewayContext,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { sweat.core.CoreError } {
+    let pending = std.bytes.Bytes.new()
+    while true {
+        while pop_next_line(mut pending) is .Some(line) {
+            if handle_gateway_message(ctx, line) is .Some(resp_json) {
+                let wire = "$resp_json\n"
+                std.sys.Stdio.write_out(std.bytes.of_str(wire).view_of()) catch {
+                    std.sys.IoError { .. } => {
+                        fail .Io { message: "failed to write JSON-RPC response to stdout" }
+                    }
+                }
+            }
+        }
+
+        let n = std.sys.Stdio.read_in(mut pending) catch {
+            std.sys.IoError { .. } => {
+                fail .Io { message: "failed to read JSON-RPC request from stdin" }
+            }
+        }
+        if n == 0u64 {
+            if !pending.is_empty() {
+                let tail_opt = bytes_str_opt(pending)
+                pending.clear()
+                if tail_opt is .Some(tail) {
+                    if handle_gateway_message(ctx, tail) is .Some(resp_json) {
+                        let wire = "$resp_json\n"
+                        std.sys.Stdio.write_out(std.bytes.of_str(wire).view_of()) catch {
+                            std.sys.IoError { .. } => {
+                                fail .Io { message: "failed to write final JSON-RPC response to stdout" }
+                            }
+                        }
+                    }
+                }
+            }
+            break
+        }
+    }
+}
+
+priv fn parse_bind_host(host: str) -> u32 fails { sweat.core.CoreError } {
+    let clean = sweat.core.to_ascii_lower(host.trim())
+    if clean.is_empty() || clean == "localhost" {
+        return http.LOOPBACK
+    }
+    match http.parse_ip(clean) {
+        .Some(.V4 { addr }) => addr,
+        _ => fail .InvalidArgs {
+            message: "unsupported --host '$host' (expected IPv4 address such as 127.0.0.1, 0.0.0.0, or localhost)",
+        },
+    }
+}
+
+priv fn mcp_json_http_response(status: u16, json_body: str) -> http.Response {
+    http.Response {
+        status,
+        content_type: "application/json; charset=utf-8",
+        headers: "Cache-Control: no-store\r\n",
+        body: http.Body.Text(json_body.clone()),
+    }
+}
+
+priv fn mcp_http_err(status: u16, code: str, message: str) -> http.Response {
+    let env = HttpErrorEnvelope {
+        ok: false,
+        error: HttpErrorBody { code: code.clone(), message: message.clone() },
+    }
+    mcp_json_http_response(status, std.json.encode(env))
+}
+
+/// Registers HTTP gateway routes (`GET /health` and `POST /mcp`).
+pub fn register_http_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/health", ROUTE_MCP_HEALTH)?
+    b.add(.Post, "/mcp", ROUTE_MCP_RPC)?
+}
+
+/// Dispatches one HTTP request for the `sweat serve --http` gateway.
+pub fn handle_http_request(
+    ctx: GatewayContext,
+    mut req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    if req.match_status == 405u16 {
+        return mcp_http_err(405u16, "METHOD_NOT_ALLOWED", "method not allowed")
+    }
+    if req.match_status != 200u16 || req.route_id == http.NO_ROUTE {
+        return mcp_http_err(404u16, "NOT_FOUND", "endpoint not found (supported: GET /health, POST /mcp)")
+    }
+
+    match req.route_id {
+        ROUTE_MCP_HEALTH => {
+            let enabled_count: u64 = 0u64
+            if (try load_mcp_manifest(ctx.opts, ctx.global_scope)) is .Ok(m) {
+                enabled_count = enabled_mcp_servers(m).len()
+            }
+            let payload = HealthPayload {
+                ok: true,
+                status: "healthy",
+                server: GATEWAY_SERVER_NAME,
+                version: GATEWAY_SERVER_VERSION,
+                backend: ctx.backend.clone(),
+                transport: "http",
+                enabled_servers: enabled_count,
+            }
+            mcp_json_http_response(200u16, std.json.encode(payload))
+        },
+        ROUTE_MCP_RPC => {
+            let body_str = std.text.from_utf8_slice(req.body_bytes()) catch {
+                std.Malformed { .. } => {
+                    return mcp_json_http_response(
+                        400u16,
+                        encode_jsonrpc_error("null", -32700, "request body must be valid UTF-8"),
+                    )
+                }
+            }
+            match handle_gateway_message(ctx, body_str) {
+                .Some(resp_json) => mcp_json_http_response(200u16, resp_json),
+                .None => http.Response {
+                    status: 202u16,
+                    content_type: "application/json; charset=utf-8",
+                    headers: "Cache-Control: no-store\r\n",
+                    body: http.Body.Text(""),
+                },
+            }
+        },
+        _ => mcp_http_err(404u16, "NOT_FOUND", "endpoint not found"),
+    }
+}
+
+/// Native Blood `http.App` layer for `sweat serve --http`.
+pub layer SweatMcpHttpApp(ctx: GatewayContext): http.App needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_http_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        handle_http_request(ctx, mut req)
+    }
+}
+
+/// Starts the native HTTP MCP gateway server (`POST /mcp`, `GET /health`) until SIGINT/SIGTERM.
+pub fn serve_gateway_http(
+    ctx: GatewayContext,
+    host: str,
+    port: u16,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { sweat.core.CoreError } {
+    let bind_addr = parse_bind_host(host)?
+    let listener = http.listen_on(bind_addr, port) catch {
+        std.sys.IoError { .. } => {
+            fail .Io {
+                message: "failed to bind MCP HTTP gateway on $host:$port (port may already be in use)",
+            }
+        }
+    }
+    defer { std.sys.Net.close(move listener) ?? () }
+
+    let signals = std.sys.Signals.open([.Int, .Term]) catch {
+        std.sys.IoError { .. } => {
+            fail .Io { message: "failed to register OS signal handler for sweat serve" }
+        }
+    }
+    defer { signals.close() ?? () }
+
+    let startup_text = if ctx.opts.json {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"ok\":true,\"command\":\"serve\",\"data\":{\"transport\":\"http\",\"backend\":\"native\",\"host\":")
+        std.json.push_str(mut out, host)
+        out.push_str(",\"port\":")
+        out.push_u64(port.to_u64())
+        out.push_str(",\"endpoint\":\"http://")
+        out.push_str(host)
+        out.push_str(":")
+        out.push_u64(port.to_u64())
+        out.push_str("/mcp\",\"health\":\"http://")
+        out.push_str(host)
+        out.push_str(":")
+        out.push_u64(port.to_u64())
+        out.push_str("/health\"}}\n")
+        out.to_str() catch { std.Malformed { .. } => "{}\n" }
+    } else {
+        "Sweat MCP Gateway ($GATEWAY_SERVER_VERSION) — native HTTP transport\n  MCP:      http://$host:$port/mcp\n  Health:   http://$host:$port/health\nPress Ctrl+C to stop.\n"
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str(startup_text).view_of()) catch {
+        std.sys.IoError { .. } => {
+            fail .Io { message: "failed to write startup banner to stdout" }
+        }
+    }
+
+    provide { SweatMcpHttpApp(ctx) } {
+        http.serve_on_signals(
+            listener,
+            signals,
+            http.ServeOptions { addr: bind_addr },
+            { _ => http.TickAction.Continue },
+        ) catch {
+            std.sys.IoError { .. } => {
+                fail .Io { message: "MCP HTTP gateway stopped due to I/O error" }
+            }
+            _ => {
+                fail .Io { message: "failed to compile MCP HTTP gateway route table" }
+            }
+        }
+    }
+}
+
+/// Entry point for `sweat serve`: handles `--backend mcpfs` fallback and dispatches to stdio or HTTP.
+pub fn run_serve(
+    opts: sweat.core.GlobalOpts,
+    serve_opts: ServeOpts,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { sweat.core.CoreError } {
+    let backend = sweat.core.to_ascii_lower(serve_opts.backend.trim())
+    if backend != "native" && backend != "mcpfs" {
+        fail .InvalidArgs {
+            message: "unsupported --backend '${serve_opts.backend}' (expected 'native' or 'mcpfs')",
+        }
+    }
+    if backend == "mcpfs" {
+        std.sys.Stdio.eprintln(
+            "notice: --backend mcpfs (optional Linux FUSE backend) is not yet available; falling back to native MCP gateway backend.",
+        )
+    }
+
+    let ctx = GatewayContext {
+        opts: opts.clone(),
+        global_scope: serve_opts.global_scope,
+        backend: "native",
+    }
+
+    if serve_opts.http_mode {
+        serve_gateway_http(ctx, serve_opts.host, serve_opts.port)?
+    } else {
+        serve_gateway_stdio(ctx)?
+    }
+}
