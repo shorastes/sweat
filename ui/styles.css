@@ -2662,7 +2662,97 @@ kbd {
 
 .harness-form-submit {
   display: flex;
-  align-items: flex-end;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.smart-route-pill {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 11px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+  transition: background-color var(--t-fast), border-color var(--t-fast), color var(--t-fast), box-shadow var(--t-fast);
+}
+
+.smart-route-pill:hover {
+  border-color: #3F3F46;
+  color: var(--text-primary);
+  background: var(--bg-elevated);
+}
+
+.smart-route-pill:focus-within {
+  outline: 2px solid var(--accent-crimson);
+  outline-offset: 2px;
+}
+
+.smart-route-pill.is-active,
+.smart-route-pill:has(.smart-route-checkbox:checked) {
+  background: rgba(220, 38, 38, 0.08);
+  border-color: var(--border-accent);
+  color: var(--text-primary);
+}
+
+.smart-route-checkbox {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  pointer-events: none;
+}
+
+.smart-route-switch {
+  display: inline-flex;
+  align-items: center;
+  width: 28px;
+  height: 16px;
+  padding: 2px;
+  border-radius: var(--radius-pill);
+  background: #27272A;
+  border: 1px solid #323238;
+  flex-shrink: 0;
+  transition: background-color var(--t-fast), border-color var(--t-fast), box-shadow var(--t-fast);
+}
+
+.smart-route-thumb {
+  display: block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #A1A1AA;
+  transform: translateX(0);
+  transition: transform var(--t-fast), background-color var(--t-fast);
+}
+
+.smart-route-checkbox:checked + .smart-route-switch {
+  background: var(--accent-crimson);
+  border-color: var(--accent-rose);
+  box-shadow: 0 0 0 2px var(--accent-crimson-soft);
+}
+
+.smart-route-checkbox:checked + .smart-route-switch .smart-route-thumb {
+  background: #FFFFFF;
+  transform: translateX(12px);
+}
+
+.smart-route-checkbox:disabled + .smart-route-switch {
+  opacity: 0.55;
+}
+
+.smart-route-label {
+  line-height: 1;
 }
 
 .btn-harness-submit {
@@ -3203,6 +3293,95 @@ kbd {
   overflow: auto;
 }
 
+.forge-bundle {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  background: var(--bg-inset);
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.forge-bundle-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.forge-bundle-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.forge-bundle-repo {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.forge-bundle-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.forge-bundle-close {
+  width: 26px;
+  height: 26px;
+}
+
+.forge-bundle-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 10px;
+}
+
+.forge-bundle-block {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
+  overflow: hidden;
+}
+
+.forge-bundle-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+  color: var(--text-secondary);
+}
+
+.forge-bundle-pre {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 240px;
+  overflow: auto;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.profile-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
 /* Image Studio */
 .harness-image-controls {
   display: grid;
@@ -3415,7 +3594,8 @@ kbd {
   .harness-form-controls,
   .harness-probe-form,
   .harness-image-controls,
-  .harness-forge-row {
+  .harness-forge-row,
+  .forge-bundle-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 

@@ -829,6 +829,22 @@
                 </div>
 
                 <div class="harness-form-submit">
+                  <label
+                    class="smart-route-pill"
+                    for="harness-smart-route"
+                    title="Route mechanical tasks to local Ollama workers and complex tasks to cloud workers"
+                  >
+                    <input
+                      type="checkbox"
+                      id="harness-smart-route"
+                      class="smart-route-checkbox"
+                    >
+                    <span class="smart-route-switch" aria-hidden="true">
+                      <span class="smart-route-thumb"></span>
+                    </span>
+                    <span class="smart-route-label">Smart Route</span>
+                  </label>
+
                   <button type="submit" id="btn-harness-run" class="btn btn-primary btn-harness-submit">
                     <span class="btn-spinner" aria-hidden="true" hidden></span>
                     <svg class="btn-icon run-default-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -1084,7 +1100,7 @@
             <div id="harness-forge-preview" class="forge-preview" hidden>
               <div class="forge-preview-head">
                 <div class="forge-preview-meta">
-                  <span class="kind-badge">FORGED</span>
+                  <span id="harness-forge-preview-badge" class="kind-badge">FORGED</span>
                   <span id="harness-forge-preview-name" class="mono forge-preview-title">—</span>
                   <span id="harness-forge-preview-path" class="mono forge-preview-path truncate"></span>
                 </div>
@@ -1093,9 +1109,58 @@
                     <button type="button" class="segment-btn is-active" data-forge-mode="rendered">Rendered</button>
                     <button type="button" class="segment-btn" data-forge-mode="raw">Raw</button>
                   </div>
+                  <button
+                    type="button"
+                    id="btn-harness-forge-export-bundle"
+                    class="btn btn-ghost btn-xs"
+                    title="Export sweat-registry PR bundle for this profile"
+                  >Export PR Bundle</button>
                   <button type="button" id="btn-harness-forge-copy" class="btn btn-secondary btn-xs">Copy</button>
                 </div>
               </div>
+
+              <!-- Registry PR Bundle Output (shown after Export PR Bundle) -->
+              <div id="harness-forge-bundle" class="forge-bundle" hidden>
+                <div class="forge-bundle-head">
+                  <div class="forge-bundle-title-row">
+                    <span class="kind-badge">REGISTRY PR BUNDLE</span>
+                    <span class="mono forge-bundle-repo">shorastes/sweat-registry</span>
+                  </div>
+                  <div class="forge-bundle-actions">
+                    <button type="button" id="btn-harness-bundle-copy-json" class="btn btn-primary btn-xs">
+                      <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <rect width="14" height="14" x="8" y="8" rx="2" ry="2"></rect>
+                        <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path>
+                      </svg>
+                      <span class="btn-label">Copy JSON</span>
+                    </button>
+                    <button type="button" id="btn-harness-bundle-copy-pr" class="btn btn-secondary btn-xs">Copy PR Steps</button>
+                    <button type="button" id="btn-harness-bundle-close" class="icon-btn forge-bundle-close" aria-label="Hide PR bundle" title="Hide PR bundle">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <line x1="18" y1="6" x2="6" y2="18"></line>
+                        <line x1="6" y1="6" x2="18" y2="18"></line>
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="forge-bundle-grid">
+                  <div class="forge-bundle-block">
+                    <div class="forge-bundle-block-head mono">
+                      <span>registry.json ENTRY</span>
+                    </div>
+                    <pre id="harness-forge-bundle-json" class="forge-bundle-pre mono"></pre>
+                  </div>
+
+                  <div class="forge-bundle-block">
+                    <div class="forge-bundle-block-head mono">
+                      <span>sweat-registry PR INSTRUCTIONS</span>
+                    </div>
+                    <pre id="harness-forge-bundle-instructions" class="forge-bundle-pre mono"></pre>
+                  </div>
+                </div>
+              </div>
+
               <div id="harness-forge-preview-body" class="forge-preview-body"></div>
             </div>
           </div>

@@ -193,6 +193,7 @@
       runsFilter: "all",
       runsQuery: "",
       expandedRuns: {},
+      smartRoute: false,
       runningTask: false,
       rollbackArmed: false,
       rollbackRunning: false,
@@ -216,6 +217,8 @@
       forgingProfile: false,
       forgedPreview: null,
       forgedPreviewMode: "rendered",
+      exportingBundleName: "",
+      publishBundle: null,
 
       generatingImage: false,
       activeImage: null,
@@ -367,6 +370,7 @@
     harnessPromptInput: $("harness-prompt-input"),
     harnessWorkerSelect: $("harness-worker-select"),
     harnessProfileSelect: $("harness-profile-select"),
+    harnessSmartRoute: $("harness-smart-route"),
     btnHarnessRun: $("btn-harness-run"),
     harnessRunFeedback: $("harness-run-feedback"),
     harnessRunsCount: $("harness-runs-count"),
@@ -395,10 +399,18 @@
     btnHarnessForge: $("btn-harness-forge"),
     harnessForgeFeedback: $("harness-forge-feedback"),
     harnessForgePreview: $("harness-forge-preview"),
+    harnessForgePreviewBadge: $("harness-forge-preview-badge"),
     harnessForgePreviewName: $("harness-forge-preview-name"),
     harnessForgePreviewPath: $("harness-forge-preview-path"),
     harnessForgePreviewMode: $("harness-forge-preview-mode"),
+    btnHarnessForgeExportBundle: $("btn-harness-forge-export-bundle"),
     btnHarnessForgeCopy: $("btn-harness-forge-copy"),
+    harnessForgeBundle: $("harness-forge-bundle"),
+    btnHarnessBundleCopyJson: $("btn-harness-bundle-copy-json"),
+    btnHarnessBundleCopyPr: $("btn-harness-bundle-copy-pr"),
+    btnHarnessBundleClose: $("btn-harness-bundle-close"),
+    harnessForgeBundleJson: $("harness-forge-bundle-json"),
+    harnessForgeBundleInstructions: $("harness-forge-bundle-instructions"),
     harnessForgePreviewBody: $("harness-forge-preview-body"),
     harnessProfilesFilters: $("harness-profiles-filters"),
     harnessProfilesSearch: $("harness-profiles-search"),
@@ -3689,34 +3701,88 @@
     dom.harnessRoutersGrid.innerHTML = filteredCards.join("");
   }
 
+  function formatPrettyJsonText(rawText) {
+    const str = typeof rawText === "string" ? rawText : JSON.stringify(rawText || {}, null, 2);
+    try {
+      return JSON.stringify(JSON.parse(str), null, 2);
+    } catch (_err) {
+      return str;
+    }
+  }
+
   function renderForgedProfilePreview() {
     if (!dom.harnessForgePreview) return;
     const forged = state.harness.forgedPreview;
-    if (!forged) {
+    const bundle = state.harness.publishBundle;
+    if (!forged && !bundle) {
       dom.harnessForgePreview.hidden = true;
       return;
     }
 
+    const activeName = (forged && forged.name) || (bundle && bundle.name) || "profile";
+    const activePath = (forged && forged.path) || "";
+    const activeContent = (forged && forged.content) || (bundle && bundle.markdown) || "";
+    const hasBundleForActive = Boolean(bundle && bundle.name === activeName);
+    const isExportingActive = Boolean(
+      state.harness.exportingBundleName && state.harness.exportingBundleName === activeName
+    );
+
     dom.harnessForgePreview.hidden = false;
+    if (dom.harnessForgePreviewBadge) {
+      dom.harnessForgePreviewBadge.textContent = hasBundleForActive ? "PR BUNDLE" : "FORGED";
+    }
     if (dom.harnessForgePreviewName) {
-      dom.harnessForgePreviewName.textContent = forged.name || "profile";
+      dom.harnessForgePreviewName.textContent = activeName;
     }
     if (dom.harnessForgePreviewPath) {
-      dom.harnessForgePreviewPath.textContent = forged.path || "";
-      dom.harnessForgePreviewPath.title = forged.path || "";
+      dom.harnessForgePreviewPath.textContent = activePath;
+      dom.harnessForgePreviewPath.title = activePath;
     }
     if (dom.harnessForgePreviewMode) {
+      dom.harnessForgePreviewMode.hidden = !activeContent;
       dom.harnessForgePreviewMode.querySelectorAll("[data-forge-mode]").forEach((btn) => {
         btn.classList.toggle("is-active", btn.dataset.forgeMode === state.harness.forgedPreviewMode);
       });
     }
-    if (dom.harnessForgePreviewBody) {
-      if (state.harness.forgedPreviewMode === "raw") {
-        dom.harnessForgePreviewBody.innerHTML = `<pre class="code-viewer">${escapeHtml(forged.content || "")}</pre>`;
+    if (dom.btnHarnessForgeExportBundle) {
+      dom.btnHarnessForgeExportBundle.disabled = Boolean(state.harness.exportingBundleName);
+      dom.btnHarnessForgeExportBundle.textContent = isExportingActive
+        ? "Exporting..."
+        : "Export PR Bundle";
+    }
+    if (dom.btnHarnessForgeCopy) {
+      dom.btnHarnessForgeCopy.disabled = !activeContent;
+    }
+
+    if (dom.harnessForgeBundle) {
+      if (hasBundleForActive) {
+        dom.harnessForgeBundle.hidden = false;
+        if (dom.harnessForgeBundleJson) {
+          dom.harnessForgeBundleJson.innerHTML = highlightJson(bundle.entry_json || "{}");
+        }
+        if (dom.harnessForgeBundleInstructions) {
+          dom.harnessForgeBundleInstructions.textContent =
+            bundle.pr_instructions ||
+            "Open a pull request against shorastes/sweat-registry adding this entry to registry.json.";
+        }
       } else {
-        dom.harnessForgePreviewBody.innerHTML = `<article class="markdown-body">${renderMarkdown(
-          forged.content || ""
-        )}</article>`;
+        dom.harnessForgeBundle.hidden = true;
+      }
+    }
+
+    if (dom.harnessForgePreviewBody) {
+      if (!activeContent) {
+        dom.harnessForgePreviewBody.hidden = true;
+        dom.harnessForgePreviewBody.innerHTML = "";
+      } else {
+        dom.harnessForgePreviewBody.hidden = false;
+        if (state.harness.forgedPreviewMode === "raw") {
+          dom.harnessForgePreviewBody.innerHTML = `<pre class="code-viewer">${escapeHtml(activeContent)}</pre>`;
+        } else {
+          dom.harnessForgePreviewBody.innerHTML = `<article class="markdown-body">${renderMarkdown(
+            activeContent
+          )}</article>`;
+        }
       }
     }
   }
@@ -3828,11 +3894,24 @@
 
             <div class="item-card-foot">
               <span class="meta-pill">${escapeHtml(isBuiltIn ? "Built-in" : "~/.sweat/profiles")}</span>
-              <button
-                type="button"
-                class="btn btn-secondary btn-sm"
-                data-use-profile="${escapeHtml(profile.name)}"
-              >Use in Run</button>
+              <div class="profile-card-actions">
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  data-export-bundle="${escapeHtml(profile.name)}"
+                  title="Export sweat-registry PR bundle for ${escapeHtml(profile.name)}"
+                  ${state.harness.exportingBundleName ? "disabled" : ""}
+                >${
+                  state.harness.exportingBundleName === profile.name
+                    ? "Exporting..."
+                    : "Export PR Bundle"
+                }</button>
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  data-use-profile="${escapeHtml(profile.name)}"
+                >Use in Run</button>
+              </div>
             </div>
           </article>
         `;
@@ -3977,16 +4056,19 @@
 
     const worker = dom.harnessWorkerSelect ? dom.harnessWorkerSelect.value.trim() : "";
     const profile = dom.harnessProfileSelect ? dom.harnessProfileSelect.value.trim() : "";
+    const smart_route = Boolean(dom.harnessSmartRoute && dom.harnessSmartRoute.checked);
+    state.harness.smartRoute = smart_route;
 
     state.harness.runningTask = true;
     setButtonLoading(dom.btnHarnessRun, true, "Running...");
     if (dom.harnessPromptInput) dom.harnessPromptInput.disabled = true;
+    if (dom.harnessSmartRoute) dom.harnessSmartRoute.disabled = true;
     if (dom.harnessRunFeedback) dom.harnessRunFeedback.hidden = true;
 
     try {
       const data = await apiRequest("/api/harness/run", {
         method: "POST",
-        body: { prompt, worker, profile },
+        body: { prompt, worker, profile, smart_route },
       });
 
       const runRecord = normalizeHarnessRun({
@@ -4015,7 +4097,7 @@
         dom.harnessRunFeedback.className = `install-feedback mono ${isOk ? "is-success" : "is-error"}`;
         dom.harnessRunFeedback.textContent = `${isOk ? "✓" : "✗"} Run ${runRecord.id} [${runRecord.status}]${
           runRecord.winner_worker ? ` · winner: ${runRecord.winner_worker}` : ""
-        }`;
+        }${smart_route ? " · smart-route" : ""}`;
         dom.harnessRunFeedback.hidden = false;
       }
 
@@ -4053,6 +4135,7 @@
       state.harness.runningTask = false;
       setButtonLoading(dom.btnHarnessRun, false, "Run");
       if (dom.harnessPromptInput) dom.harnessPromptInput.disabled = false;
+      if (dom.harnessSmartRoute) dom.harnessSmartRoute.disabled = false;
     }
   }
 
@@ -4247,6 +4330,7 @@
         path: (data && data.path) || "",
         content: (data && data.content) || "",
       };
+      state.harness.publishBundle = null;
 
       if (dom.harnessForgeFeedback) {
         dom.harnessForgeFeedback.className = "install-feedback mono is-success";
@@ -4280,6 +4364,86 @@
     } finally {
       state.harness.forgingProfile = false;
       setButtonLoading(dom.btnHarnessForge, false, "Forge Profile");
+    }
+  }
+
+  async function handleExportProfileBundle(profileName) {
+    const targetName = String(profileName || "").trim();
+    if (!targetName || state.harness.exportingBundleName) return;
+
+    state.harness.exportingBundleName = targetName;
+    if (dom.harnessForgeFeedback) dom.harnessForgeFeedback.hidden = true;
+    renderHarnessProfiles();
+
+    try {
+      const data = await apiRequest("/api/harness/publish-bundle", {
+        method: "POST",
+        body: { name: targetName },
+      });
+
+      const resolvedName = (data && data.name) || targetName;
+      const entryJson =
+        data && typeof data.entry_json === "string"
+          ? data.entry_json
+          : JSON.stringify((data && data.entry_json) || {}, null, 2);
+      const markdown = (data && data.markdown) || "";
+      const prInstructions = (data && data.pr_instructions) || "";
+
+      state.harness.publishBundle = {
+        name: resolvedName,
+        entry_json: entryJson,
+        markdown,
+        pr_instructions: prInstructions,
+      };
+
+      const matchedProfile = state.harness.profiles.find((p) => p.name === resolvedName);
+      const existingSame =
+        state.harness.forgedPreview && state.harness.forgedPreview.name === resolvedName
+          ? state.harness.forgedPreview
+          : null;
+
+      state.harness.forgedPreview = {
+        name: resolvedName,
+        path: (existingSame && existingSame.path) || (matchedProfile && matchedProfile.path) || "",
+        content: markdown || (existingSame && existingSame.content) || "",
+      };
+
+      if (dom.harnessForgeFeedback) {
+        dom.harnessForgeFeedback.className = "install-feedback mono is-success";
+        dom.harnessForgeFeedback.textContent = `✓ Exported sweat-registry PR bundle for "${resolvedName}"`;
+        dom.harnessForgeFeedback.hidden = false;
+      }
+
+      showToast({
+        title: `PR bundle ready: ${resolvedName}`,
+        detail: "Copy registry.json entry and PR instructions below.",
+        type: "success",
+      });
+
+      renderHarnessProfiles();
+
+      if (
+        dom.harnessForgePreview &&
+        typeof dom.harnessForgePreview.scrollIntoView === "function"
+      ) {
+        dom.harnessForgePreview.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
+    } catch (err) {
+      const msg = err.rawMessage || err.message;
+      if (dom.harnessForgeFeedback) {
+        dom.harnessForgeFeedback.className = "install-feedback mono is-error";
+        dom.harnessForgeFeedback.textContent = `✗ PR bundle export failed: ${msg}`;
+        dom.harnessForgeFeedback.hidden = false;
+      }
+      showToast({
+        title: "PR bundle export failed",
+        detail: msg,
+        type: "error",
+        duration: 5500,
+      });
+    } finally {
+      state.harness.exportingBundleName = "";
+      renderHarnessProfiles();
     }
   }
 
@@ -4989,6 +5153,20 @@
       dom.harnessRunForm.addEventListener("submit", handleHarnessRunSubmit);
     }
 
+    if (dom.harnessSmartRoute) {
+      dom.harnessSmartRoute.addEventListener("change", () => {
+        const checked = Boolean(dom.harnessSmartRoute.checked);
+        state.harness.smartRoute = checked;
+        const pill =
+          typeof dom.harnessSmartRoute.closest === "function"
+            ? dom.harnessSmartRoute.closest(".smart-route-pill")
+            : null;
+        if (pill && pill.classList) {
+          pill.classList.toggle("is-active", checked);
+        }
+      });
+    }
+
     if (dom.harnessPromptInput) {
       dom.harnessPromptInput.addEventListener("keydown", (e) => {
         if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
@@ -5135,9 +5313,24 @@
       });
     }
 
+    if (dom.btnHarnessForgeExportBundle) {
+      dom.btnHarnessForgeExportBundle.addEventListener("click", () => {
+        const activeName =
+          (state.harness.forgedPreview && state.harness.forgedPreview.name) ||
+          (state.harness.publishBundle && state.harness.publishBundle.name) ||
+          "";
+        if (activeName) {
+          handleExportProfileBundle(activeName);
+        }
+      });
+    }
+
     if (dom.btnHarnessForgeCopy) {
       dom.btnHarnessForgeCopy.addEventListener("click", async () => {
-        const content = state.harness.forgedPreview && state.harness.forgedPreview.content;
+        const content =
+          (state.harness.forgedPreview && state.harness.forgedPreview.content) ||
+          (state.harness.publishBundle && state.harness.publishBundle.markdown) ||
+          "";
         if (!content) return;
         try {
           await copyToClipboard(content);
@@ -5145,6 +5338,50 @@
         } catch (_err) {
           showToast({ title: "Copy failed", type: "error" });
         }
+      });
+    }
+
+    if (dom.btnHarnessBundleCopyJson) {
+      dom.btnHarnessBundleCopyJson.addEventListener("click", async () => {
+        const raw = state.harness.publishBundle && state.harness.publishBundle.entry_json;
+        if (!raw) return;
+        try {
+          await copyToClipboard(formatPrettyJsonText(raw));
+          const label = dom.btnHarnessBundleCopyJson.querySelector(".btn-label");
+          if (label) {
+            label.textContent = "Copied JSON";
+            setTimeout(() => {
+              label.textContent = "Copy JSON";
+            }, 1500);
+          }
+          showToast({ title: "Copied registry.json entry", type: "info", duration: 2200 });
+        } catch (_err) {
+          showToast({ title: "Copy failed", type: "error" });
+        }
+      });
+    }
+
+    if (dom.btnHarnessBundleCopyPr) {
+      dom.btnHarnessBundleCopyPr.addEventListener("click", async () => {
+        const instructions =
+          state.harness.publishBundle && state.harness.publishBundle.pr_instructions;
+        if (!instructions) return;
+        try {
+          await copyToClipboard(instructions);
+          showToast({ title: "Copied PR instructions", type: "info", duration: 2200 });
+        } catch (_err) {
+          showToast({ title: "Copy failed", type: "error" });
+        }
+      });
+    }
+
+    if (dom.btnHarnessBundleClose) {
+      dom.btnHarnessBundleClose.addEventListener("click", () => {
+        state.harness.publishBundle = null;
+        if (state.harness.forgedPreview && !state.harness.forgedPreview.content) {
+          state.harness.forgedPreview = null;
+        }
+        renderForgedProfilePreview();
       });
     }
 
@@ -5165,6 +5402,13 @@
 
     if (dom.harnessProfilesGrid) {
       dom.harnessProfilesGrid.addEventListener("click", (e) => {
+        const exportBtn = e.target.closest("[data-export-bundle]");
+        if (exportBtn) {
+          const name = exportBtn.dataset.exportBundle || "";
+          if (name) handleExportProfileBundle(name);
+          return;
+        }
+
         const useBtn = e.target.closest("[data-use-profile]");
         if (!useBtn) return;
         const name = useBtn.dataset.useProfile || "";
