@@ -16,6 +16,241 @@ priv struct JsonProviderSpec {
     mcp_kind: McpJsonEntryKind
 }
 
+/// Native project/global layout metadata for one supported agent target.
+@derive(Eq, Show)
+pub struct TargetLayout {
+    pub target: str
+    pub instructions_file: str
+    pub skills_dir: str
+    pub plugins_dir: str
+    pub mcp_path: str
+}
+
+priv fn lower_trim(s: str) -> str {
+    let trimmed = s.trim()
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => trimmed.clone() }
+}
+
+/// Normalizes friendly agent names/aliases (e.g. "Claude Code") to canonical target IDs.
+/// Returns "" when the name is not one of the 12 supported targets.
+pub fn canonical_target(raw: str) -> str {
+    let t = lower_trim(raw)
+    if t == "opencode" || t == "open-code" || t == "open_code" || t == "open code" {
+        return "opencode"
+    }
+    if t == "codex" || t == "openai-codex" || t == "openai_codex" || t == "openai codex" || t == "codex cli" {
+        return "codex"
+    }
+    if t == "claude" || t == "claude-code" || t == "claude_code" || t == "claudecode" || t == "claude code" || t == "claude code cli" {
+        return "claude"
+    }
+    if t == "antigravity" || t == "google-antigravity" || t == "google_antigravity" || t == "google antigravity" {
+        return "antigravity"
+    }
+    if t == "hermes" || t == "hermes-agent" || t == "hermes_agent" || t == "hermes agent" {
+        return "hermes"
+    }
+    if t == "cursor" || t == "cursor cli" {
+        return "cursor"
+    }
+    if t == "grok" || t == "grok-cli" || t == "grok_cli" || t == "grok cli" {
+        return "grok"
+    }
+    if t == "zcode" || t == "z-code" || t == "z_code" || t == "z code" {
+        return "zcode"
+    }
+    if t == "windsurf" || t == "codeium" || t == "windsurf-codeium" || t == "windsurf codeium" {
+        return "windsurf"
+    }
+    if t == "copilot" || t == "github-copilot" || t == "github_copilot" || t == "github copilot" || t == "github copilot cli" {
+        return "copilot"
+    }
+    if t == "gemini" || t == "gemini-cli" || t == "gemini_cli" || t == "gemini cli" {
+        return "gemini"
+    }
+    if t == "cline" {
+        return "cline"
+    }
+    ""
+}
+
+/// Returns the native relative paths each adapter manages for a canonical target ID.
+pub fn target_layout(target: str) -> TargetLayout {
+    if target == "opencode" {
+        return TargetLayout {
+            target: "opencode",
+            instructions_file: "AGENTS.md",
+            skills_dir: ".opencode/skills",
+            plugins_dir: ".opencode/plugins",
+            mcp_path: "opencode.json",
+        }
+    }
+    if target == "codex" {
+        return TargetLayout {
+            target: "codex",
+            instructions_file: "AGENTS.md",
+            skills_dir: ".agents/skills",
+            plugins_dir: ".codex/plugins",
+            mcp_path: ".codex/config.toml",
+        }
+    }
+    if target == "claude" {
+        return TargetLayout {
+            target: "claude",
+            instructions_file: "CLAUDE.md",
+            skills_dir: ".claude/skills",
+            plugins_dir: ".claude/plugins",
+            mcp_path: ".mcp.json",
+        }
+    }
+    if target == "antigravity" {
+        return TargetLayout {
+            target: "antigravity",
+            instructions_file: ".agents/rules/sweat.md",
+            skills_dir: ".agents/skills",
+            plugins_dir: ".agents/plugins",
+            mcp_path: ".gemini/antigravity/mcp_config.json",
+        }
+    }
+    if target == "hermes" {
+        return TargetLayout {
+            target: "hermes",
+            instructions_file: "AGENTS.md",
+            skills_dir: ".hermes/skills",
+            plugins_dir: ".hermes/plugins",
+            mcp_path: ".hermes/config.yaml",
+        }
+    }
+    if target == "cursor" {
+        return TargetLayout {
+            target: "cursor",
+            instructions_file: ".cursor/rules/sweat.mdc",
+            skills_dir: ".cursor/skills",
+            plugins_dir: ".cursor/plugins",
+            mcp_path: ".cursor/mcp.json",
+        }
+    }
+    if target == "grok" {
+        return TargetLayout {
+            target: "grok",
+            instructions_file: "AGENTS.md",
+            skills_dir: ".grok/skills",
+            plugins_dir: ".grok/plugins",
+            mcp_path: ".grok/config.toml",
+        }
+    }
+    if target == "zcode" {
+        return TargetLayout {
+            target: "zcode",
+            instructions_file: "AGENTS.md",
+            skills_dir: ".zcode/skills",
+            plugins_dir: ".zcode/plugins",
+            mcp_path: ".zcode/config.json",
+        }
+    }
+    if target == "windsurf" {
+        return TargetLayout {
+            target: "windsurf",
+            instructions_file: ".windsurf/rules/sweat.md",
+            skills_dir: ".windsurf/skills",
+            plugins_dir: ".windsurf/plugins",
+            mcp_path: ".windsurf/mcp_config.json",
+        }
+    }
+    if target == "copilot" {
+        return TargetLayout {
+            target: "copilot",
+            instructions_file: ".github/copilot-instructions.md",
+            skills_dir: ".github/skills",
+            plugins_dir: ".github/plugins",
+            mcp_path: ".vscode/mcp.json",
+        }
+    }
+    if target == "gemini" {
+        return TargetLayout {
+            target: "gemini",
+            instructions_file: "GEMINI.md",
+            skills_dir: ".gemini/skills",
+            plugins_dir: ".gemini/plugins",
+            mcp_path: ".gemini/settings.json",
+        }
+    }
+    if target == "cline" {
+        return TargetLayout {
+            target: "cline",
+            instructions_file: ".clinerules/sweat.md",
+            skills_dir: ".cline/skills",
+            plugins_dir: ".cline/plugins",
+            mcp_path: ".cline/mcp.json",
+        }
+    }
+    TargetLayout {
+        target: target.clone(),
+        instructions_file: "",
+        skills_dir: "",
+        plugins_dir: "",
+        mcp_path: "",
+    }
+}
+
+/// Target-specific marker files/directories used for machine auto-detection.
+pub fn target_detect_markers(target: str) -> Vec<str> {
+    if target == "opencode" {
+        ["opencode.json", ".opencode", ".config/opencode"]
+    } else if target == "codex" {
+        [".codex"]
+    } else if target == "claude" {
+        [".claude", ".mcp.json", "CLAUDE.md"]
+    } else if target == "antigravity" {
+        [".gemini/antigravity", ".agents/rules"]
+    } else if target == "hermes" {
+        [".hermes"]
+    } else if target == "cursor" {
+        [".cursor"]
+    } else if target == "grok" {
+        [".grok"]
+    } else if target == "zcode" {
+        [".zcode"]
+    } else if target == "windsurf" {
+        [".windsurf"]
+    } else if target == "copilot" {
+        [".github", ".vscode/mcp.json"]
+    } else if target == "gemini" {
+        [".gemini"]
+    } else if target == "cline" {
+        [".cline", ".clinerules"]
+    } else {
+        []
+    }
+}
+
+/// Ordered list of all 12 canonical target IDs.
+pub fn all_targets() -> Vec<str> {
+    [
+        "opencode",
+        "codex",
+        "claude",
+        "antigravity",
+        "hermes",
+        "cursor",
+        "grok",
+        "zcode",
+        "windsurf",
+        "copilot",
+        "gemini",
+        "cline",
+    ]
+}
+
 /// Returns true if `target` (already trimmed & ASCII-lowercased) is one of the 12 supported sync providers.
 pub fn is_supported_target(target: str) -> bool {
     target == "opencode"

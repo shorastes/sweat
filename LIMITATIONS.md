@@ -1,0 +1,109 @@
+# Sweat — Limitações Conhecidas e Estado do Roadmap
+
+Este documento registra, de forma honesta e incremental, o que já está implementado, o que ainda falta em relação ao documento `Sweat Hub — Arquitetura, Meta-Harness e Roadmap (1).md` e quais limitações operacionais existem hoje.
+
+> Última atualização: 2026-12-26
+
+---
+
+## 1. Estado por fase do roadmap
+
+| Fase | Versão | Escopo | Estado |
+| :---- | :---- | :---- | :---- |
+| Fases 1 & 2 | v0.1 | Sweat Agent Hub CLI, fetcher Rust, cache SQLite, Sweat Global, adapters dos 12 targets, contrato `--json`/`--yes`/`--no-tty` e exit codes | **Implementado** (com limitações pontuais abaixo) |
+| Fase 3 | v0.2 | Sweat Desktop App via Tauri, bandeja, auto-update, instaladores nativos | **Não implementado** (apenas o modo web `sweat ui` existe) |
+| Fase 4 | v0.3 | MCP Gateway plugável (`sweat serve`, `sweat mcp search/inspect/call`, backend `mcpfs` opcional) | **Em implementação** (backend nativo em andamento; `mcpfs` opcional ainda não existe) |
+| Fase 5 | v0.4 | Sweat Harness, workers híbridos, Smart Probing, Swarm, Auto-Failover, Proxy local, Instruction Forge, perfis comunitários, `sweat-mcp-image` | **Não implementado** (apenas o esqueleto de comando `sweat harness` existe) |
+
+---
+
+## 2. Limitações das Fases 1 & 2 (v0.1)
+
+### CLI e contrato agent-friendly
+
+- `--yes`/`-y` e `--no-tty` já são aceitos, propagados em `GlobalOpts` e documentados, mas **nenhum comando atual possui prompts interativos**. Portanto, as flags ainda não alteram comportamento observável; servem como contrato estável para comandos futuros.
+- O exit code `2` (rate limit) é derivado de `CoreError.FetcherError` quando `http_status == 429` ou o código contém `rate_limit`/`RATE_LIMITED`. Não foi exercitado contra um 429 real do GitHub; apenas em teste unitário de mapeamento.
+- Existe apenas o binário `sweat` com roteamento `sweat hub <cmd>`. Os binários dedicados opcionais `sweat-hub` e `sweat-harness` citados no roadmap ainda não são gerados.
+- O envelope JSON de sucesso é emitido para todos os comandos de curta duração e para a linha de inicialização do `sweat ui --json`. Eventos posteriores do servidor web não são convertidos para JSON.
+- `sweat ui` não abre navegador automaticamente (`--no-open` é aceito, mas não há abertura de browser implementada); o servidor permanece em primeiro plano até receber atraso/sinal de término.
+
+### Sweat Global e importação
+
+- `sweat detect` detecta os 12 targets apenas por marcadores/layouts locais em dois escopos: diretório do projeto (`project_dir`) e raiz global da máquina (diretório pai de `--home`; `~` quando o home padrão `~/.sweat` é usado).
+- A importação reconhece skills em diretórios de skills e MCPs em JSON, TOML (Codex/Grok) e YAML (Hermes). Formatos específicos que não sigam esses layouts podem ser ignorados parcialmente (campos desconhecidos são descartados).
+- A importação de MCPs lê `command`/`args`/`env`/`url`/`enabled`; opções específicas de cada cliente que não estejam nesses campos não são preservadas.
+- Skills importadas são **copiadas** para `~/.sweat/packages/<id>` e replicadas por cópia pelos adapters. Não há uso de symlinks para `~/.sweat/store/` (o diretório `store/` também não é criado).
+- `sweat import` executa sincronização global automática para todos os agentes detectados; não existe ainda um modo de importação sem replicação imediata.
+- Configurações remotas de MCP (`url`) são sincronizadas como HTTP nos adapters, mas o gateway nativo para servidores remotos ainda está em implementação (ver Fase 4).
+
+### Adaptadores e sync
+
+- Os 12 adapters cobrem os caminhos de instruções, skills, plugins e MCPs descritos no roadmap, incluindo seções gerenciadas em Markdown/TOML/YAML e merge JSON.
+- O merge de configurações é textual e determinístico; formatação/comentários fora das seções gerenciadas em JSON/TOML/YAML podem ser reformatados ou perder comentários em arquivos reescritos.
+- `sweat sync` e `sweat sync --global` não fazem rollback transacional de múltiplos arquivos: uma falha no meio da escrita pode deixar parte dos arquivos já gravados.
+
+### Testes e ambiente
+
+- A suíte Blood foi executada e validada em WSL Ubuntu (`blood 0.0.23`): `blood check` (`ok: check`), `blood lint` (`ok: 0 lint findings`), `blood test` (`33 passed, 0 failed`) e `blood build sweat.main -o ./sweat`, além dos smoke tests `./sweat detect --json` e `./sweat --help`. Não foi executado um `sweat.exe` nativo do Windows nesta rodada.
+- Os testes Rust do fetcher e a integração real com o GitHub não foram executados nesta rodada.
+- A licença OSI MIT (`LICENSE`) e o `README.md` em inglês estão presentes na raiz do repositório; workflows automatizados de release e a publicação da tag `v0.1.0` ainda estão pendentes.
+
+---
+
+## 3. Limitações da Fase 3 (v0.2 — Desktop App)
+
+- Não existe diretório `src-tauri/` nem aplicativo Tauri; portanto não há:
+  - janela nativa desktop;
+  - bandeja do sistema (*system tray*);
+  - auto-update nativo;
+  - instaladores `.exe`/`.msi`/`.AppImage`/`.dmg`;
+  - aba nativa dedicada de Agentes Detectados com importação em 1 clique.
+- O modo web local (`sweat ui`) existe e cobre parte do dashboard, mas o roadmap ainda prevê integração desktop nativa.
+- O endpoint de detector/importação no servidor web pode não expor todos os mesmos recursos da CLI; a CLI é a fonte de verdade atual.
+
+---
+
+## 4. Limitações da Fase 4 (v0.3 — MCP Gateway)
+
+- O backend `mcpfs` (FUSE 3 / `virtio-fs`, Linux-only) não foi implementado; o backend nativo é o único.
+- A descoberta sob demanda de ferramentas MCP, inspeção e chamada serão expostas pela CLI (`sweat mcp search/inspect/call`) e pelo gateway local (`sweat serve`), conforme implementação em andamento.
+- Ainda não há cache persistente de schemas/ferramentas MCP em SQLite; cada descoberta pode exigir handshake com os servidores configurados.
+- Servidores MCP remotos por `url` dependem de transporte HTTP/JSON-RPC; SSE/streamable HTTP completo e autenticação avançada podem não estar cobertos.
+- `enable_image_tool` / `sweat-mcp-image` pertencem à Fase 5 e não estão disponíveis.
+
+---
+
+## 5. Limitações da Fase 5 (v0.4 — Sweat Harness)
+
+Ainda não implementado além do stub `sweat harness` (help + erro para subcomandos). Faltam:
+
+- Parsing executável/consumo das seções `routers`, `workers`, `swarm`, `routing`, `mcp_gateway` e `image_workers` do `sweat.yaml` (o manifesto atual valida e emite apenas `version`, `registry`, `instructions`, `skills`, `plugins`, `mcp_servers`; seções extras no YAML são ignoradas na leitura e descartadas na reescrita).
+- Workers nativos `api` (OpenAI-compatible / Ollama) e `cli-bridge` headless.
+- Smart Probing de routers (endpoints `/v1/models`, `/models`, `/api/v1/models`, `/api/tags`).
+- Swarm com orquestrador, execução paralela e isolamento via `git worktree`.
+- Auto-failover com handoff, captura de `git diff` e persistência de estado parcial.
+- Proxy local de modelos (`/v1`), tradução OpenAI ↔ Anthropic, roteamento híbrido e carregamento dinâmico de contexto.
+- Instruction Forge (`/harness`), templates nativos de system prompts e perfis em `~/.sweat/profiles/`.
+- Publicação/instalação de perfis comunitários no `sweat-registry`.
+- Ponte multimodal `sweat-mcp-image` e `image_workers`.
+- Telemetria em tempo real e timeline de failover no Desktop App.
+- Binário dedicado `sweat-harness`.
+
+---
+
+## 6. Riscos e lacunas transversais
+
+- **Sem segredos nos testes**: chaves de API nunca são gravadas em logs; porém ainda não existe um gerenciador de segredos além de referências por variável de ambiente (`api_key_env`), que só será útil quando o Harness existir.
+- **Windows nativo**: o código Blood usa caminhos POSIX/Windows via `std.path`/`std.sys`, mas a validação desta rodada foi feita em WSL. Comportamentos de pipes/processos do gateway MCP e de `chmod`/scripts de teste merecem validação nativa no Windows.
+- **Rede**: operações de rede (registry e futuros routers/MCPs remotos) não foram testadas com proxies corporativos, TLS customizado ou ambientes offline hostis.
+- **Compatibilidade de manifesto**: novas seções do `sweat.yaml` (Harness/MCP Gateway) exigirão evolução compatível do schema e testes de round-trip para não descartar configurações do usuário.
+
+---
+
+## 7. Como atualizar este documento
+
+Ao concluir cada fatia:
+1. atualizar a tabela de estado por fase;
+2. remover ou reduzir a limitação correspondente;
+3. adicionar novas limitações descobertas;
+4. registrar os comandos de teste executados e o que não foi possível testar.

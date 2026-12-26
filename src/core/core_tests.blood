@@ -536,3 +536,319 @@ test "cli end-to-end init update search list and sync workflow" {
         assert hist[4].target == "opencode"
     }
 }
+
+test "cli contract json flags hub routing import detect sync global parsing and exit codes" {
+    let p = parse_cli(["--json", "--yes", "--no-tty", "hub", "list"])?
+    assert p.cmd == .List
+    assert p.opts.json
+    assert p.opts.yes
+    assert p.opts.no_tty
+
+    let p_short = parse_cli(["-y", "hub", "sync", "--global"])?
+    assert p_short.cmd == .SyncGlobal { target: "" }
+    assert p_short.opts.yes
+
+    let p_global = parse_cli(["sync", "--global", "Claude Code"])?
+    assert p_global.cmd == .SyncGlobal { target: "claude" }
+
+    let p_import = parse_cli(["import", "open-code"])?
+    assert p_import.cmd == .Import { agent: "opencode" }
+
+    let p_detect = parse_cli(["detect"])?
+    assert p_detect.cmd == .Detect
+
+    let p_harness = parse_cli(["harness"])?
+    assert p_harness.cmd == .Harness { command: "help" }
+
+    let p_help = parse_cli(["--json", "--help"])?
+    assert p_help.cmd == .Help
+    assert p_help.opts.json
+
+    let p_hub_help = parse_cli(["hub"])?
+    assert p_hub_help.cmd == .Help
+
+    assert sweat.adapters.canonical_target("Claude Code") == "claude"
+    assert sweat.adapters.canonical_target("github-copilot") == "copilot"
+    assert sweat.adapters.canonical_target("unknown") == ""
+    assert sweat.adapters.target_layout("opencode").skills_dir == ".opencode/skills"
+    assert sweat.adapters.all_targets().len() == 12u64
+
+    let bad_import = try parse_cli(["import", "nope"])
+    assert bad_import.is_err()
+    let bad_global = try parse_cli(["list", "--global"])
+    assert bad_global.is_err()
+
+    let rate = CoreError.FetcherError {
+        code: "RATE_LIMITED",
+        message: "HTTP 429 Too Many Requests",
+        http_status: 429u64,
+        retryable: true,
+    }
+    assert exit_code_for_error(rate) == 2u8
+    let rate_code = CoreError.FetcherError {
+        code: "RATE_LIMITED",
+        message: "rate limit",
+        http_status: 0u64,
+        retryable: true,
+    }
+    assert exit_code_for_error(rate_code) == 2u8
+    assert exit_code_for_error(CoreError.InvalidArgs { message: "bad" }) == 1u8
+    assert exit_code_for_error(CoreError.Io { message: "io" }) == 1u8
+    assert error_kind(CoreError.FetcherError {
+        code: "X",
+        message: "x",
+        http_status: 0u64,
+        retryable: false,
+    }) == "fetcher"
+}
+
+test "sweat global auto-detect import and sync workflow" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-global-e2e-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let machine_home = std.path.join(root, "machine-home")
+        let home = std.path.join(machine_home, ".sweat")
+        let project_dir = std.path.join(root, "proj")
+        std.sys.Fs.make_dir_all(project_dir)?
+        std.sys.Fs.make_dir_all(std.path.join(machine_home, ".gemini/antigravity"))?
+        let manifest_path = std.path.join(project_dir, "sweat.yaml")
+
+        // init creates project manifest + global manifest
+        assert run_cli(["--home", home.clone(), "--manifest", manifest_path.clone(), "init"]) == 0
+        assert std.sys.Fs.exists(std.path.join(home, "global.yaml"))?
+        assert std.sys.Fs.exists(manifest_path)?
+
+        // local registry for JSON update/search/list envelopes
+        let reg_file = std.path.join(root, "registry.json")
+        let reg_payload = """
+{
+  "schema_version": 1,
+  "updated_at": "2026-03-01T00:00:00Z",
+  "items": [
+    {
+      "id": "blood",
+      "kind": "skill",
+      "name": "Blood Skill",
+      "description": "Blood language skill",
+      "source": "github:anomalyco/blood@dev/skills/blood",
+      "ref": "dev",
+      "path": "skills/blood"
+    }
+  ]
+}
+"""
+        std.sys.write_text(reg_file, reg_payload)?
+        let pm = read_manifest_file(manifest_path)?
+        pm.registry_url = reg_file.clone()
+        write_manifest_file(manifest_path, pm)?
+        assert run_cli(["--home", home.clone(), "--manifest", manifest_path.clone(), "--json", "update"]) == 0
+        assert run_cli(["--home", home.clone(), "--manifest", manifest_path.clone(), "--json", "search", "blood"]) == 0
+
+        // Populate an existing populated OpenCode project agent
+        let oc_skill = std.path.join(project_dir, ".opencode/skills/my-skill")
+        std.sys.Fs.make_dir_all(oc_skill)?
+        std.sys.write_text(std.path.join(oc_skill, "SKILL.md"), "# My Skill\nImported.\n")?
+        std.sys.write_text(std.path.join(oc_skill, "notes.txt"), "companion file")?
+        let oc_cfg = """
+{
+  "$$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "fs": {
+      "type": "local",
+      "command": ["npx", "-y", "@modelcontextprotocol/server-filesystem", "."],
+      "enabled": true,
+      "environment": {"NODE_ENV": "prod"}
+    },
+    "remote-fs": {
+      "type": "remote",
+      "url": "https://example.com/mcp",
+      "enabled": true
+    }
+  }
+}
+"""
+        std.sys.write_text(std.path.join(project_dir, "opencode.json"), oc_cfg)?
+
+        let detected = detect_agents(home, project_dir)
+        assert detected.len() == 12u64
+        let saw_oc = false
+        for a in detected {
+            if a.target == "opencode" {
+                saw_oc = true
+                assert a.detected
+                assert a.skills_count == 1u64
+                assert a.mcp_count == 2u64
+                assert a.skills[0] == "my-skill"
+            }
+            if a.target == "antigravity" {
+                assert a.detected
+            }
+            if a.target == "windsurf" {
+                assert !a.detected
+            }
+        }
+        assert saw_oc
+
+        // Import OpenCode into ~/.sweat/global.yaml and replicate to detected agents
+        assert run_cli(["--home", home.clone(), "--manifest", manifest_path.clone(), "--json", "import", "OpenCode"]) == 0
+        let gm = read_global_manifest(home)?
+        assert gm.skills.len() == 1u64
+        assert gm.skills[0].id == "my-skill"
+        assert gm.mcp_servers.len() == 2u64
+        let saw_fs = false
+        let saw_remote = false
+        for srv in gm.mcp_servers {
+            if srv.id == "fs" {
+                saw_fs = true
+                assert srv.command == "npx"
+                assert srv.args.len() == 3u64
+                assert srv.env.len() == 1u64
+                assert srv.env[0].key == "NODE_ENV"
+                assert srv.env[0].value == "prod"
+            }
+            if srv.id == "remote-fs" {
+                saw_remote = true
+                assert srv.url == "https://example.com/mcp"
+            }
+        }
+        assert saw_fs
+        assert saw_remote
+
+        // Imported skill copied into central package store
+        assert std.sys.Fs.exists(std.path.join(home, "packages/my-skill/SKILL.md"))?
+        assert std.sys.Fs.exists(std.path.join(home, "packages/my-skill/notes.txt"))?
+
+        // Replicated globally to detected project agents (opencode + antigravity via .gemini/antigravity)
+        assert std.sys.Fs.exists(std.path.join(machine_home, ".opencode/skills/my-skill/SKILL.md"))?
+        assert std.sys.Fs.exists(std.path.join(machine_home, ".agents/skills/my-skill/SKILL.md"))?
+        assert std.sys.Fs.exists(std.path.join(machine_home, ".gemini/antigravity/mcp_config.json"))?
+
+        // Explicit global sync target works even when that target was not detected
+        assert run_cli(["--home", home.clone(), "--manifest", manifest_path.clone(), "--json", "sync", "--global", "cline"]) == 0
+        assert std.sys.Fs.exists(std.path.join(machine_home, ".cline/skills/my-skill/SKILL.md"))?
+        assert std.sys.Fs.exists(std.path.join(machine_home, ".cline/mcp.json"))?
+
+        // Re-import is idempotent: existing items are skipped
+        let import_res = import_agent(home, project_dir, "opencode")?
+        assert import_res.imported_skills.len() == 0u64
+        assert import_res.imported_mcp_servers.len() == 0u64
+        assert import_res.skipped.len() >= 3u64
+
+        // JSON envelopes + hub routing + harness stub + error exit code
+        assert run_cli(["--home", home.clone(), "--manifest", manifest_path.clone(), "--json", "detect"]) == 0
+        assert run_cli(["--home", home.clone(), "--manifest", manifest_path.clone(), "--json", "list"]) == 0
+        assert run_cli(["--home", home.clone(), "--manifest", manifest_path.clone(), "--json", "hub", "list"]) == 0
+        assert run_cli(["--home", home.clone(), "--manifest", manifest_path.clone(), "--json", "help"]) == 0
+        assert run_cli(["--home", home.clone(), "--manifest", manifest_path.clone(), "--json", "version"]) == 0
+        assert run_cli(["--home", home.clone(), "--manifest", manifest_path.clone(), "--json", "harness"]) == 0
+        assert run_cli(["--home", home.clone(), "--manifest", manifest_path.clone(), "--json", "sync", "nope"]) == 1
+        assert run_cli(["--home", home.clone(), "--manifest", manifest_path.clone(), "--json", "import", "nope"]) == 1
+        assert run_cli(["--home", home.clone(), "--manifest", manifest_path.clone(), "--json", "harness", "run"]) == 1
+    }
+}
+
+test "sweat global imports codex toml and hermes yaml mcp configs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-global-formats-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let machine_home = std.path.join(root, "machine-home")
+        let home = std.path.join(machine_home, ".sweat")
+        let project_dir = std.path.join(root, "proj")
+        std.sys.Fs.make_dir_all(project_dir)?
+        let manifest_path = std.path.join(project_dir, "sweat.yaml")
+        assert run_cli(["--home", home.clone(), "--manifest", manifest_path.clone(), "init"]) == 0
+
+        // Codex TOML fixture
+        std.sys.Fs.make_dir_all(std.path.join(project_dir, ".codex"))?
+        let codex_toml = """
+# sweat:start
+# Managed by Sweat Hub (sweat sync codex). Do not edit inside these markers.
+
+[mcp_servers.ctx]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-everything", "a b"]
+enabled = true
+
+[mcp_servers.ctx.env]
+NODE_ENV = "test"
+
+[mcp_servers.remote-ctx]
+url = "https://example.com/mcp"
+enabled = true
+# sweat:end
+"""
+        std.sys.write_text(std.path.join(project_dir, ".codex/config.toml"), codex_toml)?
+        let codex_res = import_agent(home, project_dir, "Codex")?
+        assert codex_res.imported_mcp_servers.len() == 2u64
+
+        // Hermes YAML fixture
+        std.sys.Fs.make_dir_all(std.path.join(project_dir, ".hermes"))?
+        let hermes_yaml = """
+# sweat:start
+# Managed by Sweat Hub (sweat sync hermes). Do not edit inside these markers.
+mcp_servers:
+  ysearch:
+    command: npx
+    args:
+      - -y
+      - server-y
+    env:
+      API_KEY: secret
+  yremote:
+    url: https://example.com/y-mcp
+# sweat:end
+"""
+        std.sys.write_text(std.path.join(project_dir, ".hermes/config.yaml"), hermes_yaml)?
+        let hermes_res = import_agent(home, project_dir, "hermes")?
+        assert hermes_res.imported_mcp_servers.len() == 2u64
+
+        let gm = read_global_manifest(home)?
+        assert gm.mcp_servers.len() == 4u64
+        let saw_ctx = false
+        let saw_ctx_env = false
+        let saw_remote_ctx = false
+        let saw_ysearch = false
+        let saw_yremote = false
+        for srv in gm.mcp_servers {
+            if srv.id == "ctx" {
+                saw_ctx = true
+                assert srv.command == "npx"
+                assert srv.args.len() == 3u64
+                assert srv.args[3u64 - 1u64] == "a b"
+                if srv.env.len() == 1u64 && srv.env[0].key == "NODE_ENV" && srv.env[0].value == "test" {
+                    saw_ctx_env = true
+                }
+            }
+            if srv.id == "remote-ctx" {
+                saw_remote_ctx = true
+                assert srv.url == "https://example.com/mcp"
+            }
+            if srv.id == "ysearch" {
+                saw_ysearch = true
+                assert srv.command == "npx"
+                assert srv.args.len() == 2u64
+                assert srv.args[0] == "-y"
+                if srv.env.len() == 1u64 && srv.env[0].key == "API_KEY" {
+                    saw_ysearch = true
+                }
+            }
+            if srv.id == "yremote" {
+                saw_yremote = true
+                assert srv.url == "https://example.com/y-mcp"
+            }
+        }
+        assert saw_ctx
+        assert saw_ctx_env
+        assert saw_remote_ctx
+        assert saw_ysearch
+        assert saw_yremote
+
+        // Global replication for detected codex/hermes produced native files in machine home
+        assert std.sys.Fs.exists(std.path.join(machine_home, ".codex/config.toml"))?
+        assert std.sys.Fs.exists(std.path.join(machine_home, ".hermes/config.yaml"))?
+    }
+}

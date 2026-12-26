@@ -8,6 +8,9 @@ pub struct GlobalOpts {
     pub manifest_path: str
     pub home_dir: str
     pub fetcher_path: str
+    pub json: bool = false
+    pub yes: bool = false
+    pub no_tty: bool = false
 }
 
 /// Parsed Sweat subcommand.
@@ -20,7 +23,11 @@ pub enum Command {
     Search { term: str }
     Add { source: str }
     List
+    Import { agent: str }
+    Detect
     Sync { target: str }
+    SyncGlobal { target: str }
+    Harness { command: str }
     Ui {
         port: u16
         host: str
@@ -56,6 +63,85 @@ pub struct ParsedCli {
     pub cmd: Command
 }
 
+/// JSON payload for `sweat init --json`.
+@derive(std.Json, Eq, Show)
+pub struct InitResult {
+    pub manifest_path: str
+    pub manifest_created: bool
+    pub home_dir: str
+    pub db_path: str
+    pub global_manifest_path: str
+    pub global_manifest_created: bool
+    pub fetcher_ready: bool = false
+    pub fetcher_path: str = ""
+    pub fetcher_version: str = ""
+    pub github_token_present: bool = false
+}
+
+/// JSON payload for `sweat search --json`.
+@derive(std.Json, Eq, Show)
+pub struct SearchOutput {
+    pub term: str
+    pub count: u64
+    pub results: Vec<RegistryEntry>
+}
+
+/// JSON payload for `sweat list --json`.
+@derive(std.Json, Eq, Show)
+pub struct ListOutput {
+    pub manifest_path: str
+    pub version: u64
+    pub registry_url: str
+    pub instructions: Vec<sweat.types.PackageItem>
+    pub skills: Vec<sweat.types.PackageItem>
+    pub plugins: Vec<sweat.types.PackageItem>
+    pub mcp_servers: Vec<sweat.types.McpServer>
+    pub installed_count: u64
+    @std.Json(omit_empty)
+    pub last_sync_target: str = ""
+    @std.Json(omit_empty)
+    pub last_sync_at: str = ""
+}
+
+/// JSON payload for `sweat detect --json`.
+@derive(std.Json, Eq, Show)
+pub struct DetectOutput {
+    pub agents: Vec<DetectedAgent>
+    pub detected_count: u64
+    pub total_targets: u64
+}
+
+/// JSON payload for `sweat sync --global --json`.
+@derive(std.Json, Eq, Show)
+pub struct SyncGlobalOutput {
+    pub scope: str
+    pub targets: Vec<str>
+    pub count: u64
+    pub summaries: Vec<sweat.types.SyncSummary>
+}
+
+/// JSON payload for `sweat harness --json`.
+@derive(std.Json, Eq, Show)
+pub struct HarnessOutput {
+    pub command: str
+    pub status: str
+    pub phase: str
+    pub message: str
+}
+
+/// JSON payload for `sweat help --json`.
+@derive(std.Json, Eq, Show)
+pub struct HelpOutput {
+    pub text: str
+}
+
+/// JSON payload for `sweat version --json`.
+@derive(std.Json, Eq, Show)
+pub struct VersionOutput {
+    pub name: str
+    pub version: str
+}
+
 /// Returns the formatted CLI help text.
 pub fn help_text() -> str {
     let body = """
@@ -63,30 +149,44 @@ Sweat Hub ($SWEAT_VERSION) — Written in Blood and Sweat
 Local-first, zero-server Agent Hub for 12 AI coding agents.
 
 USAGE:
-  sweat [OPTIONS] <COMMAND> [ARGS]
+  sweat [OPTIONS] [hub] <COMMAND> [ARGS]
+  sweat harness <COMMAND> [ARGS]
 
 COMMANDS:
-  init                       Create sweat.yaml and initialize ~/.sweat/ store
+  init                       Create sweat.yaml, ~/.sweat/global.yaml and initialize ~/.sweat/
   update                     Fetch configured registry into ~/.sweat/index.db (ETag cached)
   search <term>              Search cached registry entries instantaneously offline
   add <source>               Install a registry ID or github:owner/repo[@ref][/path]
   list                       List all items in sweat.yaml with active/inactive status
+  import <agent>             Import skills and MCPs from an existing agent into ~/.sweat/global.yaml
+  detect                     Auto-detect installed/configured agents and their items
   sync <target>              Export enabled items to a target agent's native config
+  sync --global [target]     Sync ~/.sweat/global.yaml to all detected agents (or one target)
                              Targets: opencode, codex, claude, antigravity, hermes, cursor,
                              grok, zcode, windsurf, copilot, gemini, cline
   ui [UI_OPTIONS]            Launch the local Sweat Hub dark-mode Web UI (default :3333)
+  harness <command>          Sweat Harness entry point (v0.4 commands)
   help                       Show this help message
 
 OPTIONS:
   --manifest <path>          Path to sweat.yaml (default: ./sweat.yaml)
   --home <dir>               Sweat data directory (default: ~/.sweat)
   --fetcher <path>           Path to sweat-fetcher executable (auto-discovered by default)
+  --json                     Emit machine-readable JSON output on every command
+  --yes, -y                  Non-interactive mode: accept defaults without prompting
+  --no-tty                   Non-interactive mode: disable terminal prompts/ANSI output
+  --global                   Select Sweat Global scope (used with 'sync')
   --port <port>              Port for 'sweat ui' (default: 3333)
   --host <addr>              Bind address for 'sweat ui' (default: 127.0.0.1)
   --ui-dir <dir>             Static UI assets directory for 'sweat ui' (default: auto)
   --no-open                  Do not attempt to auto-open a browser for 'sweat ui'
   -h, --help                 Show help information
   -V, --version              Show version
+
+EXIT CODES:
+  0                          Success
+  1                          Configuration or generic error
+  2                          Upstream rate limit reached
 """
     "$body\n"
 }
@@ -101,22 +201,46 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
     let ui_dir = ""
     let ui_no_open = false
     let saw_ui_flag = false
+    let json_mode = false
+    let yes_mode = false
+    let no_tty_mode = false
+    let global_flag = false
+    let help_requested = false
+    let version_requested = false
     let positionals: Vec<str> = []
 
     let i: u64 = 0
     while i < args.len() {
         let arg = args[i]
         if arg == "-h" || arg == "--help" {
-            return ParsedCli {
-                opts: GlobalOpts { manifest_path, home_dir, fetcher_path },
-                cmd: .Help,
-            }
+            help_requested = true
+            i += 1
+            continue
         }
         if arg == "-V" || arg == "--version" {
-            return ParsedCli {
-                opts: GlobalOpts { manifest_path, home_dir, fetcher_path },
-                cmd: .Version,
-            }
+            version_requested = true
+            i += 1
+            continue
+        }
+        if arg == "--json" {
+            json_mode = true
+            i += 1
+            continue
+        }
+        if arg == "--yes" || arg == "-y" {
+            yes_mode = true
+            i += 1
+            continue
+        }
+        if arg == "--no-tty" {
+            no_tty_mode = true
+            i += 1
+            continue
+        }
+        if arg == "--global" {
+            global_flag = true
+            i += 1
+            continue
         }
         if arg == "--manifest" {
             if i + 1 >= args.len() {
@@ -197,7 +321,27 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
         i += 1
     }
 
-    let opts = GlobalOpts { manifest_path, home_dir, fetcher_path }
+    let opts = GlobalOpts {
+        manifest_path,
+        home_dir,
+        fetcher_path,
+        json: json_mode,
+        yes: yes_mode,
+        no_tty: no_tty_mode,
+    }
+    if help_requested {
+        return ParsedCli { opts, cmd: .Help }
+    }
+    if version_requested {
+        return ParsedCli { opts, cmd: .Version }
+    }
+    // Unified CLI: `sweat hub <command>` routes to the same Hub commands.
+    if positionals.len() >= 1 && positionals[0] == "hub" {
+        if positionals.len() == 1 {
+            return ParsedCli { opts, cmd: .Help }
+        }
+        positionals = positionals.slice(1, positionals.len())
+    }
     if positionals.is_empty() {
         if saw_ui_flag {
             fail .InvalidArgs { message: "UI options (--port/--host/--ui-dir/--no-open) require the 'ui' subcommand" }
@@ -228,6 +372,45 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
     }
     if sub == "version" {
         return ParsedCli { opts, cmd: .Version }
+    }
+    if sub == "harness" {
+        let hcmd = if positionals.len() >= 2 { positionals[1].clone() } else { "help" }
+        return ParsedCli { opts, cmd: .Harness { command: hcmd } }
+    }
+    if sub == "sync" {
+        if global_flag {
+            if positionals.len() > 2 {
+                fail .InvalidArgs {
+                    message: "usage: sweat sync --global [target] (supported: ${sweat.adapters.SUPPORTED_TARGETS_LIST})",
+                }
+            }
+            let target = ""
+            if positionals.len() == 2 {
+                let canon = sweat.adapters.canonical_target(positionals[1])
+                if canon.is_empty() {
+                    fail .InvalidArgs {
+                        message: "unsupported sync target '${positionals[1]}' (expected one of: ${sweat.adapters.SUPPORTED_TARGETS_LIST})",
+                    }
+                }
+                target = canon
+            }
+            return ParsedCli { opts, cmd: .SyncGlobal { target } }
+        }
+        if positionals.len() != 2 {
+            fail .InvalidArgs {
+                message: "usage: sweat sync <target> (supported: ${sweat.adapters.SUPPORTED_TARGETS_LIST})",
+            }
+        }
+        let target = sweat.adapters.canonical_target(positionals[1])
+        if target.is_empty() {
+            fail .InvalidArgs {
+                message: "unsupported sync target '${positionals[1]}' (expected one of: ${sweat.adapters.SUPPORTED_TARGETS_LIST})",
+            }
+        }
+        return ParsedCli { opts, cmd: .Sync { target } }
+    }
+    if global_flag {
+        fail .InvalidArgs { message: "'--global' is only valid with 'sweat sync'" }
     }
     if sub == "init" {
         if positionals.len() > 1 {
@@ -260,19 +443,25 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
         }
         return ParsedCli { opts, cmd: .List }
     }
-    if sub == "sync" {
+    if sub == "import" {
         if positionals.len() != 2 {
             fail .InvalidArgs {
-                message: "usage: sweat sync <target> (supported: ${sweat.adapters.SUPPORTED_TARGETS_LIST})",
+                message: "usage: sweat import <agent> (supported: ${sweat.adapters.SUPPORTED_TARGETS_LIST})",
             }
         }
-        let target = to_ascii_lower(positionals[1].trim())
-        if !sweat.adapters.is_supported_target(target) {
+        let agent = sweat.adapters.canonical_target(positionals[1])
+        if agent.is_empty() {
             fail .InvalidArgs {
-                message: "unsupported sync target '${positionals[1]}' (expected one of: ${sweat.adapters.SUPPORTED_TARGETS_LIST})",
+                message: "unsupported import target '${positionals[1]}' (expected one of: ${sweat.adapters.SUPPORTED_TARGETS_LIST})",
             }
         }
-        return ParsedCli { opts, cmd: .Sync { target } }
+        return ParsedCli { opts, cmd: .Import { agent } }
+    }
+    if sub == "detect" {
+        if positionals.len() > 1 {
+            fail .InvalidArgs { message: "'sweat detect' takes no positional arguments" }
+        }
+        return ParsedCli { opts, cmd: .Detect }
     }
 
     fail .InvalidArgs { message: "unknown command '$sub' (run 'sweat --help')" }
@@ -282,6 +471,39 @@ priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { CoreError } {
     std.sys.Stdio.write_out(std.bytes.of_str(text).view_of()) catch {
         std.sys.IoError { .. } => {
             fail .Io { message: "failed to write to stdout" }
+        }
+    }
+}
+
+/// Emits a consistent agent-friendly success envelope to stdout.
+priv fn write_json_envelope(cmd: str, data_json: str) needs { std.sys.Stdio } fails { CoreError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"command\":")
+    std.json.push_str(mut out, cmd)
+    out.push_str(",\"data\":")
+    out.push_str(data_json)
+    out.push_str("}\n")
+    let text = out.to_str() catch {
+        std.Malformed { .. } => {
+            fail .Io { message: "failed to encode JSON output" }
+        }
+    }
+    write_stdout(text)?
+}
+
+/// Emits a consistent agent-friendly error envelope to stdout.
+priv fn emit_json_error(kind: str, message: str, code: u8) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":false,\"error\":{\"kind\":")
+    std.json.push_str(mut out, kind)
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, message)
+    out.push_str(",\"exit_code\":")
+    out.push_u64(code.to_u64())
+    out.push_str("}}\n")
+    std.sys.Stdio.write_out(out.view_of()) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln(message)
         }
     }
 }
@@ -357,21 +579,60 @@ priv fn cmd_init(opts: GlobalOpts) needs { std.sys.Fs, std.sys.Env, std.sys.Proc
     let home = resolve_home_dir(opts)?
     let db_path = ensure_home_layout(home)?
 
-    if fs_exists(opts.manifest_path) {
-        write_stdout("Manifest already exists at ${opts.manifest_path}\n")?
-    } else {
+    let manifest_created = !fs_exists(opts.manifest_path)
+    if manifest_created {
         write_manifest_file(opts.manifest_path, default_manifest())?
-        write_stdout("Created ${opts.manifest_path}\n")?
     }
-    write_stdout("Initialized Sweat store at $db_path\n")?
+    let global_path = global_manifest_path(home)
+    let global_created = !fs_exists(global_path)
+    if global_created {
+        write_global_manifest(home, default_manifest())?
+    }
 
+    let fetcher_ready = false
+    let fetcher_used = ""
+    let fetcher_version = ""
+    let token_present = false
     let fetcher_res = try resolve_fetcher_path(opts.fetcher_path)
     if fetcher_res is .Ok(fpath) {
         let ping_res = try fetcher_ping(fpath)
         if ping_res is .Ok(info) {
-            let token_state = if info.github_token_present { "configured" } else { "not set" }
-            write_stdout("Fetcher ready: $fpath (v${info.fetcher_version}, GITHUB_TOKEN: $token_state)\n")?
+            fetcher_ready = true
+            fetcher_used = fpath
+            fetcher_version = info.fetcher_version
+            token_present = info.github_token_present
         }
+    }
+
+    if opts.json {
+        let result = InitResult {
+            manifest_path: opts.manifest_path.clone(),
+            manifest_created,
+            home_dir: home.clone(),
+            db_path: db_path.clone(),
+            global_manifest_path: global_path.clone(),
+            global_manifest_created: global_created,
+            fetcher_ready,
+            fetcher_path: fetcher_used.clone(),
+            fetcher_version: fetcher_version.clone(),
+            github_token_present: token_present,
+        }
+        write_json_envelope("init", std.json.encode(result))?
+        return
+    }
+
+    if manifest_created {
+        write_stdout("Created ${opts.manifest_path}\n")?
+    } else {
+        write_stdout("Manifest already exists at ${opts.manifest_path}\n")?
+    }
+    write_stdout("Initialized Sweat store at $db_path\n")?
+    if global_created {
+        write_stdout("Created Sweat Global manifest at $global_path\n")?
+    }
+    if fetcher_ready {
+        let token_state = if token_present { "configured" } else { "not set" }
+        write_stdout("Fetcher ready: $fetcher_used (v$fetcher_version, GITHUB_TOKEN: $token_state)\n")?
     }
 }
 
@@ -464,6 +725,10 @@ pub fn run_update(
 
 priv fn cmd_update(opts: GlobalOpts) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { CoreError } {
     let res = run_update(opts, "")?
+    if opts.json {
+        write_json_envelope("update", std.json.encode(res))?
+        return
+    }
     if res.not_modified {
         write_stdout("Registry is already up to date (${res.source_url})\n")?
     } else {
@@ -475,6 +740,17 @@ priv fn cmd_search(opts: GlobalOpts, term: str) needs { std.sys.Fs, std.sys.Env,
     let home = resolve_home_dir(opts)?
     let db_path = ensure_home_layout(home)?
     let results = search_registry(db_path, term)?
+
+    if opts.json {
+        let count = results.len()
+        let out = SearchOutput {
+            term: term.clone(),
+            count,
+            results,
+        }
+        write_json_envelope("search", std.json.encode(out))?
+        return
+    }
 
     if results.is_empty() {
         write_stdout("No registry packages found matching '$term'. Run 'sweat update' to refresh the index.\n")?
@@ -672,6 +948,10 @@ pub fn run_add(
 
 priv fn cmd_add(opts: GlobalOpts, raw_source: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { CoreError } {
     let added = run_add(opts, raw_source)?
+    if opts.json {
+        write_json_envelope("add", std.json.encode(added))?
+        return
+    }
     write_stdout("Added ${added.id} [${added.kind}] via ${added.strategy} (${added.file_count} file(s), ref=${added.git_ref})\n")?
     write_stdout("  stored:   ${added.dest_dir}\n")?
     write_stdout("  manifest: ${opts.manifest_path}\n")?
@@ -679,6 +959,44 @@ priv fn cmd_add(opts: GlobalOpts, raw_source: str) needs { std.sys.Fs, std.sys.E
 
 priv fn cmd_list(opts: GlobalOpts) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { CoreError } {
     let m = read_manifest_file(opts.manifest_path)?
+
+    let installed_count: u64 = 0
+    let last_target = ""
+    let last_at = ""
+    let has_store = false
+    let home_res = try resolve_home_dir(opts)
+    if home_res is .Ok(home) {
+        let db_path = std.path.join(home, "index.db")
+        if fs_exists(db_path) {
+            has_store = true
+            let installed = list_installed_packages(db_path)?
+            installed_count = installed.len()
+            let recent = list_sync_history(db_path, 1)?
+            if !recent.is_empty() {
+                let last = recent[0]
+                last_target = last.target.clone()
+                last_at = last.synced_at.clone()
+            }
+        }
+    }
+
+    if opts.json {
+        let out = ListOutput {
+            manifest_path: opts.manifest_path.clone(),
+            version: m.version,
+            registry_url: m.registry_url.clone(),
+            instructions: m.instructions.clone(),
+            skills: m.skills.clone(),
+            plugins: m.plugins.clone(),
+            mcp_servers: m.mcp_servers.clone(),
+            installed_count,
+            last_sync_target: last_target.clone(),
+            last_sync_at: last_at.clone(),
+        }
+        write_json_envelope("list", std.json.encode(out))?
+        return
+    }
+
     write_stdout("Sweat Manifest (${opts.manifest_path}, v${m.version})\n")?
     write_stdout("Registry: ${m.registry_url}\n\n")?
 
@@ -712,18 +1030,11 @@ priv fn cmd_list(opts: GlobalOpts) needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
         write_stdout("  (no items configured — run 'sweat add <source>' to add packages)\n")?
     }
 
-    let home_res = try resolve_home_dir(opts)
-    if home_res is .Ok(home) {
-        let db_path = std.path.join(home, "index.db")
-        if fs_exists(db_path) {
-            let installed = list_installed_packages(db_path)?
-            let recent = list_sync_history(db_path, 1)?
-            if recent.is_empty() {
-                write_stdout("\nStore: ${installed.len()} cached package(s), no syncs recorded yet.\n")?
-            } else {
-                let last = recent[0]
-                write_stdout("\nStore: ${installed.len()} cached package(s), last sync: ${last.target} (${last.synced_at})\n")?
-            }
+    if has_store {
+        if last_target.is_empty() {
+            write_stdout("\nStore: ${installed_count} cached package(s), no syncs recorded yet.\n")?
+        } else {
+            write_stdout("\nStore: ${installed_count} cached package(s), last sync: $last_target ($last_at)\n")?
         }
     }
 }
@@ -758,11 +1069,8 @@ pub fn run_sync(
     summary
 }
 
-priv fn cmd_sync(opts: GlobalOpts, target: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { CoreError } {
-    let project_dir = project_dir_for_manifest(opts.manifest_path)
-    let summary = run_sync(opts, target)?
-
-    write_stdout("Synced target '${summary.target}' into $project_dir:\n")?
+priv fn print_sync_summary(summary: sweat.types.SyncSummary, heading: str) needs { std.sys.Stdio } fails { CoreError } {
+    write_stdout("$heading\n")?
     write_stdout("  instructions: ${summary.instructions_synced}\n")?
     write_stdout("  skills:       ${summary.skills_synced}\n")?
     write_stdout("  plugins:      ${summary.plugins_synced}\n")?
@@ -775,20 +1083,160 @@ priv fn cmd_sync(opts: GlobalOpts, target: str) needs { std.sys.Fs, std.sys.Env,
     }
 }
 
+priv fn cmd_sync(opts: GlobalOpts, target: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { CoreError } {
+    let project_dir = project_dir_for_manifest(opts.manifest_path)
+    let summary = run_sync(opts, target)?
+    if opts.json {
+        write_json_envelope("sync", std.json.encode(summary))?
+        return
+    }
+    print_sync_summary(summary, "Synced target '${summary.target}' into $project_dir:")?
+}
+
+priv fn cmd_sync_global(opts: GlobalOpts, target: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { CoreError } {
+    let home = resolve_home_dir(opts)?
+    let project_dir = project_dir_for_manifest(opts.manifest_path)
+    let summaries = sync_global_from(home, project_dir, target)?
+    let targets: Vec<str> = []
+    for s in summaries {
+        targets.push(s.target.clone())
+    }
+    if opts.json {
+        let count = summaries.len()
+        let out = SyncGlobalOutput {
+            scope: "global",
+            targets,
+            count,
+            summaries,
+        }
+        write_json_envelope("sync", std.json.encode(out))?
+        return
+    }
+    if summaries.is_empty() {
+        write_stdout("No agents detected for Sweat Global sync (create an agent config, or run 'sweat sync --global <target>').\n")?
+        return
+    }
+    let global_root = global_sync_root(home)
+    for s in summaries {
+        let t = s.target.clone()
+        print_sync_summary(s, "Synced global target '$t' into $global_root:")?
+    }
+}
+
+priv fn cmd_detect(opts: GlobalOpts) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { CoreError } {
+    let home = resolve_home_dir(opts)?
+    let project_dir = project_dir_for_manifest(opts.manifest_path)
+    let agents = detect_agents(home, project_dir)
+    let total = agents.len()
+    let detected: u64 = 0
+    for a in agents {
+        if a.detected {
+            detected += 1
+        }
+    }
+    if opts.json {
+        let out = DetectOutput {
+            agents,
+            detected_count: detected,
+            total_targets: total,
+        }
+        write_json_envelope("detect", std.json.encode(out))?
+        return
+    }
+    if detected == 0u64 {
+        write_stdout("No supported agents detected in project or global roots.\n")?
+        return
+    }
+    write_stdout("Detected $detected of $total supported agents:\n")?
+    for a in agents {
+        if !a.detected {
+            continue
+        }
+        let roots = std.text.join(a.roots, ", ")
+        write_stdout("  ${a.target} — ${a.skills_count} skills, ${a.mcp_count} MCPs (${roots})\n")?
+    }
+}
+
+priv fn cmd_import(opts: GlobalOpts, agent: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { CoreError } {
+    let home = resolve_home_dir(opts)?
+    let project_dir = project_dir_for_manifest(opts.manifest_path)
+    let res = import_agent(home, project_dir, agent)?
+    if opts.json {
+        write_json_envelope("import", std.json.encode(res))?
+        return
+    }
+    write_stdout("Imported from '${res.target}' into ${res.manifest_path}:\n")?
+    write_stdout("  skills imported:       ${res.imported_skills.len()}\n")?
+    write_stdout("  mcp_servers imported:  ${res.imported_mcp_servers.len()}\n")?
+    if !res.skipped.is_empty() {
+        write_stdout("  skipped (already present): ${res.skipped.len()}\n")?
+    }
+    if res.synced_targets.is_empty() {
+        write_stdout("  global sync: no agents detected\n")?
+    } else {
+        let targets = std.text.join(res.synced_targets, ", ")
+        write_stdout("  replicated to: ${targets}\n")?
+    }
+}
+
+priv fn cmd_harness(opts: GlobalOpts, command: str) needs { std.sys.Stdio } fails { CoreError } {
+    if command == "help" || command == "" || command == "--help" || command == "-h" {
+        let message = "Sweat Harness commands (run, swarm, probe, proxy, telemetry) are planned for v0.4."
+        if opts.json {
+            let out = HarnessOutput {
+                command: command.clone(),
+                status: "stub",
+                phase: "v0.4",
+                message: message.clone(),
+            }
+            write_json_envelope("harness", std.json.encode(out))?
+            return
+        }
+        write_stdout("$message\n")?
+        write_stdout("Harness flags follow the agent-friendly contract: --json, --yes, --no-tty.\n")?
+        return
+    }
+    fail .NotFound {
+        message: "harness command '$command' is not available in this build (planned for v0.4)",
+    }
+}
+
 priv fn dispatch(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals } fails { CoreError } {
     let parsed = parse_cli(args)?
+    let opts = parsed.opts
     match parsed.cmd {
-        .Help => write_stdout(help_text())?,
-        .Version => write_stdout("sweat $SWEAT_VERSION (Written in Blood and Sweat)\n")?,
-        .Init => cmd_init(parsed.opts)?,
-        .Update => cmd_update(parsed.opts)?,
-        .Search { term } => cmd_search(parsed.opts, term)?,
-        .Add { source } => cmd_add(parsed.opts, source)?,
-        .List => cmd_list(parsed.opts)?,
-        .Sync { target } => cmd_sync(parsed.opts, target)?,
+        .Help => {
+            if opts.json {
+                let out = HelpOutput { text: help_text() }
+                write_json_envelope("help", std.json.encode(out))?
+            } else {
+                write_stdout(help_text())?
+            }
+        },
+        .Version => {
+            if opts.json {
+                let out = VersionOutput {
+                    name: "sweat",
+                    version: SWEAT_VERSION,
+                }
+                write_json_envelope("version", std.json.encode(out))?
+            } else {
+                write_stdout("sweat $SWEAT_VERSION (Written in Blood and Sweat)\n")?
+            }
+        },
+        .Init => cmd_init(opts)?,
+        .Update => cmd_update(opts)?,
+        .Search { term } => cmd_search(opts, term)?,
+        .Add { source } => cmd_add(opts, source)?,
+        .List => cmd_list(opts)?,
+        .Import { agent } => cmd_import(opts, agent)?,
+        .Detect => cmd_detect(opts)?,
+        .Sync { target } => cmd_sync(opts, target)?,
+        .SyncGlobal { target } => cmd_sync_global(opts, target)?,
+        .Harness { command } => cmd_harness(opts, command)?,
         .Ui { port, host, ui_dir, no_open } => {
             sweat.ui.serve_ui(
-                parsed.opts,
+                opts,
                 sweat.ui.UiServerOpts {
                     port,
                     host,
@@ -800,14 +1248,30 @@ priv fn dispatch(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Proces
     }
 }
 
-/// Top-level CLI runner returning the POSIX exit code (0 on success, 1 on error).
+priv fn args_have_json(args: Vec<str>) -> bool {
+    for a in args {
+        if a == "--json" {
+            return true
+        }
+    }
+    false
+}
+
+/// Top-level CLI runner returning standardized exit codes:
+/// 0 = success, 1 = configuration/generic error, 2 = rate limit reached.
 pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals } {
+    let json_mode = args_have_json(args)
     let res = try dispatch(args)
     match res {
         .Ok(_) => 0,
         .Err(err) => {
-            std.sys.Stdio.eprintln(format_error(err))
-            1
+            let code = exit_code_for_error(err)
+            if json_mode {
+                emit_json_error(error_kind(err), format_error(err), code)
+            } else {
+                std.sys.Stdio.eprintln(format_error(err))
+            }
+            code
         },
     }
 }

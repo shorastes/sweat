@@ -116,9 +116,17 @@ All commands support global flags:
 - `--manifest <path>` — path to `sweat.yaml` (default: `./sweat.yaml`)
 - `--home <dir>` — Sweat local data directory (default: `~/.sweat`)
 - `--fetcher <path>` — explicit path to `sweat-fetcher` binary
+- `--json` — emit a machine-readable JSON envelope (`{"ok":true,"command":"...","data":...}` on success, `{"ok":false,"error":{...}}` on failure)
+- `--yes`, `-y` — non-interactive mode: accept defaults without prompting
+- `--no-tty` — non-interactive mode: disable terminal prompts/ANSI output
+- `--global` — select Sweat Global scope (used with `sync`)
+
+Every Hub command can also be invoked through the unified CLI prefix `sweat hub <command>` (for example `sweat hub sync --global`).
+
+Exit codes: `0` success, `1` configuration/generic error, `2` upstream rate limit reached (HTTP 429).
 
 ### `sweat init`
-Initialize a new `sweat.yaml` manifest in the current directory (configured with the default community registry `https://raw.githubusercontent.com/shorastes/sweat-registry/main/registry.json`) and set up `~/.sweat/` (`index.db`, `packages/`, `cache/`).
+Initialize a new `sweat.yaml` manifest in the current directory (configured with the default community registry `https://raw.githubusercontent.com/shorastes/sweat-registry/main/registry.json`) and set up `~/.sweat/` (`index.db`, `global.yaml`, `packages/`, `cache/`).
 
 ```bash
 sweat init
@@ -181,6 +189,34 @@ sweat sync cline
 ```
 
 > **Non-destructive instructions & configs**: When updating Markdown instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursor/rules/sweat.mdc`, `.github/copilot-instructions.md`, etc.), Sweat Hub writes strictly inside `<!-- sweat:start -->` / `<!-- sweat:end -->` managed markers (and `# sweat:start` / `# sweat:end` for `.hermes/config.yaml`), preserving any hand-written repository notes outside those markers.
+
+### `sweat detect`
+Auto-detect the 12 supported agents in both the project root and the machine-global root (`~` when using the default `~/.sweat` home), reporting their skills and MCP servers.
+
+```bash
+sweat detect
+sweat --json detect
+```
+
+### `sweat import <agent>`
+Import skills and MCP server configurations from an existing agent into `~/.sweat/global.yaml`, copy imported skills into `~/.sweat/packages/<id>`, and replicate immediately to all detected agents via Sweat Global sync. Agent names accept friendly aliases (for example `opencode`, `claude-code`, `Claude Code`, `codex`).
+
+```bash
+sweat import opencode
+sweat --json import "Claude Code"
+```
+
+### `sweat sync --global [target]`
+Sync `~/.sweat/global.yaml` to every detected agent's machine-global configuration. Pass a target to sync one agent explicitly (even if it was not auto-detected).
+
+```bash
+sweat sync --global
+sweat sync --global antigravity
+sweat hub sync --global --json
+```
+
+### `sweat harness <command>`
+Entry point reserved for the Sweat Harness meta-orchestrator commands (`run`, `swarm`, `probe`, `proxy`, `telemetry`) planned for v0.4. Running without arguments prints harness help.
 
 ### `sweat ui [--port 3333]`
 Launch the built-in local dark-mode web dashboard directly from the native Blood HTTP server (`http://localhost:3333`) — zero cloud backend, zero Node.js runtime, and zero frontend build step.

@@ -16,6 +16,34 @@ pub enum CoreError {
     Io { message: str }
 }
 
+/// Returns a stable machine-readable error category for JSON envelopes.
+pub fn error_kind(err: CoreError) -> str {
+    match err {
+        .InvalidArgs { .. } => "invalid_args",
+        .ManifestError { .. } => "manifest",
+        .StoreError { .. } => "store",
+        .FetcherError { .. } => "fetcher",
+        .NotFound { .. } => "not_found",
+        .Io { .. } => "io",
+    }
+}
+
+/// Maps a CoreError to the standardized agent-friendly CLI exit code:
+/// 0 = success, 1 = configuration/generic error, 2 = rate limit reached.
+pub fn exit_code_for_error(err: CoreError) -> u8 {
+    match err {
+        .FetcherError { code, http_status, .. } => {
+            let lower = to_ascii_lower(code)
+            if http_status == 429u64 || lower == "rate_limited" || lower.contains("rate_limit") {
+                2u8
+            } else {
+                1u8
+            }
+        },
+        _ => 1u8,
+    }
+}
+
 /// Formats a CoreError into a clear, user-facing CLI message.
 pub fn format_error(err: CoreError) -> str {
     match err {

@@ -1177,8 +1177,26 @@ pub fn serve_ui(
     }
     defer { signals.close() ?? () }
 
-    let banner = format_startup_banner(server_opts.host, server_opts.port, opts.manifest_path, resolved_ui_dir)
-    std.sys.Stdio.write_out(std.bytes.of_str(banner).view_of()) catch {
+    let startup_text = if opts.json {
+        let output = std.bytes.Bytes.new()
+        output.push_str("{\"ok\":true,\"command\":\"ui\",\"data\":{\"host\":")
+        std.json.push_str(mut output, server_opts.host)
+        output.push_str(",\"port\":")
+        output.push_u64(server_opts.port.to_u64())
+        output.push_str(",\"manifest_path\":")
+        std.json.push_str(mut output, opts.manifest_path)
+        output.push_str(",\"ui_dir\":")
+        std.json.push_str(mut output, resolved_ui_dir)
+        output.push_str("}}\n")
+        output.to_str() catch {
+            std.Malformed { .. } => {
+                fail .Io { message: "failed to encode UI startup JSON" }
+            }
+        }
+    } else {
+        format_startup_banner(server_opts.host, server_opts.port, opts.manifest_path, resolved_ui_dir)
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str(startup_text).view_of()) catch {
         std.sys.IoError { .. } => {
             fail .Io { message: "failed to write startup banner to stdout" }
         }

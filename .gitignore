@@ -8,3 +8,14 @@ sweat.db-wal
 sweat.db-shm
 sweat.db-journal
 .DS_Store
+
+# Local scratch, planning, and export artifacts
+/an-lise-do-projeto-e-atualiza-es-futuras.json
+/Sweat Hub — Arquitetura, Meta-Harness e Roadmap (1).md
+/sweatlogo.jpeg
+/registry.json
+/examples/.*
+/examples/AGENTS.md
+/examples/CLAUDE.md
+/examples/opencode.json
+
