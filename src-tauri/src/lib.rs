@@ -260,6 +260,20 @@ fn discover_native_sweat(app: &AppHandle) -> Option<PathBuf> {
     None
 }
 
+/// Resolves the `--home` argument to pass to the WSL sidecar so it shares the Windows user's
+/// `.sweat` directory (`/mnt/<drive>/Users/<user>/.sweat`) unless `SWEAT_HOME` is already set.
+fn resolve_wsl_home_arg(
+    sweat_home_env: Option<&str>,
+    userprofile_env: Option<&str>,
+) -> Option<String> {
+    if let Some(raw) = sweat_home_env.map(str::trim).filter(|s| !s.is_empty()) {
+        return windows_path_to_wsl(Path::new(raw));
+    }
+    let profile = userprofile_env.map(str::trim).filter(|s| !s.is_empty())?;
+    let wsl_profile = windows_path_to_wsl(Path::new(profile))?;
+    Some(format!("{}/.sweat", wsl_profile.trim_end_matches('/')))
+}
+
 #[cfg(target_os = "windows")]
 fn discover_elf_sweat_for_wsl(app: &AppHandle) -> Option<PathBuf> {
     if let Ok(explicit) = env::var("SWEAT_BIN") {
@@ -275,6 +289,43 @@ fn discover_elf_sweat_for_wsl(app: &AppHandle) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(target_os = "windows")]
+fn discover_fetcher_for_wsl(app: &AppHandle) -> Option<PathBuf> {
+    if let Ok(explicit) = env::var("SWEAT_FETCHER") {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    for base in candidate_base_dirs(app) {
+        let direct_exe = base.join("sweat-fetcher.exe");
+        if direct_exe.is_file() {
+            return Some(direct_exe);
+        }
+        let release_exe = base
+            .join("fetcher")
+            .join("target")
+            .join("release")
+            .join("sweat-fetcher.exe");
+        if release_exe.is_file() {
+            return Some(release_exe);
+        }
+        let debug_exe = base
+            .join("fetcher")
+            .join("target")
+            .join("debug")
+            .join("sweat-fetcher.exe");
+        if debug_exe.is_file() {
+            return Some(debug_exe);
+        }
+        let elf_fetcher = base.join("sweat-fetcher");
+        if elf_fetcher.is_file() && is_elf_binary(&elf_fetcher) {
+            return Some(elf_fetcher);
+        }
+    }
+    find_in_path("sweat-fetcher.exe")
 }
 
 fn spawn_native_sidecar(binary: &Path, port: u16, ui_dir: Option<&Path>) -> std::io::Result<Child> {
@@ -346,6 +397,18 @@ fn spawn_wsl_sidecar(app: &AppHandle, port: u16, ui_dir: Option<&Path>) -> Optio
     ]);
     if let Some(wsl_ui) = ui_dir.and_then(windows_path_to_wsl) {
         cmd.args(["--ui-dir", &wsl_ui]);
+    }
+    let sweat_home_env = env::var("SWEAT_HOME").ok();
+    let userprofile_env = env::var("USERPROFILE").ok();
+    if let Some(wsl_home) =
+        resolve_wsl_home_arg(sweat_home_env.as_deref(), userprofile_env.as_deref())
+    {
+        cmd.args(["--home", &wsl_home]);
+    }
+    if let Some(wsl_fetcher) =
+        discover_fetcher_for_wsl(app).and_then(|p| windows_path_to_wsl(&p))
+    {
+        cmd.args(["--fetcher", &wsl_fetcher]);
     }
 
     cmd.stdin(Stdio::null());
@@ -546,5 +609,26 @@ mod tests {
             windows_path_to_wsl(Path::new("/usr/local/bin/sweat")),
             Some("/usr/local/bin/sweat".to_string())
         );
+    }
+
+    #[test]
+    fn resolves_wsl_home_from_userprofile_unless_sweat_home_is_set() {
+        assert_eq!(
+            resolve_wsl_home_arg(None, Some(r"C:\Users\mateu")),
+            Some("/mnt/c/Users/mateu/.sweat".to_string())
+        );
+        assert_eq!(
+            resolve_wsl_home_arg(Some(""), Some(r"C:\Users\mateu\")),
+            Some("/mnt/c/Users/mateu/.sweat".to_string())
+        );
+        assert_eq!(
+            resolve_wsl_home_arg(Some(r"D:\custom\.sweat"), Some(r"C:\Users\mateu")),
+            Some("/mnt/d/custom/.sweat".to_string())
+        );
+        assert_eq!(
+            resolve_wsl_home_arg(Some("/home/mateu/.sweat-alt"), Some(r"C:\Users\mateu")),
+            Some("/home/mateu/.sweat-alt".to_string())
+        );
+        assert_eq!(resolve_wsl_home_arg(None, None), None);
     }
 }

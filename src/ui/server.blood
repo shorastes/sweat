@@ -1316,7 +1316,7 @@ priv fn handle_detect(cfg: UiConfig) -> http.Response needs { std.sys.Fs, std.sy
         err => return core_error_response(err)
     }
     let project_dir = sweat.core.project_dir_for_manifest(cfg.opts.manifest_path)
-    let global_root = sweat.core.global_sync_root(home)
+    let global_roots = sweat.core.global_scan_roots(home)
     let detected_list = sweat.core.detect_agents(home, project_dir)
 
     let agents: Vec<DetectedAgentItem> = []
@@ -1335,8 +1335,10 @@ priv fn handle_detect(cfg: UiConfig) -> http.Response needs { std.sys.Fs, std.sy
             "none"
         }
 
-        let layout = sweat.adapters.target_layout(a.target)
         let markers = sweat.adapters.target_detect_markers(a.target)
+        let skill_dirs = sweat.adapters.target_skills_dirs(a.target)
+        let mcp_paths = sweat.adapters.target_mcp_paths(a.target)
+        let instr_files = sweat.adapters.target_instruction_files(a.target)
         let paths: Vec<str> = []
         let instructions_found = false
 
@@ -1344,8 +1346,12 @@ priv fn handle_detect(cfg: UiConfig) -> http.Response needs { std.sys.Fs, std.sy
         if has_proj && !project_dir.is_empty() {
             push_unique_str(mut active_roots, project_dir)
         }
-        if has_glob && !global_root.is_empty() {
-            push_unique_str(mut active_roots, global_root)
+        if has_glob {
+            for gr in global_roots {
+                if !gr.is_empty() {
+                    push_unique_str(mut active_roots, gr)
+                }
+            }
         }
 
         for root in active_roots {
@@ -1355,23 +1361,29 @@ priv fn handle_detect(cfg: UiConfig) -> http.Response needs { std.sys.Fs, std.sy
                     push_unique_str(mut paths, mp)
                 }
             }
-            if !layout.skills_dir.is_empty() {
-                let sp = std.path.join(root, layout.skills_dir)
-                if is_dir(sp) {
-                    push_unique_str(mut paths, sp)
+            for sd in skill_dirs {
+                if !sd.is_empty() {
+                    let sp = std.path.join(root, sd)
+                    if is_dir(sp) {
+                        push_unique_str(mut paths, sp)
+                    }
                 }
             }
-            if !layout.mcp_path.is_empty() {
-                let mcp_p = std.path.join(root, layout.mcp_path)
-                if sweat.core.fs_exists(mcp_p) {
-                    push_unique_str(mut paths, mcp_p)
+            for mp_rel in mcp_paths {
+                if !mp_rel.is_empty() {
+                    let mcp_p = std.path.join(root, mp_rel)
+                    if sweat.core.fs_exists(mcp_p) {
+                        push_unique_str(mut paths, mcp_p)
+                    }
                 }
             }
-            if !layout.instructions_file.is_empty() {
-                let ip = std.path.join(root, layout.instructions_file)
-                if sweat.core.fs_exists(ip) {
-                    instructions_found = true
-                    push_unique_str(mut paths, ip)
+            for inf_rel in instr_files {
+                if !inf_rel.is_empty() {
+                    let ip = std.path.join(root, inf_rel)
+                    if sweat.core.fs_exists(ip) {
+                        instructions_found = true
+                        push_unique_str(mut paths, ip)
+                    }
                 }
             }
         }

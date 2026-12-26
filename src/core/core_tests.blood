@@ -965,3 +965,224 @@ test "ui browser auto-open guard respects --no-open --no-tty and --json" {
     }
     assert !sweat.ui.should_auto_open_browser(json_opts, base_ui)
 }
+
+test "strip_jsonc strips comments and trailing commas while preserving strings" {
+    let raw = """
+// Leading line comment
+{
+  /* Block comment before schema */
+  "$$schema": "https://opencode.ai/config.json", // inline comment after URL
+  "note": "keep /* not a comment */ and // https://example.com//x and \\\" // escaped",
+  "path": "C:\\\\Users\\\\alice\\\\", // trailing backslash before closing quote
+  "list": [
+    "one",
+    "two", // comment between comma and bracket
+  ],
+  "mcp": {
+    "vercel": {
+      "type": "remote",
+      "url": "https://mcp.vercel.com",
+      "enabled": true,
+    },
+  },
+}
+"""
+    let cleaned = strip_jsonc(raw)
+    let val = std.json.Value.parse(cleaned)?
+    assert val.is_object()
+    assert cleaned.contains("https://opencode.ai/config.json")
+    assert cleaned.contains("keep /* not a comment */ and // https://example.com//x")
+    assert cleaned.contains("https://mcp.vercel.com")
+    assert !cleaned.contains("Leading line comment")
+    assert !cleaned.contains("Block comment before schema")
+    assert !cleaned.contains("inline comment after URL")
+
+    // Verify UTF-8 BOM + windows_path_to_wsl conversion
+    let bom_buf = std.bytes.Bytes.new()
+    bom_buf.push_byte(239u8)
+    bom_buf.push_byte(187u8)
+    bom_buf.push_byte(191u8)
+    bom_buf.push_str("{\"ok\": true,}")
+    let bom_clean = strip_jsonc(bom_buf.to_str()?)
+    let bom_val = std.json.Value.parse(bom_clean)?
+    assert bom_val.is_object()
+
+    assert windows_path_to_wsl("C:\\Users\\mateu") == .Some("/mnt/c/Users/mateu")
+    assert windows_path_to_wsl("\\\\?\\D:\\Work\\Sweat\\") == .Some("/mnt/d/Work/Sweat")
+    assert windows_path_to_wsl("/mnt/c/Users/mateu/") == .Some("/mnt/c/Users/mateu")
+    assert windows_path_to_wsl("relative/path") is .None
+}
+
+test "opencode .config/opencode jsonc and skills detection and import" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-oc-jsonc-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let machine_home = std.path.join(root, "machine-home")
+        let home = std.path.join(machine_home, ".sweat")
+        let project_dir = std.path.join(root, "proj")
+        std.sys.Fs.make_dir_all(project_dir)?
+
+        let oc_dir = std.path.join(machine_home, ".config/opencode")
+        let oc_skill = std.path.join(oc_dir, "skills/hyperframes")
+        std.sys.Fs.make_dir_all(oc_skill)?
+        std.sys.write_text(std.path.join(oc_skill, "SKILL.md"), "# HyperFrames\n")?
+        std.sys.write_text(std.path.join(oc_dir, "AGENTS.md"), "# Global OpenCode Rules\n")?
+
+        let jsonc = """
+// Global OpenCode JSONC config
+{
+  "$$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    /* Remote MCP */
+    "vercel": {
+      "type": "remote",
+      "url": "https://mcp.vercel.com",
+      "enabled": true,
+    },
+    "zword": {
+      "type": "local",
+      "command": ["zword-mcp", "--tools", "compact",],
+      "enabled": true,
+    },
+    "servers": {
+      "microsoft-learn": {
+        "type": "remote",
+        "url": "https://learn.microsoft.com/api/mcp",
+      },
+    },
+  },
+}
+"""
+        std.sys.write_text(std.path.join(oc_dir, "opencode.jsonc"), jsonc)?
+
+        // Also seed Codex .codex/skills with single-quoted TOML and Antigravity .gemini/config/mcp_config.json
+        let codex_skill = std.path.join(machine_home, ".codex/skills/codex-only")
+        std.sys.Fs.make_dir_all(codex_skill)?
+        std.sys.write_text(std.path.join(codex_skill, "SKILL.md"), "# Codex Skill\n")?
+        std.sys.Fs.make_dir_all(std.path.join(machine_home, ".codex/skills/.system"))?
+        std.sys.write_text(
+            std.path.join(machine_home, ".codex/config.toml"),
+            "[mcp_servers.fs]\ncommand = 'C:\\Tools\\npx.cmd'\nargs = ['-y', 'fs-server']\n",
+        )?
+
+        let ag_cfg_dir = std.path.join(machine_home, ".gemini/config")
+        let ag_skill = std.path.join(machine_home, ".gemini/antigravity/skills/ag-skill")
+        std.sys.Fs.make_dir_all(ag_cfg_dir)?
+        std.sys.Fs.make_dir_all(ag_skill)?
+        std.sys.write_text(std.path.join(ag_skill, "SKILL.md"), "# AG Skill\n")?
+        std.sys.write_text(
+            std.path.join(ag_cfg_dir, "mcp_config.json"),
+            "{\"mcpServers\":{\"blender\":{\"command\":\"uvx\",\"args\":[\"blender-mcp\"]}}}\n",
+        )?
+
+        let detected = detect_agents(home, project_dir)
+        let saw_oc = false
+        let saw_codex = false
+        let saw_ag = false
+        for a in detected {
+            if a.target == "opencode" {
+                saw_oc = true
+                assert a.detected
+                assert a.roots == ["global"]
+                assert a.skills_count == 1u64
+                assert a.skills[0u64] == "hyperframes"
+                assert a.mcp_count == 3u64
+            }
+            if a.target == "codex" {
+                saw_codex = true
+                assert a.detected
+                assert a.skills_count == 1u64
+                assert a.skills[0u64] == "codex-only"
+                assert a.mcp_count == 1u64
+            }
+            if a.target == "antigravity" {
+                saw_ag = true
+                assert a.detected
+                assert a.skills_count == 1u64
+                assert a.skills[0u64] == "ag-skill"
+                assert a.mcp_count == 1u64
+                assert a.mcp_servers[0u64] == "blender"
+            }
+        }
+        assert saw_oc
+        assert saw_codex
+        assert saw_ag
+
+        let imp = import_agent(home, project_dir, "opencode", true)?
+        assert imp.imported_skills.len() == 1u64
+        assert imp.imported_skills[0u64] == "hyperframes"
+        assert imp.imported_mcp_servers.len() == 3u64
+        assert std.sys.Fs.exists(std.path.join(home, "packages/hyperframes/SKILL.md"))?
+
+        let gm = read_global_manifest(home)?
+        let saw_vercel = false
+        let saw_ms = false
+        for srv in gm.mcp_servers {
+            if srv.id == "vercel" && srv.url == "https://mcp.vercel.com" {
+                saw_vercel = true
+            }
+            if srv.id == "microsoft-learn" && srv.url == "https://learn.microsoft.com/api/mcp" {
+                saw_ms = true
+            }
+        }
+        assert saw_vercel
+        assert saw_ms
+
+        // Verify single-quoted TOML import for Codex
+        let codex_imp = import_agent(home, project_dir, "codex", true)?
+        assert codex_imp.imported_skills.len() == 1u64
+        assert codex_imp.imported_mcp_servers.len() == 1u64
+        let gm2 = read_global_manifest(home)?
+        let saw_fs_cmd = false
+        for srv in gm2.mcp_servers {
+            if srv.id == "fs" && srv.command == "C:\\Tools\\npx.cmd" && srv.args.len() == 2u64 {
+                saw_fs_cmd = true
+            }
+        }
+        assert saw_fs_cmd
+    }
+}
+
+test "copilot is not falsely detected on bare .github workflows directory" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-copilot-fp-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let home = std.path.join(root, "user/.sweat")
+        let project_dir = std.path.join(root, "repo")
+        let workflows_dir = std.path.join(project_dir, ".github/workflows")
+        std.sys.Fs.make_dir_all(workflows_dir)?
+        std.sys.write_text(std.path.join(workflows_dir, "ci.yml"), "name: CI\n")?
+
+        let before = detect_agents(home, project_dir)
+        let saw_copilot = false
+        for a in before {
+            if a.target == "copilot" {
+                saw_copilot = true
+                assert !a.detected
+                assert a.skills_count == 0u64
+                assert a.mcp_count == 0u64
+            }
+        }
+        assert saw_copilot
+
+        // Adding actual Copilot instructions file activates detection
+        std.sys.write_text(
+            std.path.join(project_dir, ".github/copilot-instructions.md"),
+            "# Copilot Instructions\n",
+        )?
+        let after = detect_agents(home, project_dir)
+        let detected_now = false
+        for a in after {
+            if a.target == "copilot" {
+                assert a.detected
+                assert a.roots == ["project"]
+                detected_now = true
+            }
+        }
+        assert detected_now
+    }
+}

@@ -1089,3 +1089,70 @@ if req["op"] == "probe_router":
         }
     }
 }
+
+test "ui api detect reflects .config/opencode jsonc global paths and ignores bare .github workflows" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-ui-detect-real-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let user_home = std.path.join(root, "user")
+        let sweat_home = std.path.join(user_home, ".sweat")
+        let proj_dir = std.path.join(root, "proj")
+        let ui_dir = std.path.join(root, "ui")
+        std.sys.Fs.make_dir_all(sweat_home)?
+        std.sys.Fs.make_dir_all(std.path.join(proj_dir, ".github/workflows"))?
+        std.sys.write_text(std.path.join(proj_dir, ".github/workflows/ci.yml"), "name: CI\n")?
+        std.sys.Fs.make_dir_all(ui_dir)?
+        std.sys.write_text(std.path.join(ui_dir, "index.html"), "<html></html>")?
+
+        let oc_dir = std.path.join(user_home, ".config/opencode")
+        std.sys.Fs.make_dir_all(std.path.join(oc_dir, "skills/remotion"))?
+        std.sys.write_text(std.path.join(oc_dir, "skills/remotion/SKILL.md"), "# Remotion\n")?
+        std.sys.write_text(std.path.join(oc_dir, "AGENTS.md"), "# Global OpenCode Instructions\n")?
+        std.sys.write_text(
+            std.path.join(oc_dir, "opencode.jsonc"),
+            "// comment\n{\"mcp\":{\"vercel\":{\"type\":\"remote\",\"url\":\"https://mcp.vercel.com\",},},}\n",
+        )?
+
+        let manifest_path = std.path.join(proj_dir, "sweat.yaml")
+        sweat.core.write_manifest_file(manifest_path, sweat.core.default_manifest())?
+
+        let cfg = UiConfig {
+            opts: sweat.core.GlobalOpts {
+                manifest_path,
+                home_dir: sweat_home,
+                fetcher_path: "",
+            },
+            ui_dir,
+        }
+
+        provide { SweatUiApp(cfg) } {
+            let r_det = http.call(.Get, "/api/detect")
+            assert r_det.status == 200u16
+            let det = std.json.decode<DetectResp>(response_body_text(r_det)?)?
+            assert det.ok
+            assert det.data.detected_count == 1u64
+
+            let saw_oc = false
+            let saw_copilot = false
+            for a in det.data.agents {
+                if a.target == "opencode" {
+                    saw_oc = true
+                    assert a.detected
+                    assert a.scope == "global"
+                    assert a.skills_count == 1u64
+                    assert a.mcps_count == 1u64
+                    assert a.instructions_found
+                    assert a.paths.len() >= 3u64
+                }
+                if a.target == "copilot" {
+                    saw_copilot = true
+                    assert !a.detected
+                }
+            }
+            assert saw_oc
+            assert saw_copilot
+        }
+    }
+}

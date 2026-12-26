@@ -58,6 +58,308 @@ pub fn global_sync_root(home: str) -> str {
     }
 }
 
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn trim_trailing_slash(raw: str) -> str {
+    let cur = raw.clone()
+    while cur.len() > 1u64 && cur.ends_with("/") {
+        cur = cur[0u64..(cur.len() - 1u64)].clone()
+    }
+    cur
+}
+
+/// Converts a Windows drive path such as `C:\Users\alice` to `/mnt/c/Users/alice`.
+pub fn windows_path_to_wsl(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let stripped = if trimmed.starts_with("\\\\?\\") {
+        trimmed[4u64..trimmed.len()].clone()
+    } else {
+        trimmed.clone()
+    }
+    if stripped.len() >= 2u64 && is_ascii_alpha(stripped.byte(0u64)) && stripped.byte(1u64) == 58u8 {
+        let drive_buf = std.bytes.Bytes.with_capacity(1u64)
+        drive_buf.push_byte(ascii_lower_byte(stripped.byte(0u64)))
+        let drive = drive_buf.to_str() catch { std.Malformed { .. } => return .None }
+        let rest = stripped[2u64..stripped.len()].clone().replace("\\", "/")
+        let full = if rest.is_empty() {
+            "/mnt/$drive"
+        } else if rest.starts_with("/") {
+            "/mnt/$drive$rest"
+        } else {
+            "/mnt/$drive/$rest"
+        }
+        return .Some(trim_trailing_slash(full))
+    }
+    if stripped.starts_with("/") {
+        return .Some(trim_trailing_slash(stripped))
+    }
+    .None
+}
+
+priv fn path_basename_simple(path: str) -> str {
+    let clean = trim_trailing_slash(path.trim())
+    if clean.is_empty() || clean == "/" {
+        return ""
+    }
+    let last_sep: u64 = 0u64
+    let found = false
+    for i in 0..clean.len() {
+        let b = clean.byte(i)
+        if b == 47u8 || b == 92u8 {
+            last_sep = i
+            found = true
+        }
+    }
+    if !found {
+        return clean
+    }
+    let start = last_sep + 1u64
+    if start >= clean.len() {
+        return ""
+    }
+    clean[start..clean.len()].clone()
+}
+
+priv fn is_safe_single_user_name(name: str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains("/")
+        && !name.contains("\\")
+}
+
+priv fn is_windows_system_user_dir(name: str) -> bool {
+    let lower = to_ascii_lower(name.trim())
+    lower.is_empty()
+        || lower == "public"
+        || lower == "default"
+        || lower == "default user"
+        || lower == "all users"
+        || lower == "defaultapppool"
+        || lower == "wdagutilityaccount"
+}
+
+/// Resolves the Windows user home directory (e.g. `/mnt/c/Users/<user>`) when running inside WSL.
+pub fn windows_wsl_home_root() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let distro = (std.sys.Env.var("WSL_DISTRO_NAME") ?? "").trim()
+    if distro.is_empty() {
+        return .None
+    }
+    let scan_flag = to_ascii_lower((std.sys.Env.var("SWEAT_SCAN_WSL_WIN_HOME") ?? "").trim())
+    if scan_flag == "0" || scan_flag == "false" || scan_flag == "no" {
+        return .None
+    }
+
+    if std.sys.Env.var("USERPROFILE") is .Some(up) {
+        if windows_path_to_wsl(up) is .Some(wsl_up) {
+            if is_dir_path(wsl_up) {
+                return .Some(wsl_up)
+            }
+        }
+    }
+
+    let user_candidates: Vec<str> = []
+    if std.sys.Env.var("USER") is .Some(u) {
+        let clean = u.trim()
+        if is_safe_single_user_name(clean) && !vec_has_str(user_candidates, clean) {
+            user_candidates.push(clean)
+        }
+    }
+    if std.sys.Env.var("LOGNAME") is .Some(u) {
+        let clean = u.trim()
+        if is_safe_single_user_name(clean) && !vec_has_str(user_candidates, clean) {
+            user_candidates.push(clean)
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(h) {
+        let base = path_basename_simple(h)
+        if is_safe_single_user_name(base) && !vec_has_str(user_candidates, base) {
+            user_candidates.push(base)
+        }
+    }
+
+    let win_users_dir = "/mnt/c/Users"
+    for uname in user_candidates {
+        let cand = std.path.join(win_users_dir, uname)
+        if is_dir_path(cand) {
+            return .Some(cand)
+        }
+    }
+
+    if !is_dir_path(win_users_dir) {
+        return .None
+    }
+    let list_res = try std.sys.Fs.list(win_users_dir)
+    if list_res is .Err(_) {
+        return .None
+    }
+    let .Ok(entries) = list_res else { return .None }
+    let real_users: Vec<str> = []
+    for e in entries {
+        if e.kind == std.sys.FileKind.Dir && !is_windows_system_user_dir(e.name) {
+            for uname in user_candidates {
+                if to_ascii_lower(e.name) == to_ascii_lower(uname) {
+                    return .Some(std.path.join(win_users_dir, e.name))
+                }
+            }
+            real_users.push(e.name.clone())
+        }
+    }
+    if real_users.len() == 1u64 {
+        return .Some(std.path.join(win_users_dir, real_users[0u64]))
+    }
+    .None
+}
+
+priv fn is_temp_dir_root(path: str) -> bool needs { std.sys.Env } {
+    let clean = trim_trailing_slash(path.trim())
+    if clean == "/tmp" || clean.starts_with("/tmp/") || clean == "/var/tmp" || clean.starts_with("/var/tmp/") {
+        return true
+    }
+    if std.sys.Env.var("TMPDIR") is .Some(td) {
+        let clean_td = trim_trailing_slash(td.trim())
+        if !clean_td.is_empty() && (clean == clean_td || clean.starts_with("$clean_td/")) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns all machine-global roots to scan for agent configurations, including the
+/// Windows user home under `/mnt/c/Users/<user>` when running inside WSL2.
+pub fn global_scan_roots(home: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let global_root = global_sync_root(home)
+    let roots: Vec<str> = []
+    if !global_root.is_empty() {
+        roots.push(global_root.clone())
+    }
+    if !global_root.starts_with("/mnt/") && !is_temp_dir_root(global_root) && !is_temp_dir_root(home) {
+        if windows_wsl_home_root() is .Some(win_root) {
+            if !win_root.is_empty() && !vec_has_str(roots, win_root) {
+                roots.push(win_root)
+            }
+        }
+    }
+    roots
+}
+
+/// Strips UTF-8 BOM, `//` line comments, `/* ... */` block comments, and trailing commas
+/// outside string literals so JSONC config files parse cleanly with `std.json`.
+pub fn strip_jsonc(text: str) -> str {
+    let n = text.len()
+    let no_comments = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = if n >= 3u64
+        && text.byte(0u64) == 239u8
+        && text.byte(1u64) == 187u8
+        && text.byte(2u64) == 191u8
+    {
+        3u64
+    } else {
+        0u64
+    }
+
+    let in_str = false
+    let escaped = false
+    while i < n {
+        let b = text.byte(i)
+        if in_str {
+            no_comments.push_byte(b)
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_str = false
+            }
+            i += 1u64
+        } else if b == 34u8 {
+            in_str = true
+            escaped = false
+            no_comments.push_byte(b)
+            i += 1u64
+        } else if b == 47u8 && i + 1u64 < n && text.byte(i + 1u64) == 47u8 {
+            i += 2u64
+            while i < n && text.byte(i) != 10u8 && text.byte(i) != 13u8 {
+                i += 1u64
+            }
+        } else if b == 47u8 && i + 1u64 < n && text.byte(i + 1u64) == 42u8 {
+            i += 2u64
+            while i + 1u64 < n && !(text.byte(i) == 42u8 && text.byte(i + 1u64) == 47u8) {
+                i += 1u64
+            }
+            if i + 1u64 < n {
+                i += 2u64
+            } else {
+                i = n
+            }
+            no_comments.push_byte(32u8)
+        } else {
+            no_comments.push_byte(b)
+            i += 1u64
+        }
+    }
+
+    let intermediate = no_comments.to_str() catch { std.Malformed { .. } => return text.clone() }
+    let m = intermediate.len()
+    let out = std.bytes.Bytes.with_capacity(m)
+    let j: u64 = 0u64
+    let in_str2 = false
+    let escaped2 = false
+    while j < m {
+        let b = intermediate.byte(j)
+        if in_str2 {
+            out.push_byte(b)
+            if escaped2 {
+                escaped2 = false
+            } else if b == 92u8 {
+                escaped2 = true
+            } else if b == 34u8 {
+                in_str2 = false
+            }
+            j += 1u64
+        } else if b == 34u8 {
+            in_str2 = true
+            escaped2 = false
+            out.push_byte(b)
+            j += 1u64
+        } else if b == 44u8 {
+            let k = j + 1u64
+            while k < m {
+                let kb = intermediate.byte(k)
+                if kb == 32u8 || kb == 9u8 || kb == 10u8 || kb == 13u8 {
+                    k += 1u64
+                } else {
+                    break
+                }
+            }
+            if k < m && (intermediate.byte(k) == 125u8 || intermediate.byte(k) == 93u8) {
+                j += 1u64
+            } else {
+                out.push_byte(b)
+                j += 1u64
+            }
+        } else {
+            out.push_byte(b)
+            j += 1u64
+        }
+    }
+
+    out.to_str() catch { std.Malformed { .. } => intermediate }
+}
+
 priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
     std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
 }
@@ -273,20 +575,19 @@ priv fn parse_json_mcp_entry(id: str, entry_raw: str, target: str) -> sweat.type
     }
 }
 
-priv fn parse_json_mcp_servers_for_target(
+priv fn parse_json_mcp_servers_from_file(
     target: str,
-    root: str,
-    layout: sweat.adapters.TargetLayout,
+    cfg_path: str,
 ) -> Vec<sweat.types.McpServer> needs { std.sys.Fs } {
     let servers: Vec<sweat.types.McpServer> = []
-    let cfg_path = std.path.join(root, layout.mcp_path)
-    if layout.mcp_path.is_empty() || !path_exists(cfg_path) {
+    if !path_exists(cfg_path) {
         return servers
     }
-    let text = std.sys.Fs.read_text(cfg_path) catch {
+    let raw_text = std.sys.Fs.read_text(cfg_path) catch {
         std.sys.IoError { .. } => return servers,
         std.Malformed { .. } => return servers,
     }
+    let text = strip_jsonc(raw_text)
 
     let root_fields_res = try json_object_fields(text)
     if root_fields_res is .Err(_) {
@@ -327,7 +628,27 @@ priv fn parse_json_mcp_servers_for_target(
     }
     let .Ok(entries) = entries_res else { return servers }
     for ef in entries {
-        servers.push(parse_json_mcp_entry(ef.key, ef.raw, target))
+        if target == "opencode" && ef.key == "servers" {
+            let direct = parse_json_mcp_entry(ef.key, ef.raw, target)
+            if direct.command.is_empty() && direct.url.is_empty() {
+                let nested_res = try json_object_fields(ef.raw)
+                if nested_res is .Ok(sub_entries) {
+                    for sub in sub_entries {
+                        let sub_srv = parse_json_mcp_entry(sub.key, sub.raw, target)
+                        if !sub_srv.command.is_empty() || !sub_srv.url.is_empty() {
+                            if find_mcp_index(servers, sub_srv.id) is .None {
+                                servers.push(sub_srv)
+                            }
+                        }
+                    }
+                    continue
+                }
+            }
+        }
+        let srv = parse_json_mcp_entry(ef.key, ef.raw, target)
+        if find_mcp_index(servers, srv.id) is .None {
+            servers.push(srv)
+        }
     }
     servers
 }
@@ -366,6 +687,9 @@ priv fn parse_toml_string_literal(raw: str) -> str {
     if s.len() >= 2 && s.byte(0) == 34 && s.byte(s.len() - 1) == 34 {
         return decode_toml_escapes(s[1..(s.len() - 1)].clone())
     }
+    if s.len() >= 2 && s.byte(0) == 39 && s.byte(s.len() - 1) == 39 {
+        return s[1..(s.len() - 1)].clone()
+    }
     s.clone()
 }
 
@@ -378,11 +702,11 @@ priv fn parse_toml_string_array(raw: str) -> Vec<str> {
         s.clone()
     }
     let buf = std.bytes.Bytes.new()
-    let in_str = false
+    let quote: u8 = 0u8
     let i: u64 = 0
     while i < inner.len() {
         let b = inner.byte(i)
-        if in_str {
+        if quote == 34u8 {
             if b == 92 && i + 1 < inner.len() {
                 buf.push_byte(b)
                 buf.push_byte(inner.byte(i + 1))
@@ -393,14 +717,27 @@ priv fn parse_toml_string_array(raw: str) -> Vec<str> {
                     out.push(decode_toml_escapes(raw_item))
                 }
                 buf.clear()
-                in_str = false
+                quote = 0u8
                 i += 1
             } else {
                 buf.push_byte(b)
                 i += 1
             }
-        } else if b == 34 {
-            in_str = true
+        } else if quote == 39u8 {
+            if b == 39 {
+                let raw_item_res = try buf.to_str()
+                if raw_item_res is .Ok(raw_item) {
+                    out.push(raw_item)
+                }
+                buf.clear()
+                quote = 0u8
+                i += 1
+            } else {
+                buf.push_byte(b)
+                i += 1
+            }
+        } else if b == 34 || b == 39 {
+            quote = b
             i += 1
         } else {
             i += 1
@@ -411,7 +748,7 @@ priv fn parse_toml_string_array(raw: str) -> Vec<str> {
 
 priv fn strip_toml_key_quotes(key: str) -> str {
     let k = key.trim()
-    if k.len() >= 2 && k.byte(0) == 34 && k.byte(k.len() - 1) == 34 {
+    if k.len() >= 2 && ((k.byte(0) == 34 && k.byte(k.len() - 1) == 34) || (k.byte(0) == 39 && k.byte(k.len() - 1) == 39)) {
         return k[1..(k.len() - 1)].clone()
     }
     k.clone()
@@ -609,35 +946,47 @@ priv fn parse_hermes_mcp_servers(text: str, target: str) -> Vec<sweat.types.McpS
 priv fn parse_target_mcp_servers(
     target: str,
     root: str,
-    layout: sweat.adapters.TargetLayout,
 ) -> Vec<sweat.types.McpServer> needs { std.sys.Fs } fails { CoreError } {
-    let cfg_path = std.path.join(root, layout.mcp_path)
-    if layout.mcp_path.is_empty() || !path_exists(cfg_path) {
-        return []
-    }
-    if target == "codex" || target == "grok" {
-        let text = std.sys.Fs.read_text(cfg_path) catch {
-            std.sys.IoError { .. } => {
-                fail .Io { message: "failed to read '$cfg_path'" }
+    let all_servers: Vec<sweat.types.McpServer> = []
+    let mcp_paths = sweat.adapters.target_mcp_paths(target)
+    for rel_path in mcp_paths {
+        if rel_path.is_empty() {
+            continue
+        }
+        let cfg_path = std.path.join(root, rel_path)
+        if !path_exists(cfg_path) {
+            continue
+        }
+        let found: Vec<sweat.types.McpServer> = if target == "codex" || target == "grok" {
+            let text = std.sys.Fs.read_text(cfg_path) catch {
+                std.sys.IoError { .. } => {
+                    fail .Io { message: "failed to read '$cfg_path'" }
+                }
+                std.Malformed { .. } => {
+                    fail .ManifestError { message: "config '$cfg_path' is not valid UTF-8" }
+                }
             }
-            std.Malformed { .. } => {
-                fail .ManifestError { message: "config '$cfg_path' is not valid UTF-8" }
+            parse_toml_mcp_servers(text, target)
+        } else if target == "hermes" {
+            let text = std.sys.Fs.read_text(cfg_path) catch {
+                std.sys.IoError { .. } => {
+                    fail .Io { message: "failed to read '$cfg_path'" }
+                }
+                std.Malformed { .. } => {
+                    fail .ManifestError { message: "config '$cfg_path' is not valid UTF-8" }
+                }
+            }
+            parse_hermes_mcp_servers(text, target)
+        } else {
+            parse_json_mcp_servers_from_file(target, cfg_path)
+        }
+        for srv in found {
+            if find_mcp_index(all_servers, srv.id) is .None {
+                all_servers.push(srv.clone())
             }
         }
-        return parse_toml_mcp_servers(text, target)
     }
-    if target == "hermes" {
-        let text = std.sys.Fs.read_text(cfg_path) catch {
-            std.sys.IoError { .. } => {
-                fail .Io { message: "failed to read '$cfg_path'" }
-            }
-            std.Malformed { .. } => {
-                fail .ManifestError { message: "config '$cfg_path' is not valid UTF-8" }
-            }
-        }
-        return parse_hermes_mcp_servers(text, target)
-    }
-    parse_json_mcp_servers_for_target(target, root, layout)
+    all_servers
 }
 
 priv fn list_skill_dirs(root: str, rel_skills_dir: str) -> Vec<str> needs { std.sys.Fs } {
@@ -655,7 +1004,7 @@ priv fn list_skill_dirs(root: str, rel_skills_dir: str) -> Vec<str> needs { std.
     }
     let .Ok(entries) = res else { return names }
     for e in entries {
-        if e.kind == std.sys.FileKind.Dir {
+        if e.kind == std.sys.FileKind.Dir && !e.name.starts_with(".") {
             names.push(e.name.clone())
         }
     }
@@ -663,35 +1012,44 @@ priv fn list_skill_dirs(root: str, rel_skills_dir: str) -> Vec<str> needs { std.
     names
 }
 
-/// Scans project + machine-global roots for the 12 supported agent targets and
-/// reports detected skills and MCP servers for each.
-pub fn detect_agents(home: str, project_dir: str) -> Vec<DetectedAgent> needs { std.sys.Fs } {
-    let global_root = global_sync_root(home)
-    let scan_roots: Vec<str> = [project_dir.clone(), global_root.clone()]
-    let scan_labels: Vec<str> = ["project", "global"]
+/// Scans project + machine-global roots (including Windows user home under WSL2) for the
+/// 12 supported agent targets and reports detected skills and MCP servers for each.
+pub fn detect_agents(home: str, project_dir: str) -> Vec<DetectedAgent> needs { std.sys.Fs, std.sys.Env } {
+    let scan_roots: Vec<str> = [project_dir.clone()]
+    let scan_labels: Vec<str> = ["project"]
+    for gr in global_scan_roots(home) {
+        scan_roots.push(gr.clone())
+        scan_labels.push("global")
+    }
     let results: Vec<DetectedAgent> = []
     for target in sweat.adapters.all_targets() {
-        let layout = sweat.adapters.target_layout(target)
+        let markers = sweat.adapters.target_detect_markers(target)
+        let skill_dirs = sweat.adapters.target_skills_dirs(target)
         let roots: Vec<str> = []
         let skills: Vec<str> = []
         let mcp_ids: Vec<str> = []
 
-        // Root 0: project scope. Root 1: machine-global scope.
         for r_idx in 0..scan_roots.len() {
             let root = scan_roots[r_idx]
             if root.is_empty() {
                 continue
             }
-            let matched = false
-            let markers = sweat.adapters.target_detect_markers(target)
-            for marker in markers {
+            let matched = for marker in markers {
                 if path_exists(std.path.join(root, marker)) {
-                    matched = true
-                    break
+                    break true
+                }
+            } else {
+                false
+            }
+            let found_skills: Vec<str> = []
+            for sd in skill_dirs {
+                for s in list_skill_dirs(root, sd) {
+                    if !vec_has_str(found_skills, s) {
+                        found_skills.push(s.clone())
+                    }
                 }
             }
-            let found_skills = list_skill_dirs(root, layout.skills_dir)
-            let found_mcps = (try parse_target_mcp_servers(target, root, layout)).ok() ?? []
+            let found_mcps = (try parse_target_mcp_servers(target, root)).ok() ?? []
             if matched || !found_skills.is_empty() || !found_mcps.is_empty() {
                 let label = scan_labels[r_idx]
                 if !vec_has_str(roots, label) {
@@ -709,6 +1067,7 @@ pub fn detect_agents(home: str, project_dir: str) -> Vec<DetectedAgent> needs { 
                 }
             }
         }
+        skills.sort_by { a, b => std.Ord.cmp(a, b) }
         let detected = !roots.is_empty()
         results.push(DetectedAgent {
             target: target.clone(),
@@ -731,7 +1090,7 @@ pub fn import_agent(
     project_dir: str,
     raw_target: str,
     no_sync: bool = false,
-) -> ImportResult needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
+) -> ImportResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { CoreError } {
     let target = sweat.adapters.canonical_target(raw_target)
     if target.is_empty() {
         fail .InvalidArgs {
@@ -746,49 +1105,60 @@ pub fn import_agent(
     } else {
         default_manifest()
     }
-    let layout = sweat.adapters.target_layout(target)
-    let global_root = global_sync_root(home)
+    let skill_dirs = sweat.adapters.target_skills_dirs(target)
 
     let imported_skills: Vec<str> = []
     let imported_mcp_servers: Vec<str> = []
     let skipped: Vec<str> = []
 
-    let scan_roots: Vec<str> = [project_dir.clone(), global_root.clone()]
+    let scan_roots: Vec<str> = []
+    if !project_dir.is_empty() {
+        scan_roots.push(project_dir.clone())
+    }
+    for gr in global_scan_roots(home) {
+        if !vec_has_str(scan_roots, gr) {
+            scan_roots.push(gr.clone())
+        }
+    }
     for root in scan_roots {
         if root.is_empty() {
             continue
         }
-        let skills_dir = std.path.join(root, layout.skills_dir)
-        if !layout.skills_dir.is_empty() && is_dir_path(skills_dir) {
-            let skill_names = list_skill_dirs(root, layout.skills_dir)
-            for raw_name in skill_names {
-                let id = sanitize_slug(raw_name)
-                let exists_in_manifest = manifest_skill_exists(manifest, id)
-                let dest = package_install_dir(packages_dir, id, "")
-                if exists_in_manifest || path_exists(dest) {
-                    skipped.push("skill:$id")
-                    continue
+        for rel_skills_dir in skill_dirs {
+            let skills_dir = std.path.join(root, rel_skills_dir)
+            if !rel_skills_dir.is_empty() && is_dir_path(skills_dir) {
+                let skill_names = list_skill_dirs(root, rel_skills_dir)
+                for raw_name in skill_names {
+                    let id = sanitize_slug(raw_name)
+                    let exists_in_manifest = manifest_skill_exists(manifest, id)
+                    let dest = package_install_dir(packages_dir, id, "")
+                    if exists_in_manifest || path_exists(dest) {
+                        if !vec_has_str(skipped, "skill:$id") {
+                            skipped.push("skill:$id")
+                        }
+                        continue
+                    }
+                    let src_dir = std.path.join(skills_dir, raw_name)
+                    copy_tree(src_dir, dest)?
+                    upsert_package_item(
+                        mut manifest,
+                        move sweat.types.PackageItem {
+                            id: id.clone(),
+                            kind: "skill",
+                            source: "local:$target/$raw_name",
+                            git_ref: "",
+                            path: "",
+                            entrypoint: "SKILL.md",
+                            enabled: true,
+                            description: "Imported from $target",
+                        },
+                    )
+                    imported_skills.push(id)
                 }
-                let src_dir = std.path.join(skills_dir, raw_name)
-                copy_tree(src_dir, dest)?
-                upsert_package_item(
-                    mut manifest,
-                    move sweat.types.PackageItem {
-                        id: id.clone(),
-                        kind: "skill",
-                        source: "local:$target/$raw_name",
-                        git_ref: "",
-                        path: "",
-                        entrypoint: "SKILL.md",
-                        enabled: true,
-                        description: "Imported from $target",
-                    },
-                )
-                imported_skills.push(id)
             }
         }
 
-        let mcp_res = try parse_target_mcp_servers(target, root, layout)
+        let mcp_res = try parse_target_mcp_servers(target, root)
         if mcp_res is .Ok(found_mcps) {
             for srv in found_mcps {
                 let sid = srv.id.clone()
@@ -849,7 +1219,7 @@ pub fn sync_global_from(
     home: str,
     project_dir: str,
     only_target: str,
-) -> Vec<sweat.types.SyncSummary> needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
+) -> Vec<sweat.types.SyncSummary> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { CoreError } {
     let db_path = ensure_home_layout(home)?
     let packages_dir = std.path.join(home, "packages")
     let manifest = read_global_manifest(home)?

@@ -205,13 +205,13 @@ pub fn target_layout(target: str) -> TargetLayout {
 /// Target-specific marker files/directories used for machine auto-detection.
 pub fn target_detect_markers(target: str) -> Vec<str> {
     if target == "opencode" {
-        ["opencode.json", ".opencode", ".config/opencode"]
+        ["opencode.json", "opencode.jsonc", ".opencode", ".config/opencode"]
     } else if target == "codex" {
         [".codex"]
     } else if target == "claude" {
         [".claude", ".mcp.json", "CLAUDE.md"]
     } else if target == "antigravity" {
-        [".gemini/antigravity", ".agents/rules"]
+        [".gemini/antigravity", ".gemini/config/mcp_config.json", ".agents/rules"]
     } else if target == "hermes" {
         [".hermes"]
     } else if target == "cursor" {
@@ -223,13 +223,62 @@ pub fn target_detect_markers(target: str) -> Vec<str> {
     } else if target == "windsurf" {
         [".windsurf"]
     } else if target == "copilot" {
-        [".github", ".vscode/mcp.json"]
+        [".github/copilot-instructions.md", ".github/skills", ".vscode/mcp.json"]
     } else if target == "gemini" {
         [".gemini"]
     } else if target == "cline" {
         [".cline", ".clinerules"]
     } else {
         []
+    }
+}
+
+/// Returns all native and global relative skill directories for `target`.
+pub fn target_skills_dirs(target: str) -> Vec<str> {
+    if target == "opencode" {
+        [".opencode/skills", ".config/opencode/skills"]
+    } else if target == "codex" {
+        [".agents/skills", ".codex/skills"]
+    } else if target == "antigravity" {
+        [".agents/skills", ".gemini/antigravity/skills", ".gemini/config/skills"]
+    } else {
+        let dir = target_layout(target).skills_dir
+        if dir.is_empty() { [] } else { [dir] }
+    }
+}
+
+/// Returns all native and global relative MCP configuration paths for `target`.
+pub fn target_mcp_paths(target: str) -> Vec<str> {
+    if target == "opencode" {
+        [
+            "opencode.json",
+            "opencode.jsonc",
+            ".config/opencode/opencode.json",
+            ".config/opencode/opencode.jsonc",
+        ]
+    } else if target == "antigravity" {
+        [".gemini/antigravity/mcp_config.json", ".gemini/config/mcp_config.json"]
+    } else {
+        let path = target_layout(target).mcp_path
+        if path.is_empty() { [] } else { [path] }
+    }
+}
+
+/// Returns all native and global relative instruction file paths for `target`.
+pub fn target_instruction_files(target: str) -> Vec<str> {
+    if target == "opencode" {
+        ["AGENTS.md", ".config/opencode/AGENTS.md"]
+    } else if target == "codex" {
+        ["AGENTS.md", ".codex/AGENTS.md"]
+    } else if target == "claude" {
+        ["CLAUDE.md", ".claude/CLAUDE.md"]
+    } else if target == "antigravity" {
+        [".agents/rules/sweat.md", "AGENTS.md"]
+    } else if target == "gemini" {
+        ["GEMINI.md", ".gemini/GEMINI.md"]
+    } else {
+        let file = target_layout(target).instructions_file
+        if file.is_empty() { [] } else { [file] }
     }
 }
 
