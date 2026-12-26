@@ -178,6 +178,50 @@
     togglingKeys: new Set(),
     updatingRegistry: false,
 
+    harness: {
+      subtab: "timeline",
+      loaded: false,
+      loading: false,
+      runsLoaded: false,
+      routersLoaded: false,
+      profilesLoaded: false,
+      runsError: null,
+      routersError: null,
+      profilesError: null,
+
+      runs: [],
+      runsFilter: "all",
+      runsQuery: "",
+      expandedRuns: {},
+      runningTask: false,
+      rollbackArmed: false,
+      rollbackRunning: false,
+
+      routers: [],
+      workers: [],
+      imageWorkers: [],
+      defaultImageWorker: "",
+      enableImageTool: false,
+      defaultChain: [],
+      probeResults: {},
+      probingAll: false,
+      probingAdhoc: false,
+      probingRouters: new Set(),
+      expandedRouterModels: new Set(),
+      modelsQuery: "",
+
+      profiles: [],
+      profilesFilter: "all",
+      profilesQuery: "",
+      forgingProfile: false,
+      forgedPreview: null,
+      forgedPreviewMode: "rendered",
+
+      generatingImage: false,
+      activeImage: null,
+      imageHistory: [],
+    },
+
     drawer: {
       open: false,
       item: null,
@@ -195,6 +239,7 @@
   let exploreDebounceTimer = null;
   let exploreRequestSeq = 0;
   let detectRequestSeq = 0;
+  let harnessRequestSeq = 0;
   let drawerRequestSeq = 0;
   let drawerCopyTimer = null;
 
@@ -218,6 +263,7 @@
     badgeMcps: $("badge-mcps"),
     badgeAgents: $("badge-agents"),
     badgeSync: $("badge-sync"),
+    badgeHarness: $("badge-harness"),
 
     manifestPill: $("manifest-pill"),
     manifestFilename: $("manifest-filename"),
@@ -238,6 +284,7 @@
       mcps: $("view-mcps"),
       agents: $("view-agents"),
       sync: $("view-sync"),
+      harness: $("view-harness"),
     },
 
     // Installed
@@ -295,6 +342,86 @@
     btnCopySyncLog: $("btn-copy-sync-log"),
     btnClearSyncLog: $("btn-clear-sync-log"),
     syncLogBody: $("sync-log-body"),
+
+    // Harness
+    harnessSubtitle: $("harness-subtitle"),
+    btnHarnessRefresh: $("btn-harness-refresh"),
+    harnessMetricRuns: $("harness-metric-runs"),
+    harnessMetricWorkers: $("harness-metric-workers"),
+    harnessMetricRouters: $("harness-metric-routers"),
+    harnessMetricProfiles: $("harness-metric-profiles"),
+    harnessMetricCards: Array.from(document.querySelectorAll("[data-harness-metric-tab]")),
+    harnessSubtabs: $("harness-subtabs"),
+    harnessPanels: {
+      timeline: $("harness-panel-timeline"),
+      routers: $("harness-panel-routers"),
+      forge: $("harness-panel-forge"),
+      images: $("harness-panel-images"),
+    },
+    harnessRunChainHint: $("harness-run-chain-hint"),
+    btnHarnessRollback: $("btn-harness-rollback"),
+    harnessRollbackConfirmBar: $("harness-rollback-confirm-bar"),
+    btnHarnessRollbackCancel: $("btn-harness-rollback-cancel"),
+    btnHarnessRollbackConfirm: $("btn-harness-rollback-confirm"),
+    harnessRunForm: $("harness-run-form"),
+    harnessPromptInput: $("harness-prompt-input"),
+    harnessWorkerSelect: $("harness-worker-select"),
+    harnessProfileSelect: $("harness-profile-select"),
+    btnHarnessRun: $("btn-harness-run"),
+    harnessRunFeedback: $("harness-run-feedback"),
+    harnessRunsCount: $("harness-runs-count"),
+    harnessRunsFilters: $("harness-runs-filters"),
+    harnessRunsSearch: $("harness-runs-search"),
+    harnessRunsList: $("harness-runs-list"),
+
+    harnessChainCount: $("harness-chain-count"),
+    harnessDefaultChain: $("harness-default-chain"),
+    harnessWorkersList: $("harness-workers-list"),
+    btnHarnessProbeAll: $("btn-harness-probe-all"),
+    harnessAdhocProbeForm: $("harness-adhoc-probe-form"),
+    harnessProbeUrl: $("harness-probe-url"),
+    harnessProbeEnv: $("harness-probe-env"),
+    harnessProbeRouterId: $("harness-probe-router-id"),
+    btnHarnessProbeAdhoc: $("btn-harness-probe-adhoc"),
+    harnessProbeFeedback: $("harness-probe-feedback"),
+    harnessModelsCount: $("harness-models-count"),
+    harnessModelsSearch: $("harness-models-search"),
+    harnessRoutersGrid: $("harness-routers-grid"),
+
+    harnessForgeForm: $("harness-forge-form"),
+    harnessForgeName: $("harness-forge-name"),
+    harnessForgeArea: $("harness-forge-area"),
+    harnessForgeDescription: $("harness-forge-description"),
+    btnHarnessForge: $("btn-harness-forge"),
+    harnessForgeFeedback: $("harness-forge-feedback"),
+    harnessForgePreview: $("harness-forge-preview"),
+    harnessForgePreviewName: $("harness-forge-preview-name"),
+    harnessForgePreviewPath: $("harness-forge-preview-path"),
+    harnessForgePreviewMode: $("harness-forge-preview-mode"),
+    btnHarnessForgeCopy: $("btn-harness-forge-copy"),
+    harnessForgePreviewBody: $("harness-forge-preview-body"),
+    harnessProfilesFilters: $("harness-profiles-filters"),
+    harnessProfilesSearch: $("harness-profiles-search"),
+    harnessProfilesCount: $("harness-profiles-count"),
+    harnessProfilesGrid: $("harness-profiles-grid"),
+
+    harnessImageToolStatus: $("harness-image-tool-status"),
+    harnessImageForm: $("harness-image-form"),
+    harnessImagePrompt: $("harness-image-prompt"),
+    harnessImageAspect: $("harness-image-aspect"),
+    harnessImageWorker: $("harness-image-worker"),
+    harnessImageOutput: $("harness-image-output"),
+    btnHarnessGenerateImage: $("btn-harness-generate-image"),
+    harnessImageFeedback: $("harness-image-feedback"),
+    harnessImagePreviewPanel: $("harness-image-preview-panel"),
+    harnessImagePreviewProvider: $("harness-image-preview-provider"),
+    harnessImagePreviewModel: $("harness-image-preview-model"),
+    harnessImageOpenLink: $("harness-image-open-link"),
+    btnHarnessCopyImagePath: $("btn-harness-copy-image-path"),
+    harnessImagePreviewImg: $("harness-image-preview-img"),
+    harnessImagePreviewPath: $("harness-image-preview-path"),
+    harnessImagePreviewStats: $("harness-image-preview-stats"),
+    harnessImageHistory: $("harness-image-history"),
 
     // Drawer
     drawerBackdrop: $("drawer-backdrop"),
@@ -2264,7 +2391,9 @@
     if (!btn) return;
     btn.disabled = loading;
     const spinner = btn.querySelector(".btn-spinner");
-    const defaultIcon = btn.querySelector(".install-default-icon, .sync-default-icon");
+    const defaultIcon = btn.querySelector(
+      ".install-default-icon, .sync-default-icon, .run-default-icon, .probe-default-icon, .forge-default-icon, .image-default-icon"
+    );
     const label = btn.querySelector(".btn-label");
     if (spinner) spinner.hidden = !loading;
     if (defaultIcon) defaultIcon.hidden = loading;
@@ -2661,6 +2790,1578 @@
   }
 
   // ------------------------------------------------------------------------
+  // Harness View: Telemetry, Failover Timeline, Probing, Forge & Image Studio
+  // ------------------------------------------------------------------------
+  function parseAttemptsJson(raw) {
+    if (Array.isArray(raw)) return raw;
+    if (typeof raw !== "string" || !raw.trim()) return [];
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (_err) {
+      return [];
+    }
+  }
+
+  function classifyHarnessStatus(rawStatus) {
+    const s = String(rawStatus || "").toLowerCase().trim();
+    if (!s) return "neutral";
+    if (["completed", "ok", "success", "succeeded", "done"].includes(s)) {
+      return "completed";
+    }
+    if (
+      s.includes("rate_limit") ||
+      s.includes("quota") ||
+      s.includes("timeout") ||
+      s.includes("timed_out") ||
+      s.includes("overload") ||
+      s === "skipped" ||
+      s === "partial"
+    ) {
+      return "warn";
+    }
+    if (
+      s.includes("fail") ||
+      s.includes("error") ||
+      s.includes("unavailable") ||
+      s.includes("abort") ||
+      s.includes("crash") ||
+      s.includes("denied")
+    ) {
+      return "failed";
+    }
+    return "neutral";
+  }
+
+  function formatDurationMs(ms) {
+    if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return "";
+    if (ms < 1000) return `${Math.round(ms)}ms`;
+    const secs = ms / 1000;
+    return `${secs.toFixed(secs >= 10 ? 1 : 2)}s`;
+  }
+
+  function formatBytes(bytes) {
+    if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "";
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function formatTimestamp(rawTs) {
+    if (rawTs === undefined || rawTs === null || rawTs === "") return "—";
+    if (typeof rawTs === "number" && Number.isFinite(rawTs)) {
+      const ms = rawTs < 1e12 ? rawTs * 1000 : rawTs;
+      const d = new Date(ms);
+      if (!Number.isNaN(d.getTime())) {
+        return d.toISOString().replace("T", " ").slice(0, 19);
+      }
+      return String(rawTs);
+    }
+    const str = String(rawTs).trim();
+    if (/^\d{4}-\d{2}-\d{2}T/.test(str)) {
+      return str.replace("T", " ").replace(/Z$/, "").slice(0, 19);
+    }
+    return str;
+  }
+
+  function normalizeModelList(rawModels) {
+    if (!Array.isArray(rawModels)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const entry of rawModels) {
+      const id =
+        typeof entry === "string"
+          ? entry.trim()
+          : String((entry && (entry.id || entry.model_id || entry.model || entry.name)) || "").trim();
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        out.push(id);
+      }
+    }
+    return out;
+  }
+
+  function countDiffStats(diffText) {
+    const lines = String(diffText || "").split(/\r?\n/);
+    let added = 0;
+    let removed = 0;
+    for (const line of lines) {
+      if (line.startsWith("+") && !line.startsWith("+++")) added += 1;
+      else if (line.startsWith("-") && !line.startsWith("---")) removed += 1;
+    }
+    return { added, removed };
+  }
+
+  function renderGitDiffHtml(diffText) {
+    const lines = String(diffText || "").replace(/\r\n?/g, "\n").split("\n");
+    return lines
+      .map((line) => {
+        let cls = "";
+        if (
+          line.startsWith("diff --git") ||
+          line.startsWith("index ") ||
+          line.startsWith("--- ") ||
+          line.startsWith("+++ ")
+        ) {
+          cls = "is-meta";
+        } else if (line.startsWith("@@")) {
+          cls = "is-hunk";
+        } else if (line.startsWith("+")) {
+          cls = "is-add";
+        } else if (line.startsWith("-")) {
+          cls = "is-del";
+        }
+        return `<span class="diff-line ${cls}">${escapeHtml(line)}</span>`;
+      })
+      .join("");
+  }
+
+  function normalizeHarnessRun(raw) {
+    const r = raw || {};
+    return {
+      id: String(r.id || r.run_id || `run-${Date.now()}`),
+      prompt: String(r.prompt || ""),
+      status: String(r.status || "unknown"),
+      winner_worker: String(r.winner_worker || ""),
+      attempts_json:
+        typeof r.attempts_json === "string"
+          ? r.attempts_json
+          : Array.isArray(r.attempts_json)
+            ? JSON.stringify(r.attempts_json)
+            : Array.isArray(r.attempts)
+              ? JSON.stringify(r.attempts)
+              : "[]",
+      git_diff: String(r.git_diff || ""),
+      output: String(r.output || ""),
+      created_at: r.created_at || "",
+    };
+  }
+
+  function setHarnessRefreshSpinning(isSpinning) {
+    if (!dom.btnHarnessRefresh) return;
+    dom.btnHarnessRefresh.disabled = isSpinning;
+    const icon = dom.btnHarnessRefresh.querySelector(".spin-target");
+    const label = dom.btnHarnessRefresh.querySelector(".btn-label");
+    if (icon) icon.classList.toggle("is-spinning", isSpinning);
+    if (label) label.textContent = isSpinning ? "Refreshing..." : "Refresh";
+  }
+
+  async function loadHarnessRuns(options = {}) {
+    try {
+      const data = await apiRequest("/api/harness/runs?limit=20");
+      const runs = Array.isArray(data && data.runs) ? data.runs.map(normalizeHarnessRun) : [];
+      state.harness.runs = runs;
+      state.harness.runsLoaded = true;
+      state.harness.runsError = null;
+      return true;
+    } catch (err) {
+      state.harness.runsError = err.rawMessage || err.message;
+      if (!options.silent) {
+        showToast({
+          title: "Failed to load harness runs",
+          detail: state.harness.runsError,
+          type: "error",
+        });
+      }
+      return false;
+    }
+  }
+
+  async function loadHarnessRouters(options = {}) {
+    try {
+      const data = await apiRequest("/api/harness/routers");
+      state.harness.routers = Array.isArray(data && data.routers) ? data.routers : [];
+      state.harness.workers = Array.isArray(data && data.workers) ? data.workers : [];
+      state.harness.imageWorkers = Array.isArray(data && data.image_workers)
+        ? data.image_workers
+        : [];
+      state.harness.defaultImageWorker = String((data && data.default_image_worker) || "");
+      state.harness.enableImageTool = Boolean(data && data.enable_image_tool);
+      state.harness.defaultChain = Array.isArray(data && data.default_chain)
+        ? data.default_chain.map((w) => String(w)).filter(Boolean)
+        : [];
+      state.harness.routersLoaded = true;
+      state.harness.routersError = null;
+      return true;
+    } catch (err) {
+      state.harness.routersError = err.rawMessage || err.message;
+      if (!options.silent) {
+        showToast({
+          title: "Failed to load harness routers",
+          detail: state.harness.routersError,
+          type: "error",
+        });
+      }
+      return false;
+    }
+  }
+
+  async function loadHarnessProfiles(options = {}) {
+    try {
+      const data = await apiRequest("/api/harness/profiles");
+      state.harness.profiles = Array.isArray(data && data.profiles) ? data.profiles : [];
+      state.harness.profilesLoaded = true;
+      state.harness.profilesError = null;
+      return true;
+    } catch (err) {
+      state.harness.profilesError = err.rawMessage || err.message;
+      if (!options.silent) {
+        showToast({
+          title: "Failed to load instruction profiles",
+          detail: state.harness.profilesError,
+          type: "error",
+        });
+      }
+      return false;
+    }
+  }
+
+  async function loadHarnessData(options = {}) {
+    const seq = ++harnessRequestSeq;
+    state.harness.loading = true;
+    setHarnessRefreshSpinning(true);
+
+    if (!state.harness.loaded && !options.silent) {
+      renderHarnessView();
+    }
+
+    await Promise.allSettled([
+      loadHarnessRuns({ silent: options.silent }),
+      loadHarnessRouters({ silent: options.silent }),
+      loadHarnessProfiles({ silent: options.silent }),
+    ]);
+
+    if (seq !== harnessRequestSeq) return;
+
+    state.harness.loaded = true;
+    state.harness.loading = false;
+    setHarnessRefreshSpinning(false);
+    renderHarnessView();
+
+    if (options.announceToast) {
+      showToast({
+        title: "Harness telemetry refreshed",
+        detail: `${state.harness.runs.length} run${
+          state.harness.runs.length === 1 ? "" : "s"
+        } · ${state.harness.routers.length} router${
+          state.harness.routers.length === 1 ? "" : "s"
+        } · ${state.harness.profiles.length} profile${
+          state.harness.profiles.length === 1 ? "" : "s"
+        }`,
+        type: "info",
+        duration: 2800,
+      });
+    }
+  }
+
+  function switchHarnessSubtab(tabName) {
+    if (!dom.harnessPanels[tabName]) return;
+    state.harness.subtab = tabName;
+
+    Object.entries(dom.harnessPanels).forEach(([key, panel]) => {
+      if (panel) panel.hidden = key !== tabName;
+    });
+
+    if (dom.harnessSubtabs) {
+      dom.harnessSubtabs.querySelectorAll("[data-harness-tab]").forEach((btn) => {
+        const active = btn.dataset.harnessTab === tabName;
+        btn.classList.toggle("is-active", active);
+        btn.setAttribute("aria-selected", active ? "true" : "false");
+      });
+    }
+  }
+
+  function setHarnessRunsFilter(filter) {
+    state.harness.runsFilter = filter;
+    if (dom.harnessRunsFilters) {
+      dom.harnessRunsFilters.querySelectorAll(".filter-pill").forEach((pill) => {
+        const active = pill.dataset.runsFilter === filter;
+        pill.classList.toggle("is-active", active);
+        pill.setAttribute("aria-selected", active ? "true" : "false");
+      });
+    }
+    renderHarnessRuns();
+  }
+
+  function setHarnessProfilesFilter(filter) {
+    state.harness.profilesFilter = filter;
+    if (dom.harnessProfilesFilters) {
+      dom.harnessProfilesFilters.querySelectorAll(".filter-pill").forEach((pill) => {
+        const active = pill.dataset.profilesFilter === filter;
+        pill.classList.toggle("is-active", active);
+        pill.setAttribute("aria-selected", active ? "true" : "false");
+      });
+    }
+    renderHarnessProfiles();
+  }
+
+  function renderHarnessMetricsAndTabs() {
+    const runCount = state.harness.runs.length;
+    const workerCount = state.harness.workers.length;
+    const routerCount = state.harness.routers.length;
+    const profileCount = state.harness.profiles.length;
+    const imageCount = state.harness.imageHistory.length || state.harness.imageWorkers.length;
+
+    if (dom.badgeHarness) {
+      dom.badgeHarness.textContent = String(runCount);
+    }
+    if (dom.harnessMetricRuns) dom.harnessMetricRuns.textContent = String(runCount);
+    if (dom.harnessMetricWorkers) dom.harnessMetricWorkers.textContent = String(workerCount);
+    if (dom.harnessMetricRouters) dom.harnessMetricRouters.textContent = String(routerCount);
+    if (dom.harnessMetricProfiles) dom.harnessMetricProfiles.textContent = String(profileCount);
+
+    if (dom.harnessSubtabs) {
+      const tabCounts = {
+        timeline: runCount,
+        routers: routerCount,
+        forge: profileCount,
+        images: imageCount,
+      };
+      Object.entries(tabCounts).forEach(([tab, val]) => {
+        const el = dom.harnessSubtabs.querySelector(`[data-harness-tab-count="${tab}"]`);
+        if (el) el.textContent = String(val);
+      });
+    }
+
+    if (dom.harnessRunChainHint) {
+      if (state.harness.defaultChain.length > 0) {
+        dom.harnessRunChainHint.textContent = `Chain: ${state.harness.defaultChain.join(" → ")}`;
+      } else if (state.harness.workers.length > 0) {
+        dom.harnessRunChainHint.textContent = `${state.harness.workers.length} worker${
+          state.harness.workers.length === 1 ? "" : "s"
+        } available`;
+      } else {
+        dom.harnessRunChainHint.textContent = "Configure workers in sweat.yaml to enable auto-failover";
+      }
+    }
+  }
+
+  function renderHarnessSelectors() {
+    if (dom.harnessWorkerSelect) {
+      const prevWorker = dom.harnessWorkerSelect.value;
+      const workerOpts = [
+        `<option value="">Auto (${
+          state.harness.defaultChain.length
+            ? `Default Chain · ${state.harness.defaultChain.length}`
+            : "Default Chain"
+        })</option>`,
+        ...state.harness.workers.map((w) => {
+          const detail = [w.worker_type, w.model || w.command].filter(Boolean).join(" · ");
+          const label = detail ? `${w.id} (${detail})` : w.id;
+          return `<option value="${escapeHtml(w.id)}">${escapeHtml(label)}</option>`;
+        }),
+      ];
+      dom.harnessWorkerSelect.innerHTML = workerOpts.join("");
+      if (prevWorker && state.harness.workers.some((w) => w.id === prevWorker)) {
+        dom.harnessWorkerSelect.value = prevWorker;
+      }
+    }
+
+    if (dom.harnessProfileSelect) {
+      const prevProfile = dom.harnessProfileSelect.value;
+      const profileOpts = [
+        `<option value="">None</option>`,
+        ...state.harness.profiles.map((p) => {
+          const detail = [p.area, p.source].filter(Boolean).join(" · ");
+          const label = detail ? `${p.name} (${detail})` : p.name;
+          return `<option value="${escapeHtml(p.name)}">${escapeHtml(label)}</option>`;
+        }),
+      ];
+      dom.harnessProfileSelect.innerHTML = profileOpts.join("");
+      if (prevProfile && state.harness.profiles.some((p) => p.name === prevProfile)) {
+        dom.harnessProfileSelect.value = prevProfile;
+      }
+    }
+
+    if (dom.harnessImageWorker) {
+      const prevImgWorker = dom.harnessImageWorker.value;
+      const defaultLabel = state.harness.defaultImageWorker
+        ? `Default (${state.harness.defaultImageWorker})`
+        : "Default Worker";
+      const imgOpts = [
+        `<option value="">${escapeHtml(defaultLabel)}</option>`,
+        ...state.harness.imageWorkers.map((iw) => {
+          const detail = [iw.provider || iw.worker_type, iw.model].filter(Boolean).join(" · ");
+          const label = detail ? `${iw.id} (${detail})` : iw.id;
+          return `<option value="${escapeHtml(iw.id)}">${escapeHtml(label)}</option>`;
+        }),
+      ];
+      dom.harnessImageWorker.innerHTML = imgOpts.join("");
+      if (prevImgWorker && state.harness.imageWorkers.some((iw) => iw.id === prevImgWorker)) {
+        dom.harnessImageWorker.value = prevImgWorker;
+      }
+    }
+  }
+
+  function renderFailoverChainNodes(run) {
+    const attempts = parseAttemptsJson(run.attempts_json);
+    if (attempts.length === 0) {
+      if (!run.winner_worker) {
+        return `<div class="failover-chain mono"><span class="model-chips-empty">No worker attempt trace recorded.</span></div>`;
+      }
+      const cls = classifyHarnessStatus(run.status);
+      return `
+        <div class="failover-chain mono" aria-label="Worker execution chain">
+          <div class="failover-node is-${cls}">
+            <div class="failover-node-top">
+              <span class="failover-worker">${escapeHtml(run.winner_worker)}</span>
+              <span class="failover-state">[${escapeHtml(run.status || "unknown")}]</span>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    const parts = [];
+    attempts.forEach((att, idx) => {
+      if (idx > 0) {
+        parts.push(`<span class="failover-arrow" aria-hidden="true">→</span>`);
+      }
+      const worker = String(att.worker || att.worker_id || att.id || `attempt-${idx + 1}`);
+      const status = String(att.status || (att.ok ? "completed" : "failed"));
+      const errText = String(att.error || att.reason || "").trim();
+      const durVal =
+        typeof att.duration_ms === "number"
+          ? att.duration_ms
+          : typeof att.latency_ms === "number"
+            ? att.latency_ms
+            : null;
+      const durStr = formatDurationMs(durVal);
+      const cls = classifyHarnessStatus(status);
+
+      parts.push(`
+        <div class="failover-node is-${cls}" title="${escapeHtml(
+          errText ? `${worker} [${status}]: ${errText}` : `${worker} [${status}]`
+        )}">
+          <div class="failover-node-top">
+            <span class="failover-worker">${escapeHtml(worker)}</span>
+            <span class="failover-state">[${escapeHtml(status)}]</span>
+            ${durStr ? `<span class="failover-duration">${escapeHtml(durStr)}</span>` : ""}
+          </div>
+          ${errText ? `<div class="failover-error">${escapeHtml(errText)}</div>` : ""}
+        </div>
+      `);
+    });
+
+    return `<div class="failover-chain mono" aria-label="Failover attempt chain">${parts.join("")}</div>`;
+  }
+
+  function renderHarnessRunCard(run) {
+    const statusClass = classifyHarnessStatus(run.status);
+    const expanded = state.harness.expandedRuns[run.id] || { output: false, diff: false };
+    const hasOutput = Boolean(run.output && run.output.trim());
+    const hasDiff = Boolean(run.git_diff && run.git_diff.trim());
+    const diffStats = hasDiff ? countDiffStats(run.git_diff) : null;
+    const outputLines = hasOutput ? run.output.replace(/\r\n?/g, "\n").split("\n").length : 0;
+
+    return `
+      <article class="harness-run-card" data-run-id="${escapeHtml(run.id)}">
+        <div class="run-card-head">
+          <div class="run-card-meta-left">
+            <span class="harness-status-pill is-${statusClass}">${escapeHtml(run.status || "unknown")}</span>
+            ${
+              run.winner_worker
+                ? `<span class="run-winner-pill mono">winner: ${escapeHtml(run.winner_worker)}</span>`
+                : ""
+            }
+            <span class="run-id-tag mono">${escapeHtml(run.id)}</span>
+          </div>
+          <span class="run-time-tag mono">${escapeHtml(formatTimestamp(run.created_at))}</span>
+        </div>
+
+        <p class="run-prompt-text">${escapeHtml(run.prompt || "(empty prompt)")}</p>
+
+        ${renderFailoverChainNodes(run)}
+
+        <div class="run-card-foot">
+          <div class="run-expand-actions">
+            <button
+              type="button"
+              class="btn btn-secondary btn-xs"
+              data-toggle-run-section="output"
+              data-run-id="${escapeHtml(run.id)}"
+              aria-expanded="${expanded.output ? "true" : "false"}"
+              ${hasOutput ? "" : "disabled"}
+            >
+              <span>${expanded.output ? "Hide Output" : "Output"}</span>
+              ${hasOutput ? `<span class="pill-count">${outputLines}L</span>` : ""}
+            </button>
+
+            <button
+              type="button"
+              class="btn btn-secondary btn-xs"
+              data-toggle-run-section="diff"
+              data-run-id="${escapeHtml(run.id)}"
+              aria-expanded="${expanded.diff ? "true" : "false"}"
+              ${hasDiff ? "" : "disabled"}
+            >
+              <span>${expanded.diff ? "Hide Git Diff" : "Git Diff"}</span>
+              ${
+                diffStats
+                  ? `<span class="pill-count">+${diffStats.added}/-${diffStats.removed}</span>`
+                  : ""
+              }
+            </button>
+          </div>
+
+          <button
+            type="button"
+            class="btn btn-ghost btn-xs"
+            data-reuse-prompt="${escapeHtml(run.prompt)}"
+            title="Load prompt into Execute form"
+          >Reuse Prompt</button>
+        </div>
+
+        ${
+          expanded.output && hasOutput
+            ? `
+            <div class="run-drawer-pane">
+              <div class="run-drawer-pane-head mono">
+                <span>WORKER OUTPUT</span>
+                <button type="button" class="btn btn-ghost btn-xs" data-copy-run-field="output" data-run-id="${escapeHtml(run.id)}">Copy Output</button>
+              </div>
+              <pre class="run-code-pre mono">${escapeHtml(run.output)}</pre>
+            </div>
+          `
+            : ""
+        }
+
+        ${
+          expanded.diff && hasDiff
+            ? `
+            <div class="run-drawer-pane">
+              <div class="run-drawer-pane-head mono">
+                <span>GIT DIFF (+${diffStats.added} / -${diffStats.removed})</span>
+                <button type="button" class="btn btn-ghost btn-xs" data-copy-run-field="diff" data-run-id="${escapeHtml(run.id)}">Copy Diff</button>
+              </div>
+              <pre class="run-code-pre mono">${renderGitDiffHtml(run.git_diff)}</pre>
+            </div>
+          `
+            : ""
+        }
+      </article>
+    `;
+  }
+
+  function renderHarnessRuns() {
+    if (!dom.harnessRunsList) return;
+
+    if (!state.harness.runsLoaded && state.harness.loading) {
+      dom.harnessRunsList.innerHTML = Array.from({ length: 3 })
+        .map(
+          () => `
+          <div class="skeleton-card" aria-hidden="true">
+            <div class="skeleton-line w-40"></div>
+            <div class="skeleton-line w-85"></div>
+            <div class="skeleton-line w-65"></div>
+          </div>
+        `
+        )
+        .join("");
+      return;
+    }
+
+    if (state.harness.runsError && !state.harness.runsLoaded) {
+      dom.harnessRunsList.innerHTML = `
+        <div class="empty-state">
+          <h3 class="empty-title">Unable to load harness runs</h3>
+          <p class="empty-desc">${escapeHtml(state.harness.runsError)}</p>
+          <button type="button" class="btn btn-primary" data-empty-action="refresh-harness">Retry</button>
+        </div>
+      `;
+      return;
+    }
+
+    const needle = state.harness.runsQuery.trim().toLowerCase();
+    const filtered = state.harness.runs.filter((run) => {
+      const cls = classifyHarnessStatus(run.status);
+      if (state.harness.runsFilter === "completed" && cls !== "completed") return false;
+      if (state.harness.runsFilter === "failed" && cls === "completed") return false;
+      if (!needle) return true;
+      const hay = [
+        run.id,
+        run.prompt,
+        run.status,
+        run.winner_worker,
+        run.attempts_json,
+        run.output,
+      ]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+      return hay.includes(needle);
+    });
+
+    if (dom.harnessRunsCount) {
+      dom.harnessRunsCount.textContent = `${filtered.length} run${filtered.length === 1 ? "" : "s"}`;
+    }
+
+    if (state.harness.runs.length === 0) {
+      dom.harnessRunsList.innerHTML = `
+        <div class="empty-state">
+          <div class="empty-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+            </svg>
+          </div>
+          <h3 class="empty-title">No harness runs recorded yet</h3>
+          <p class="empty-desc">Execute a task above to watch live failover chains, worker latency, output, and captured <span class="mono">git diff</span> telemetry.</p>
+        </div>
+      `;
+      return;
+    }
+
+    if (filtered.length === 0) {
+      dom.harnessRunsList.innerHTML = `
+        <div class="empty-state">
+          <h3 class="empty-title">No matching runs</h3>
+          <p class="empty-desc">Adjust the status filter or search query.</p>
+          <button type="button" class="btn btn-secondary" data-empty-action="clear-harness-runs-filters">Reset Filters</button>
+        </div>
+      `;
+      return;
+    }
+
+    dom.harnessRunsList.innerHTML = filtered.map(renderHarnessRunCard).join("");
+  }
+
+  function getMergedRouterEntries() {
+    const map = new Map();
+
+    for (const r of state.harness.routers) {
+      const id = String(r.id || r.base_url || "router");
+      map.set(id, {
+        id,
+        base_url: String(r.base_url || ""),
+        api_key_env: String(r.api_key_env || ""),
+        auto_discover_models: Boolean(r.auto_discover_models),
+        configured: true,
+        models: normalizeModelList(r.models),
+        probe: state.harness.probeResults[id] || null,
+      });
+    }
+
+    Object.entries(state.harness.probeResults).forEach(([key, res]) => {
+      const rid = String((res && res.router_id) || key || "ad-hoc");
+      if (map.has(rid)) {
+        const existing = map.get(rid);
+        existing.probe = res;
+        const probedModels = normalizeModelList(res && res.models);
+        if (probedModels.length > 0) {
+          existing.models = normalizeModelList([...probedModels, ...existing.models]);
+        }
+      } else {
+        map.set(rid, {
+          id: rid,
+          base_url: String((res && res.endpoint_used) || ""),
+          api_key_env: String((res && res.api_key_env) || ""),
+          auto_discover_models: false,
+          configured: false,
+          models: normalizeModelList(res && res.models),
+          probe: res,
+        });
+      }
+    });
+
+    return Array.from(map.values());
+  }
+
+  function renderHarnessRouters() {
+    if (dom.harnessChainCount) {
+      const n = state.harness.defaultChain.length;
+      dom.harnessChainCount.textContent = `${n} worker${n === 1 ? "" : "s"} in chain`;
+    }
+
+    if (dom.harnessDefaultChain) {
+      if (state.harness.defaultChain.length === 0) {
+        dom.harnessDefaultChain.innerHTML = `<span class="model-chips-empty mono">No default_chain configured in sweat.yaml.</span>`;
+      } else {
+        const workerById = new Map(state.harness.workers.map((w) => [w.id, w]));
+        const chainHtml = [];
+        state.harness.defaultChain.forEach((workerId, idx) => {
+          if (idx > 0) {
+            chainHtml.push(`<span class="failover-arrow" aria-hidden="true">→</span>`);
+          }
+          const info = workerById.get(workerId);
+          const modelHint = info ? info.model || info.command || info.worker_type || "" : "";
+          chainHtml.push(`
+            <div class="chain-step-chip mono" title="${escapeHtml(modelHint || workerId)}">
+              <span class="chain-step-index">#${idx + 1}</span>
+              <span>${escapeHtml(workerId)}</span>
+              ${modelHint ? `<span class="chain-step-model">${escapeHtml(modelHint)}</span>` : ""}
+            </div>
+          `);
+        });
+        dom.harnessDefaultChain.innerHTML = chainHtml.join("");
+      }
+    }
+
+    if (dom.harnessWorkersList) {
+      if (state.harness.workers.length === 0) {
+        dom.harnessWorkersList.innerHTML = "";
+      } else {
+        dom.harnessWorkersList.innerHTML = state.harness.workers
+          .map((w) => {
+            const sub = w.model || w.command || w.base_url || "(default)";
+            const routerTag = w.router ? `router: ${w.router}` : w.base_url || "";
+            return `
+              <div class="worker-mini-card">
+                <div class="worker-mini-head">
+                  <span class="worker-mini-id mono truncate" title="${escapeHtml(w.id)}">${escapeHtml(w.id)}</span>
+                  <span class="kind-badge">${escapeHtml(w.worker_type || "worker")}</span>
+                </div>
+                <span class="worker-mini-detail mono truncate" title="${escapeHtml(sub)}">${escapeHtml(sub)}</span>
+                ${
+                  routerTag
+                    ? `<span class="worker-mini-detail mono truncate" title="${escapeHtml(routerTag)}">${escapeHtml(routerTag)}</span>`
+                    : ""
+                }
+              </div>
+            `;
+          })
+          .join("");
+      }
+    }
+
+    if (!dom.harnessRoutersGrid) return;
+
+    if (!state.harness.routersLoaded && state.harness.loading) {
+      dom.harnessRoutersGrid.innerHTML = Array.from({ length: 2 })
+        .map(
+          () => `
+          <div class="skeleton-card" aria-hidden="true">
+            <div class="skeleton-line w-40"></div>
+            <div class="skeleton-line w-85"></div>
+            <div class="skeleton-line w-65"></div>
+          </div>
+        `
+        )
+        .join("");
+      return;
+    }
+
+    const entries = getMergedRouterEntries();
+    const needle = state.harness.modelsQuery.trim().toLowerCase();
+
+    let totalVisibleModels = 0;
+    const filteredCards = [];
+
+    for (const router of entries) {
+      const routerMetaMatch =
+        !needle ||
+        [
+          router.id,
+          router.base_url,
+          router.api_key_env,
+          router.probe && router.probe.endpoint_used,
+          router.probe && router.probe.provider_format,
+        ]
+          .filter(Boolean)
+          .join(" ")
+          .toLowerCase()
+          .includes(needle);
+
+      const matchingModels = needle
+        ? router.models.filter((m) => m.toLowerCase().includes(needle))
+        : router.models;
+
+      if (!routerMetaMatch && matchingModels.length === 0) continue;
+
+      const modelsToShow = needle && !routerMetaMatch ? matchingModels : matchingModels.length ? matchingModels : router.models;
+      totalVisibleModels += modelsToShow.length;
+
+      const isExpanded = state.harness.expandedRouterModels.has(router.id);
+      const limit = isExpanded || needle ? modelsToShow.length : 40;
+      const sliced = modelsToShow.slice(0, limit);
+      const hiddenCount = modelsToShow.length - sliced.length;
+      const isProbing = state.harness.probingRouters.has(router.id) || state.harness.probingAll;
+
+      const probe = router.probe;
+      const probeBadges = probe
+        ? `
+          <span class="meta-pill">${escapeHtml(probe.provider_format || "openai")}</span>
+          <span class="meta-pill">${escapeHtml(
+            typeof probe.model_count === "number" ? `${probe.model_count} discovered` : `${modelsToShow.length} models`
+          )}</span>
+        `
+        : "";
+
+      filteredCards.push(`
+        <article class="router-card" data-router-card="${escapeHtml(router.id)}">
+          <div class="router-card-head">
+            <div class="item-identity">
+              <div class="item-title-row">
+                <h3 class="item-name mono" title="${escapeHtml(router.id)}">${escapeHtml(router.id)}</h3>
+                <span class="kind-badge">${router.configured ? "ROUTER" : "AD-HOC"}</span>
+                ${router.auto_discover_models ? `<span class="meta-pill">auto-discover</span>` : ""}
+              </div>
+              <div class="router-meta-row">
+                ${router.api_key_env ? `<span class="meta-pill">env: ${escapeHtml(router.api_key_env)}</span>` : ""}
+                ${probeBadges}
+              </div>
+            </div>
+            ${
+              router.configured
+                ? `
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-xs"
+                  data-probe-router-id="${escapeHtml(router.id)}"
+                  ${isProbing ? "disabled" : ""}
+                >
+                  ${isProbing ? "Probing..." : "Probe"}
+                </button>
+              `
+                : ""
+            }
+          </div>
+
+          <div class="item-source-row mono" title="${escapeHtml((probe && probe.endpoint_used) || router.base_url)}">
+            <span class="item-source-text">${escapeHtml(
+              (probe && probe.endpoint_used) || router.base_url || "(no base_url)"
+            )}</span>
+          </div>
+
+          <div class="model-chips-wrap mono">
+            ${
+              sliced.length > 0
+                ? sliced
+                    .map(
+                      (m) => `
+                      <button
+                        type="button"
+                        class="model-chip"
+                        data-copy-text="${escapeHtml(m)}"
+                        title="Click to copy model ID: ${escapeHtml(m)}"
+                      >${escapeHtml(m)}</button>
+                    `
+                    )
+                    .join("")
+                : `<span class="model-chips-empty">No models cached yet. Click Probe to discover models with 0 tokens.</span>`
+            }
+          </div>
+
+          ${
+            hiddenCount > 0 || (isExpanded && modelsToShow.length > 40)
+              ? `
+              <div class="item-card-foot">
+                <span class="meta-pill">${modelsToShow.length} model${modelsToShow.length === 1 ? "" : "s"}</span>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-xs"
+                  data-expand-router-models="${escapeHtml(router.id)}"
+                >${isExpanded ? "Show Less" : `Show All (${modelsToShow.length})`}</button>
+              </div>
+            `
+              : ""
+          }
+        </article>
+      `);
+    }
+
+    if (dom.harnessModelsCount) {
+      dom.harnessModelsCount.textContent = `${totalVisibleModels} model${
+        totalVisibleModels === 1 ? "" : "s"
+      }`;
+    }
+
+    if (entries.length === 0) {
+      dom.harnessRoutersGrid.innerHTML = `
+        <div class="empty-state">
+          <h3 class="empty-title">No routers configured</h3>
+          <p class="empty-desc">Declare routers in <span class="mono">sweat.yaml</span> or run an ad-hoc zero-token probe above against any OpenAI/Anthropic/Ollama compatible endpoint.</p>
+        </div>
+      `;
+      return;
+    }
+
+    if (filteredCards.length === 0) {
+      dom.harnessRoutersGrid.innerHTML = `
+        <div class="empty-state">
+          <h3 class="empty-title">No matching routers or models</h3>
+          <p class="empty-desc">No router or discovered model matches <span class="mono">${escapeHtml(state.harness.modelsQuery)}</span>.</p>
+          <button type="button" class="btn btn-secondary" data-empty-action="clear-harness-models-search">Clear Search</button>
+        </div>
+      `;
+      return;
+    }
+
+    dom.harnessRoutersGrid.innerHTML = filteredCards.join("");
+  }
+
+  function renderForgedProfilePreview() {
+    if (!dom.harnessForgePreview) return;
+    const forged = state.harness.forgedPreview;
+    if (!forged) {
+      dom.harnessForgePreview.hidden = true;
+      return;
+    }
+
+    dom.harnessForgePreview.hidden = false;
+    if (dom.harnessForgePreviewName) {
+      dom.harnessForgePreviewName.textContent = forged.name || "profile";
+    }
+    if (dom.harnessForgePreviewPath) {
+      dom.harnessForgePreviewPath.textContent = forged.path || "";
+      dom.harnessForgePreviewPath.title = forged.path || "";
+    }
+    if (dom.harnessForgePreviewMode) {
+      dom.harnessForgePreviewMode.querySelectorAll("[data-forge-mode]").forEach((btn) => {
+        btn.classList.toggle("is-active", btn.dataset.forgeMode === state.harness.forgedPreviewMode);
+      });
+    }
+    if (dom.harnessForgePreviewBody) {
+      if (state.harness.forgedPreviewMode === "raw") {
+        dom.harnessForgePreviewBody.innerHTML = `<pre class="code-viewer">${escapeHtml(forged.content || "")}</pre>`;
+      } else {
+        dom.harnessForgePreviewBody.innerHTML = `<article class="markdown-body">${renderMarkdown(
+          forged.content || ""
+        )}</article>`;
+      }
+    }
+  }
+
+  function renderHarnessProfiles() {
+    renderForgedProfilePreview();
+    if (!dom.harnessProfilesGrid) return;
+
+    if (!state.harness.profilesLoaded && state.harness.loading) {
+      dom.harnessProfilesGrid.innerHTML = Array.from({ length: 3 })
+        .map(
+          () => `
+          <div class="skeleton-card" aria-hidden="true">
+            <div class="skeleton-line w-40"></div>
+            <div class="skeleton-line w-85"></div>
+            <div class="skeleton-line w-65"></div>
+          </div>
+        `
+        )
+        .join("");
+      return;
+    }
+
+    const needle = state.harness.profilesQuery.trim().toLowerCase();
+    const filtered = state.harness.profiles.filter((p) => {
+      const src = String(p.source || "").toLowerCase();
+      const isBuiltIn = src.includes("built");
+      if (state.harness.profilesFilter === "builtin" && !isBuiltIn) return false;
+      if (state.harness.profilesFilter === "local" && isBuiltIn) return false;
+      if (!needle) return true;
+      const hay = [p.name, p.source, p.area, p.path, p.description]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+      return hay.includes(needle);
+    });
+
+    if (dom.harnessProfilesCount) {
+      dom.harnessProfilesCount.textContent = `${filtered.length} profile${
+        filtered.length === 1 ? "" : "s"
+      }`;
+    }
+
+    if (state.harness.profiles.length === 0) {
+      dom.harnessProfilesGrid.innerHTML = `
+        <div class="empty-state">
+          <h3 class="empty-title">No instruction profiles found</h3>
+          <p class="empty-desc">Use the Instruction Forge form above to synthesize a reusable profile into <span class="mono">~/.sweat/profiles/</span>.</p>
+        </div>
+      `;
+      return;
+    }
+
+    if (filtered.length === 0) {
+      dom.harnessProfilesGrid.innerHTML = `
+        <div class="empty-state">
+          <h3 class="empty-title">No matching profiles</h3>
+          <p class="empty-desc">Adjust your source filter or search query.</p>
+          <button type="button" class="btn btn-secondary" data-empty-action="clear-harness-profiles-filters">Reset Filters</button>
+        </div>
+      `;
+      return;
+    }
+
+    dom.harnessProfilesGrid.innerHTML = filtered
+      .map((profile) => {
+        const src = String(profile.source || "local");
+        const isBuiltIn = src.toLowerCase().includes("built");
+        const area = String(profile.area || "general");
+        const pathStr = String(profile.path || "");
+
+        return `
+          <article class="item-card">
+            <div class="item-card-head">
+              <div class="item-identity">
+                <div class="item-title-row">
+                  <h3 class="item-name mono" title="${escapeHtml(profile.name)}">${escapeHtml(profile.name)}</h3>
+                  <span class="kind-badge">${escapeHtml(area)}</span>
+                  <span class="meta-pill">${escapeHtml(isBuiltIn ? "built-in" : src)}</span>
+                </div>
+              </div>
+            </div>
+
+            <p class="item-card-desc ${profile.description ? "" : "is-empty"}">
+              ${escapeHtml(profile.description || "Reusable harness instruction profile.")}
+            </p>
+
+            ${
+              pathStr
+                ? `
+                <div class="item-source-row mono" title="${escapeHtml(pathStr)}">
+                  <span class="item-source-text">${escapeHtml(pathStr)}</span>
+                  <button
+                    type="button"
+                    class="agent-path-copy"
+                    title="Copy profile path"
+                    aria-label="Copy profile path ${escapeHtml(pathStr)}"
+                    data-copy-text="${escapeHtml(pathStr)}"
+                  >
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <rect width="14" height="14" x="8" y="8" rx="2" ry="2"></rect>
+                      <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path>
+                    </svg>
+                  </button>
+                </div>
+              `
+                : ""
+            }
+
+            <div class="item-card-foot">
+              <span class="meta-pill">${escapeHtml(isBuiltIn ? "Built-in" : "~/.sweat/profiles")}</span>
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                data-use-profile="${escapeHtml(profile.name)}"
+              >Use in Run</button>
+            </div>
+          </article>
+        `;
+      })
+      .join("");
+  }
+
+  function buildImageViewUrl(relativePath) {
+    const normalized = String(relativePath || "").replace(/\\/g, "/");
+    return `/api/images/view?path=${encodeURIComponent(normalized)}`;
+  }
+
+  function renderHarnessImageStudio() {
+    if (dom.harnessImageToolStatus) {
+      const workerCount = state.harness.imageWorkers.length;
+      const defaultW = state.harness.defaultImageWorker;
+      const mcpFlag = state.harness.enableImageTool ? "MCP tool active" : "MCP tool opt-in";
+      dom.harnessImageToolStatus.textContent =
+        workerCount > 0
+          ? `${workerCount} image worker${workerCount === 1 ? "" : "s"}${
+              defaultW ? ` · default: ${defaultW}` : ""
+            } · ${mcpFlag}`
+          : `No image_workers configured in sweat.yaml · ${mcpFlag}`;
+    }
+
+    const active = state.harness.activeImage;
+    if (dom.harnessImagePreviewPanel) {
+      if (!active) {
+        dom.harnessImagePreviewPanel.hidden = true;
+      } else {
+        const displayPath = active.relative_path || active.output_path || "";
+        const imgUrl = buildImageViewUrl(displayPath);
+
+        dom.harnessImagePreviewPanel.hidden = false;
+        if (dom.harnessImagePreviewProvider) {
+          dom.harnessImagePreviewProvider.textContent = String(active.provider || "IMAGE").toUpperCase();
+        }
+        if (dom.harnessImagePreviewModel) {
+          dom.harnessImagePreviewModel.textContent = active.model || "—";
+        }
+        if (dom.harnessImagePreviewImg) {
+          dom.harnessImagePreviewImg.src = imgUrl;
+          dom.harnessImagePreviewImg.alt = active.prompt || "Generated image preview";
+        }
+        if (dom.harnessImageOpenLink) {
+          dom.harnessImageOpenLink.href = imgUrl;
+        }
+        if (dom.harnessImagePreviewPath) {
+          dom.harnessImagePreviewPath.textContent = displayPath || active.output_path || "—";
+          dom.harnessImagePreviewPath.title = active.output_path || displayPath || "";
+        }
+        if (dom.harnessImagePreviewStats) {
+          const statChips = [];
+          if (active.mime_type) statChips.push(`<span class="meta-pill">${escapeHtml(active.mime_type)}</span>`);
+          if (typeof active.bytes === "number") {
+            statChips.push(`<span class="meta-pill">${escapeHtml(formatBytes(active.bytes))}</span>`);
+          }
+          if (active.aspect_ratio) {
+            statChips.push(`<span class="meta-pill">${escapeHtml(active.aspect_ratio)}</span>`);
+          }
+          if (active.sha256) {
+            statChips.push(
+              `<span class="meta-pill" title="SHA-256: ${escapeHtml(active.sha256)}">sha256: ${escapeHtml(
+                String(active.sha256).slice(0, 12)
+              )}</span>`
+            );
+          }
+          dom.harnessImagePreviewStats.innerHTML = statChips.join("");
+        }
+      }
+    }
+
+    if (!dom.harnessImageHistory) return;
+
+    if (state.harness.imageHistory.length === 0) {
+      const workersHint = state.harness.imageWorkers.length
+        ? state.harness.imageWorkers
+            .map((iw) => `${iw.id} (${iw.provider || iw.worker_type}${iw.output_dir ? ` -> ${iw.output_dir}` : ""})`)
+            .join(", ")
+        : "gemini, openai, or fal-ai image_workers in sweat.yaml";
+
+      dom.harnessImageHistory.innerHTML = `
+        <div class="empty-state">
+          <div class="empty-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="3" width="18" height="18" rx="2"></rect>
+              <circle cx="9" cy="9" r="2"></circle>
+              <path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"></path>
+            </svg>
+          </div>
+          <h3 class="empty-title">Ready to generate assets</h3>
+          <p class="empty-desc">Generated assets render inline via <span class="mono">/api/images/view</span> and save inside your workspace. Configured: <span class="mono">${escapeHtml(workersHint)}</span>.</p>
+        </div>
+      `;
+      return;
+    }
+
+    dom.harnessImageHistory.innerHTML = state.harness.imageHistory
+      .map((entry, idx) => {
+        const relPath = entry.relative_path || entry.output_path || "";
+        const imgUrl = buildImageViewUrl(relPath);
+        return `
+          <article class="image-history-card">
+            <img class="image-history-thumb" src="${escapeHtml(imgUrl)}" alt="${escapeHtml(entry.prompt || "Generated asset")}">
+            <p class="image-history-caption" title="${escapeHtml(entry.prompt || "")}">${escapeHtml(
+              entry.prompt || relPath
+            )}</p>
+            <div class="item-source-row mono" title="${escapeHtml(relPath)}">
+              <span class="item-source-text">${escapeHtml(relPath)}</span>
+            </div>
+            <div class="item-card-foot">
+              <button type="button" class="btn btn-ghost btn-xs" data-select-image-history="${idx}">Preview</button>
+              <button type="button" class="btn btn-secondary btn-xs" data-copy-text="${escapeHtml(relPath)}">Copy Path</button>
+            </div>
+          </article>
+        `;
+      })
+      .join("");
+  }
+
+  function renderHarnessView() {
+    renderHarnessMetricsAndTabs();
+    renderHarnessSelectors();
+    renderHarnessRuns();
+    renderHarnessRouters();
+    renderHarnessProfiles();
+    renderHarnessImageStudio();
+  }
+
+  // ------------------------------------------------------------------------
+  // Harness Actions (Run, Rollback, Probe, Forge, Image Generate)
+  // ------------------------------------------------------------------------
+  async function handleHarnessRunSubmit(e) {
+    if (e) e.preventDefault();
+    if (state.harness.runningTask) return;
+
+    const prompt = dom.harnessPromptInput ? dom.harnessPromptInput.value.trim() : "";
+    if (!prompt) {
+      if (dom.harnessPromptInput) dom.harnessPromptInput.focus();
+      return;
+    }
+
+    const worker = dom.harnessWorkerSelect ? dom.harnessWorkerSelect.value.trim() : "";
+    const profile = dom.harnessProfileSelect ? dom.harnessProfileSelect.value.trim() : "";
+
+    state.harness.runningTask = true;
+    setButtonLoading(dom.btnHarnessRun, true, "Running...");
+    if (dom.harnessPromptInput) dom.harnessPromptInput.disabled = true;
+    if (dom.harnessRunFeedback) dom.harnessRunFeedback.hidden = true;
+
+    try {
+      const data = await apiRequest("/api/harness/run", {
+        method: "POST",
+        body: { prompt, worker, profile },
+      });
+
+      const runRecord = normalizeHarnessRun({
+        id: (data && data.run_id) || `run-${Date.now()}`,
+        prompt,
+        status: (data && data.status) || "completed",
+        winner_worker: (data && data.winner_worker) || worker || "",
+        attempts_json: (data && data.attempts_json) || "[]",
+        git_diff: (data && data.git_diff) || "",
+        output: (data && data.output) || "",
+        created_at: new Date().toISOString(),
+      });
+
+      state.harness.runs = [
+        runRecord,
+        ...state.harness.runs.filter((r) => r.id !== runRecord.id),
+      ];
+      state.harness.runsLoaded = true;
+      state.harness.expandedRuns[runRecord.id] = {
+        output: Boolean(runRecord.output),
+        diff: Boolean(runRecord.git_diff),
+      };
+
+      if (dom.harnessRunFeedback) {
+        const isOk = classifyHarnessStatus(runRecord.status) === "completed";
+        dom.harnessRunFeedback.className = `install-feedback mono ${isOk ? "is-success" : "is-error"}`;
+        dom.harnessRunFeedback.textContent = `${isOk ? "✓" : "✗"} Run ${runRecord.id} [${runRecord.status}]${
+          runRecord.winner_worker ? ` · winner: ${runRecord.winner_worker}` : ""
+        }`;
+        dom.harnessRunFeedback.hidden = false;
+      }
+
+      showToast({
+        title: `Harness run ${runRecord.status}`,
+        detail: runRecord.winner_worker
+          ? `Winner: ${runRecord.winner_worker} (${runRecord.id})`
+          : runRecord.id,
+        type: classifyHarnessStatus(runRecord.status) === "completed" ? "success" : "info",
+      });
+
+      renderHarnessView();
+
+      // Refresh full runs history quietly while keeping the new run if backend lags
+      const previousRun = runRecord;
+      await loadHarnessRuns({ silent: true });
+      if (!state.harness.runs.some((r) => r.id === previousRun.id)) {
+        state.harness.runs.unshift(previousRun);
+      }
+      renderHarnessView();
+    } catch (err) {
+      const msg = err.rawMessage || err.message;
+      if (dom.harnessRunFeedback) {
+        dom.harnessRunFeedback.className = "install-feedback mono is-error";
+        dom.harnessRunFeedback.textContent = `✗ ${msg}`;
+        dom.harnessRunFeedback.hidden = false;
+      }
+      showToast({
+        title: "Harness run failed",
+        detail: msg,
+        type: "error",
+        duration: 5500,
+      });
+    } finally {
+      state.harness.runningTask = false;
+      setButtonLoading(dom.btnHarnessRun, false, "Run");
+      if (dom.harnessPromptInput) dom.harnessPromptInput.disabled = false;
+    }
+  }
+
+  function setRollbackArmed(armed) {
+    state.harness.rollbackArmed = Boolean(armed);
+    if (dom.harnessRollbackConfirmBar) {
+      dom.harnessRollbackConfirmBar.hidden = !state.harness.rollbackArmed;
+    }
+    if (dom.btnHarnessRollback) {
+      dom.btnHarnessRollback.setAttribute(
+        "aria-expanded",
+        state.harness.rollbackArmed ? "true" : "false"
+      );
+    }
+  }
+
+  async function handleHarnessRollbackConfirm() {
+    if (state.harness.rollbackRunning) return;
+    state.harness.rollbackRunning = true;
+    setButtonLoading(dom.btnHarnessRollbackConfirm, true, "Rolling back...");
+    if (dom.btnHarnessRollbackCancel) dom.btnHarnessRollbackCancel.disabled = true;
+
+    try {
+      const data = await apiRequest("/api/harness/rollback", {
+        method: "POST",
+        body: { confirm: true },
+      });
+      const message =
+        (data && data.message) || "Workspace rolled back cleanly (git checkout -- .).";
+
+      if (dom.harnessRunFeedback) {
+        dom.harnessRunFeedback.className = "install-feedback mono is-success";
+        dom.harnessRunFeedback.textContent = `✓ ${message}`;
+        dom.harnessRunFeedback.hidden = false;
+      }
+
+      showToast({
+        title: "Workspace rolled back",
+        detail: message,
+        type: "success",
+      });
+      setRollbackArmed(false);
+    } catch (err) {
+      const msg = err.rawMessage || err.message;
+      if (dom.harnessRunFeedback) {
+        dom.harnessRunFeedback.className = "install-feedback mono is-error";
+        dom.harnessRunFeedback.textContent = `✗ Rollback failed: ${msg}`;
+        dom.harnessRunFeedback.hidden = false;
+      }
+      showToast({
+        title: "Rollback failed",
+        detail: msg,
+        type: "error",
+        duration: 5500,
+      });
+    } finally {
+      state.harness.rollbackRunning = false;
+      setButtonLoading(dom.btnHarnessRollbackConfirm, false, "Confirm Rollback");
+      if (dom.btnHarnessRollbackCancel) dom.btnHarnessRollbackCancel.disabled = false;
+    }
+  }
+
+  async function runHarnessProbe(payload, options = {}) {
+    const body = {
+      router_id: String(payload.router_id || "").trim(),
+      url: String(payload.url || "").trim(),
+      api_key_env: String(payload.api_key_env || "").trim(),
+    };
+
+    if (options.mode === "all") {
+      if (state.harness.probingAll) return false;
+      state.harness.probingAll = true;
+      setButtonLoading(dom.btnHarnessProbeAll, true, "Probing...");
+    } else if (options.mode === "adhoc") {
+      if (state.harness.probingAdhoc) return false;
+      state.harness.probingAdhoc = true;
+      setButtonLoading(dom.btnHarnessProbeAdhoc, true, "Probing...");
+    } else if (body.router_id) {
+      if (state.harness.probingRouters.has(body.router_id)) return false;
+      state.harness.probingRouters.add(body.router_id);
+      renderHarnessRouters();
+    }
+
+    if (dom.harnessProbeFeedback) dom.harnessProbeFeedback.hidden = true;
+
+    try {
+      const data = await apiRequest("/api/harness/probe", {
+        method: "POST",
+        body,
+      });
+      const results = Array.isArray(data && data.results) ? data.results : [];
+      let totalDiscovered = 0;
+
+      for (const res of results) {
+        const key = String(res.router_id || res.endpoint_used || body.router_id || body.url || "probed");
+        const models = normalizeModelList(res.models);
+        const count = typeof res.model_count === "number" ? res.model_count : models.length;
+        totalDiscovered += count;
+
+        state.harness.probeResults[key] = {
+          router_id: res.router_id || key,
+          endpoint_used: res.endpoint_used || body.url || "",
+          provider_format: res.provider_format || "",
+          model_count: count,
+          models,
+          api_key_env: body.api_key_env || "",
+        };
+
+        const existingRouter = state.harness.routers.find((r) => r.id === key);
+        if (existingRouter && models.length > 0) {
+          existingRouter.models = normalizeModelList([...models, ...(existingRouter.models || [])]);
+        }
+      }
+
+      if (dom.harnessProbeFeedback) {
+        dom.harnessProbeFeedback.className = "install-feedback mono is-success";
+        dom.harnessProbeFeedback.textContent = `✓ Probed ${results.length} endpoint${
+          results.length === 1 ? "" : "s"
+        } (0 tokens) · ${totalDiscovered} model${totalDiscovered === 1 ? "" : "s"} discovered`;
+        dom.harnessProbeFeedback.hidden = false;
+      }
+
+      showToast({
+        title: "Router probe complete",
+        detail: `${totalDiscovered} model${totalDiscovered === 1 ? "" : "s"} discovered across ${
+          results.length
+        } router${results.length === 1 ? "" : "s"} (0 tokens).`,
+        type: "success",
+      });
+
+      renderHarnessView();
+      return true;
+    } catch (err) {
+      const msg = err.rawMessage || err.message;
+      if (dom.harnessProbeFeedback) {
+        dom.harnessProbeFeedback.className = "install-feedback mono is-error";
+        dom.harnessProbeFeedback.textContent = `✗ Probe failed: ${msg}`;
+        dom.harnessProbeFeedback.hidden = false;
+      }
+      showToast({
+        title: "Router probe failed",
+        detail: msg,
+        type: "error",
+        duration: 5500,
+      });
+      return false;
+    } finally {
+      if (options.mode === "all") {
+        state.harness.probingAll = false;
+        setButtonLoading(dom.btnHarnessProbeAll, false, "Probe All Routers (0 tokens)");
+      } else if (options.mode === "adhoc") {
+        state.harness.probingAdhoc = false;
+        setButtonLoading(dom.btnHarnessProbeAdhoc, false, "Probe URL");
+      } else if (body.router_id) {
+        state.harness.probingRouters.delete(body.router_id);
+      }
+      renderHarnessRouters();
+    }
+  }
+
+  async function handleHarnessForgeSubmit(e) {
+    if (e) e.preventDefault();
+    if (state.harness.forgingProfile) return;
+
+    const name = dom.harnessForgeName ? dom.harnessForgeName.value.trim() : "";
+    const area = dom.harnessForgeArea ? dom.harnessForgeArea.value.trim() : "backend";
+    const description = dom.harnessForgeDescription
+      ? dom.harnessForgeDescription.value.trim()
+      : "";
+
+    if (!name) {
+      if (dom.harnessForgeName) dom.harnessForgeName.focus();
+      return;
+    }
+    if (!description) {
+      if (dom.harnessForgeDescription) dom.harnessForgeDescription.focus();
+      return;
+    }
+
+    state.harness.forgingProfile = true;
+    setButtonLoading(dom.btnHarnessForge, true, "Forging...");
+    if (dom.harnessForgeFeedback) dom.harnessForgeFeedback.hidden = true;
+
+    try {
+      const data = await apiRequest("/api/harness/forge", {
+        method: "POST",
+        body: { name, area, description },
+      });
+
+      state.harness.forgedPreview = {
+        name: (data && data.name) || name,
+        path: (data && data.path) || "",
+        content: (data && data.content) || "",
+      };
+
+      if (dom.harnessForgeFeedback) {
+        dom.harnessForgeFeedback.className = "install-feedback mono is-success";
+        dom.harnessForgeFeedback.textContent = `✓ Forged profile "${state.harness.forgedPreview.name}"${
+          state.harness.forgedPreview.path ? ` -> ${state.harness.forgedPreview.path}` : ""
+        }`;
+        dom.harnessForgeFeedback.hidden = false;
+      }
+
+      showToast({
+        title: `Forged profile ${state.harness.forgedPreview.name}`,
+        detail: state.harness.forgedPreview.path || "Saved to local Sweat profiles",
+        type: "success",
+      });
+
+      await loadHarnessProfiles({ silent: true });
+      renderHarnessView();
+    } catch (err) {
+      const msg = err.rawMessage || err.message;
+      if (dom.harnessForgeFeedback) {
+        dom.harnessForgeFeedback.className = "install-feedback mono is-error";
+        dom.harnessForgeFeedback.textContent = `✗ ${msg}`;
+        dom.harnessForgeFeedback.hidden = false;
+      }
+      showToast({
+        title: "Profile forge failed",
+        detail: msg,
+        type: "error",
+        duration: 5500,
+      });
+    } finally {
+      state.harness.forgingProfile = false;
+      setButtonLoading(dom.btnHarnessForge, false, "Forge Profile");
+    }
+  }
+
+  async function handleHarnessImageSubmit(e) {
+    if (e) e.preventDefault();
+    if (state.harness.generatingImage) return;
+
+    const prompt = dom.harnessImagePrompt ? dom.harnessImagePrompt.value.trim() : "";
+    if (!prompt) {
+      if (dom.harnessImagePrompt) dom.harnessImagePrompt.focus();
+      return;
+    }
+
+    const aspect_ratio = dom.harnessImageAspect ? dom.harnessImageAspect.value.trim() : "16:9";
+    const output_path = dom.harnessImageOutput ? dom.harnessImageOutput.value.trim() : "";
+    const worker = dom.harnessImageWorker ? dom.harnessImageWorker.value.trim() : "";
+
+    state.harness.generatingImage = true;
+    setButtonLoading(dom.btnHarnessGenerateImage, true, "Generating...");
+    if (dom.harnessImageFeedback) dom.harnessImageFeedback.hidden = true;
+
+    try {
+      const data = await apiRequest("/api/images/generate", {
+        method: "POST",
+        body: { prompt, aspect_ratio, output_path, worker },
+      });
+
+      const entry = {
+        prompt,
+        aspect_ratio,
+        provider: (data && data.provider) || "",
+        model: (data && data.model) || "",
+        output_path: (data && data.output_path) || "",
+        relative_path: (data && data.relative_path) || (data && data.output_path) || "",
+        mime_type: (data && data.mime_type) || "image/png",
+        bytes: data && typeof data.bytes === "number" ? data.bytes : null,
+        sha256: (data && data.sha256) || "",
+      };
+
+      state.harness.activeImage = entry;
+      state.harness.imageHistory = [
+        entry,
+        ...state.harness.imageHistory.filter(
+          (item) => item.relative_path !== entry.relative_path || item.sha256 !== entry.sha256
+        ),
+      ];
+
+      if (dom.harnessImageFeedback) {
+        dom.harnessImageFeedback.className = "install-feedback mono is-success";
+        dom.harnessImageFeedback.textContent = `✓ Generated ${entry.relative_path || entry.output_path} (${
+          entry.provider || "image"
+        }${entry.bytes !== null ? ` · ${formatBytes(entry.bytes)}` : ""})`;
+        dom.harnessImageFeedback.hidden = false;
+      }
+
+      showToast({
+        title: "Image generated",
+        detail: entry.relative_path || entry.output_path,
+        type: "success",
+      });
+
+      renderHarnessView();
+    } catch (err) {
+      const msg = err.rawMessage || err.message;
+      if (dom.harnessImageFeedback) {
+        dom.harnessImageFeedback.className = "install-feedback mono is-error";
+        dom.harnessImageFeedback.textContent = `✗ ${msg}`;
+        dom.harnessImageFeedback.hidden = false;
+      }
+      showToast({
+        title: "Image generation failed",
+        detail: msg,
+        type: "error",
+        duration: 5500,
+      });
+    } finally {
+      state.harness.generatingImage = false;
+      setButtonLoading(dom.btnHarnessGenerateImage, false, "Generate Image");
+    }
+  }
+
+  // ------------------------------------------------------------------------
   // Inspector Drawer
   // ------------------------------------------------------------------------
   async function openInspector(kind, id) {
@@ -2907,6 +4608,18 @@
       }
     }
 
+    // Load Harness runs, routers & profiles when opening Harness view
+    if (viewName === "harness") {
+      if (options.subtab && dom.harnessPanels[options.subtab]) {
+        switchHarnessSubtab(options.subtab);
+      }
+      if (!state.harness.loaded && !state.harness.loading) {
+        loadHarnessData();
+      } else {
+        renderHarnessView();
+      }
+    }
+
     if (options.focusInput) {
       const targetEl = $(options.focusInput);
       if (targetEl) {
@@ -2982,6 +4695,9 @@
       if (state.view === "agents" || state.agentsLoaded) {
         loadDetectedAgents({ silent: state.view !== "agents" });
       }
+      if (state.view === "harness" || state.harness.loaded) {
+        loadHarnessData({ silent: state.view !== "harness" });
+      }
     });
 
     // Connection retry & refresh
@@ -2989,6 +4705,9 @@
       loadWorkspaceData();
       if (state.view === "agents" || state.agentsError) {
         loadDetectedAgents();
+      }
+      if (state.view === "harness" || state.harness.runsError || state.harness.routersError) {
+        loadHarnessData();
       }
     });
     dom.btnRefreshInstalled.addEventListener("click", () => loadWorkspaceData());
@@ -3129,6 +4848,20 @@
           loadDetectedAgents({ announceToast: true });
         } else if (act === "update-registry") {
           handleUpdateRegistry();
+        } else if (act === "refresh-harness") {
+          loadHarnessData({ announceToast: true });
+        } else if (act === "clear-harness-runs-filters") {
+          state.harness.runsQuery = "";
+          if (dom.harnessRunsSearch) dom.harnessRunsSearch.value = "";
+          setHarnessRunsFilter("all");
+        } else if (act === "clear-harness-models-search") {
+          state.harness.modelsQuery = "";
+          if (dom.harnessModelsSearch) dom.harnessModelsSearch.value = "";
+          renderHarnessRouters();
+        } else if (act === "clear-harness-profiles-filters") {
+          state.harness.profilesQuery = "";
+          if (dom.harnessProfilesSearch) dom.harnessProfilesSearch.value = "";
+          setHarnessProfilesFilter("all");
         }
       }
     });
@@ -3230,6 +4963,255 @@
       renderSyncLog();
     });
 
+    // Harness View controls & forms
+    if (dom.btnHarnessRefresh) {
+      dom.btnHarnessRefresh.addEventListener("click", () => {
+        loadHarnessData({ announceToast: true });
+      });
+    }
+
+    dom.harnessMetricCards.forEach((card) => {
+      card.addEventListener("click", () => {
+        const targetTab = card.dataset.harnessMetricTab;
+        if (targetTab) switchHarnessSubtab(targetTab);
+      });
+    });
+
+    if (dom.harnessSubtabs) {
+      dom.harnessSubtabs.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-harness-tab]");
+        if (!btn) return;
+        switchHarnessSubtab(btn.dataset.harnessTab);
+      });
+    }
+
+    if (dom.harnessRunForm) {
+      dom.harnessRunForm.addEventListener("submit", handleHarnessRunSubmit);
+    }
+
+    if (dom.harnessPromptInput) {
+      dom.harnessPromptInput.addEventListener("keydown", (e) => {
+        if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+          e.preventDefault();
+          handleHarnessRunSubmit();
+        }
+      });
+    }
+
+    if (dom.btnHarnessRollback) {
+      dom.btnHarnessRollback.addEventListener("click", () => {
+        setRollbackArmed(!state.harness.rollbackArmed);
+      });
+    }
+
+    if (dom.btnHarnessRollbackCancel) {
+      dom.btnHarnessRollbackCancel.addEventListener("click", () => {
+        setRollbackArmed(false);
+      });
+    }
+
+    if (dom.btnHarnessRollbackConfirm) {
+      dom.btnHarnessRollbackConfirm.addEventListener("click", handleHarnessRollbackConfirm);
+    }
+
+    if (dom.harnessRunsFilters) {
+      dom.harnessRunsFilters.addEventListener("click", (e) => {
+        const pill = e.target.closest(".filter-pill");
+        if (!pill) return;
+        setHarnessRunsFilter(pill.dataset.runsFilter || "all");
+      });
+    }
+
+    if (dom.harnessRunsSearch) {
+      dom.harnessRunsSearch.addEventListener("input", (e) => {
+        state.harness.runsQuery = e.target.value;
+        renderHarnessRuns();
+      });
+    }
+
+    if (dom.harnessRunsList) {
+      dom.harnessRunsList.addEventListener("click", (e) => {
+        const toggleBtn = e.target.closest("[data-toggle-run-section][data-run-id]");
+        if (toggleBtn) {
+          const runId = toggleBtn.dataset.runId;
+          const section = toggleBtn.dataset.toggleRunSection;
+          if (!state.harness.expandedRuns[runId]) {
+            state.harness.expandedRuns[runId] = { output: false, diff: false };
+          }
+          state.harness.expandedRuns[runId][section] = !state.harness.expandedRuns[runId][section];
+          renderHarnessRuns();
+          return;
+        }
+
+        const copyFieldBtn = e.target.closest("[data-copy-run-field][data-run-id]");
+        if (copyFieldBtn) {
+          const runId = copyFieldBtn.dataset.runId;
+          const field = copyFieldBtn.dataset.copyRunField;
+          const runObj = state.harness.runs.find((r) => r.id === runId);
+          const text = runObj ? (field === "diff" ? runObj.git_diff : runObj.output) : "";
+          if (text) {
+            copyToClipboard(text)
+              .then(() => {
+                showToast({
+                  title: field === "diff" ? "Copied git diff" : "Copied worker output",
+                  type: "info",
+                  duration: 2000,
+                });
+              })
+              .catch(() => {
+                showToast({ title: "Copy failed", type: "error" });
+              });
+          }
+          return;
+        }
+
+        const reuseBtn = e.target.closest("[data-reuse-prompt]");
+        if (reuseBtn && dom.harnessPromptInput) {
+          dom.harnessPromptInput.value = reuseBtn.dataset.reusePrompt || "";
+          dom.harnessPromptInput.focus();
+        }
+      });
+    }
+
+    if (dom.btnHarnessProbeAll) {
+      dom.btnHarnessProbeAll.addEventListener("click", () => {
+        runHarnessProbe({ router_id: "", url: "", api_key_env: "" }, { mode: "all" });
+      });
+    }
+
+    if (dom.harnessAdhocProbeForm) {
+      dom.harnessAdhocProbeForm.addEventListener("submit", (e) => {
+        e.preventDefault();
+        const url = dom.harnessProbeUrl ? dom.harnessProbeUrl.value.trim() : "";
+        const api_key_env = dom.harnessProbeEnv ? dom.harnessProbeEnv.value.trim() : "";
+        const router_id = dom.harnessProbeRouterId ? dom.harnessProbeRouterId.value.trim() : "";
+        if (!url && !router_id) {
+          if (dom.harnessProbeUrl) dom.harnessProbeUrl.focus();
+          return;
+        }
+        runHarnessProbe({ router_id, url, api_key_env }, { mode: "adhoc" });
+      });
+    }
+
+    if (dom.harnessModelsSearch) {
+      dom.harnessModelsSearch.addEventListener("input", (e) => {
+        state.harness.modelsQuery = e.target.value;
+        renderHarnessRouters();
+      });
+    }
+
+    if (dom.harnessRoutersGrid) {
+      dom.harnessRoutersGrid.addEventListener("click", (e) => {
+        const probeBtn = e.target.closest("[data-probe-router-id]");
+        if (probeBtn) {
+          const rid = probeBtn.dataset.probeRouterId;
+          if (rid) runHarnessProbe({ router_id: rid, url: "", api_key_env: "" }, { mode: "single" });
+          return;
+        }
+
+        const expandBtn = e.target.closest("[data-expand-router-models]");
+        if (expandBtn) {
+          const rid = expandBtn.dataset.expandRouterModels;
+          if (state.harness.expandedRouterModels.has(rid)) {
+            state.harness.expandedRouterModels.delete(rid);
+          } else {
+            state.harness.expandedRouterModels.add(rid);
+          }
+          renderHarnessRouters();
+        }
+      });
+    }
+
+    if (dom.harnessForgeForm) {
+      dom.harnessForgeForm.addEventListener("submit", handleHarnessForgeSubmit);
+    }
+
+    if (dom.harnessForgePreviewMode) {
+      dom.harnessForgePreviewMode.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-forge-mode]");
+        if (!btn) return;
+        state.harness.forgedPreviewMode = btn.dataset.forgeMode || "rendered";
+        renderForgedProfilePreview();
+      });
+    }
+
+    if (dom.btnHarnessForgeCopy) {
+      dom.btnHarnessForgeCopy.addEventListener("click", async () => {
+        const content = state.harness.forgedPreview && state.harness.forgedPreview.content;
+        if (!content) return;
+        try {
+          await copyToClipboard(content);
+          showToast({ title: "Copied forged profile markdown", type: "info", duration: 2000 });
+        } catch (_err) {
+          showToast({ title: "Copy failed", type: "error" });
+        }
+      });
+    }
+
+    if (dom.harnessProfilesFilters) {
+      dom.harnessProfilesFilters.addEventListener("click", (e) => {
+        const pill = e.target.closest(".filter-pill");
+        if (!pill) return;
+        setHarnessProfilesFilter(pill.dataset.profilesFilter || "all");
+      });
+    }
+
+    if (dom.harnessProfilesSearch) {
+      dom.harnessProfilesSearch.addEventListener("input", (e) => {
+        state.harness.profilesQuery = e.target.value;
+        renderHarnessProfiles();
+      });
+    }
+
+    if (dom.harnessProfilesGrid) {
+      dom.harnessProfilesGrid.addEventListener("click", (e) => {
+        const useBtn = e.target.closest("[data-use-profile]");
+        if (!useBtn) return;
+        const name = useBtn.dataset.useProfile || "";
+        if (dom.harnessProfileSelect && name) {
+          dom.harnessProfileSelect.value = name;
+        }
+        switchHarnessSubtab("timeline");
+        if (dom.harnessPromptInput) dom.harnessPromptInput.focus();
+        showToast({
+          title: `Selected profile ${name}`,
+          detail: "Ready to execute in Timeline & Run.",
+          type: "info",
+          duration: 2200,
+        });
+      });
+    }
+
+    if (dom.harnessImageForm) {
+      dom.harnessImageForm.addEventListener("submit", handleHarnessImageSubmit);
+    }
+
+    if (dom.btnHarnessCopyImagePath) {
+      dom.btnHarnessCopyImagePath.addEventListener("click", async () => {
+        const active = state.harness.activeImage;
+        const pathToCopy = active && (active.relative_path || active.output_path);
+        if (!pathToCopy) return;
+        try {
+          await copyToClipboard(pathToCopy);
+          showToast({ title: "Copied image path", detail: pathToCopy, type: "info", duration: 2200 });
+        } catch (_err) {
+          showToast({ title: "Copy failed", type: "error" });
+        }
+      });
+    }
+
+    if (dom.harnessImageHistory) {
+      dom.harnessImageHistory.addEventListener("click", (e) => {
+        const previewBtn = e.target.closest("[data-select-image-history]");
+        if (!previewBtn) return;
+        const idx = Number(previewBtn.dataset.selectImageHistory);
+        if (Number.isInteger(idx) && state.harness.imageHistory[idx]) {
+          state.harness.activeImage = state.harness.imageHistory[idx];
+          renderHarnessImageStudio();
+        }
+      });
+    }
+
     // Inspector Drawer controls
     dom.btnDrawerClose.addEventListener("click", closeInspector);
     dom.drawerBackdrop.addEventListener("click", closeInspector);
@@ -3283,6 +5265,11 @@
           closeMobileSidebar();
           return;
         }
+        if (state.harness.rollbackArmed) {
+          e.preventDefault();
+          setRollbackArmed(false);
+          return;
+        }
         const activeTag = document.activeElement && document.activeElement.tagName;
         if (activeTag === "INPUT" && document.activeElement.type === "search") {
           document.activeElement.blur();
@@ -3316,6 +5303,19 @@
         } else if (state.view === "sync") {
           dom.syncSearch.focus();
           dom.syncSearch.select();
+        } else if (state.view === "harness") {
+          if (state.harness.subtab === "routers" && dom.harnessModelsSearch) {
+            dom.harnessModelsSearch.focus();
+            dom.harnessModelsSearch.select();
+          } else if (state.harness.subtab === "forge" && dom.harnessProfilesSearch) {
+            dom.harnessProfilesSearch.focus();
+            dom.harnessProfilesSearch.select();
+          } else if (state.harness.subtab === "images" && dom.harnessImagePrompt) {
+            dom.harnessImagePrompt.focus();
+          } else if (dom.harnessRunsSearch) {
+            dom.harnessRunsSearch.focus();
+            dom.harnessRunsSearch.select();
+          }
         } else {
           switchView("installed", { focusInput: "installed-search" });
         }
@@ -3339,6 +5339,7 @@
     renderSyncView();
     renderAgentsView();
     renderAgentsLog();
+    renderHarnessView();
 
     const initialHash = window.location.hash.replace(/^#/, "");
     if (dom.views[initialHash]) {
@@ -3350,6 +5351,13 @@
     // Silently prefetch detected agents so sidebar Agents badge is live
     if (!state.agentsLoaded && !state.agentsLoading) {
       loadDetectedAgents({ silent: state.view !== "agents" });
+    }
+
+    // Silently prefetch harness runs so sidebar Harness badge is live
+    if (!state.harness.loaded && !state.harness.loading && !state.harness.runsLoaded) {
+      loadHarnessRuns({ silent: true }).then((ok) => {
+        if (ok) renderHarnessMetricsAndTabs();
+      });
     }
 
     // Silently prefetch registry count so Explore badge and grid are live

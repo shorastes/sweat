@@ -155,6 +155,19 @@
             <span class="nav-label">Sync</span>
             <span id="badge-sync" class="nav-badge">12</span>
           </button>
+
+          <button
+            type="button"
+            class="nav-item"
+            data-view="harness"
+          >
+            <span class="nav-indicator" aria-hidden="true"></span>
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+            </svg>
+            <span class="nav-label">Harness</span>
+            <span id="badge-harness" class="nav-badge">0</span>
+          </button>
         </nav>
       </div>
 
@@ -630,6 +643,607 @@
             <div class="terminal-empty">
               <span class="term-prompt">$</span> Ready. Run a sync target above to inspect every written or updated file path.
             </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 6: HARNESS TELEMETRY, PROBING, FORGE & IMAGE STUDIO -->
+      <section id="view-harness" class="view-section" aria-labelledby="heading-harness" hidden>
+        <header class="view-header">
+          <div class="view-header-text">
+            <h1 id="heading-harness" class="view-title">Harness</h1>
+            <p id="harness-subtitle" class="view-subtitle mono">Live failover telemetry, zero-token router probing, instruction forge, and multimodal image studio.</p>
+          </div>
+          <div class="view-header-actions">
+            <button type="button" id="btn-harness-refresh" class="btn btn-secondary" title="Refresh harness runs, routers, and profiles">
+              <svg class="btn-icon spin-target" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"></path>
+                <path d="M21 3v5h-5"></path>
+              </svg>
+              <span class="btn-label">Refresh</span>
+            </button>
+          </div>
+        </header>
+
+        <!-- Compact Harness Metric Strip -->
+        <div class="metric-strip harness-metric-strip" role="region" aria-label="Harness telemetry metrics">
+          <button type="button" class="metric-card" data-harness-metric-tab="timeline">
+            <span class="metric-label">
+              <span class="status-dot is-live" aria-hidden="true"></span>
+              Runs
+            </span>
+            <span id="harness-metric-runs" class="metric-value mono">0</span>
+          </button>
+          <button type="button" class="metric-card" data-harness-metric-tab="routers">
+            <span class="metric-label">Workers</span>
+            <span id="harness-metric-workers" class="metric-value mono">0</span>
+          </button>
+          <button type="button" class="metric-card" data-harness-metric-tab="routers">
+            <span class="metric-label">Routers</span>
+            <span id="harness-metric-routers" class="metric-value mono">0</span>
+          </button>
+          <button type="button" class="metric-card" data-harness-metric-tab="forge">
+            <span class="metric-label">Profiles</span>
+            <span id="harness-metric-profiles" class="metric-value mono">0</span>
+          </button>
+        </div>
+
+        <!-- Harness Sub-Tab Switcher -->
+        <div class="harness-subtabs" id="harness-subtabs" role="tablist" aria-label="Harness workspace sections">
+          <button
+            type="button"
+            class="harness-subtab is-active"
+            data-harness-tab="timeline"
+            role="tab"
+            aria-selected="true"
+            aria-controls="harness-panel-timeline"
+          >
+            <svg class="subtab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
+            </svg>
+            <span>Timeline &amp; Run</span>
+            <span class="pill-count" data-harness-tab-count="timeline">0</span>
+          </button>
+
+          <button
+            type="button"
+            class="harness-subtab"
+            data-harness-tab="routers"
+            role="tab"
+            aria-selected="false"
+            aria-controls="harness-panel-routers"
+          >
+            <svg class="subtab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2" y="2" width="20" height="8" rx="2"></rect>
+              <rect x="2" y="14" width="20" height="8" rx="2"></rect>
+              <line x1="6" y1="6" x2="6.01" y2="6"></line>
+              <line x1="6" y1="18" x2="6.01" y2="18"></line>
+            </svg>
+            <span>Routers &amp; Models</span>
+            <span class="pill-count" data-harness-tab-count="routers">0</span>
+          </button>
+
+          <button
+            type="button"
+            class="harness-subtab"
+            data-harness-tab="forge"
+            role="tab"
+            aria-selected="false"
+            aria-controls="harness-panel-forge"
+          >
+            <svg class="subtab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"></path>
+              <polyline points="14 2 14 8 20 8"></polyline>
+              <line x1="16" y1="13" x2="8" y2="13"></line>
+              <line x1="16" y1="17" x2="8" y2="17"></line>
+            </svg>
+            <span>Instruction Forge</span>
+            <span class="pill-count" data-harness-tab-count="forge">0</span>
+          </button>
+
+          <button
+            type="button"
+            class="harness-subtab"
+            data-harness-tab="images"
+            role="tab"
+            aria-selected="false"
+            aria-controls="harness-panel-images"
+          >
+            <svg class="subtab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="3" width="18" height="18" rx="2"></rect>
+              <circle cx="9" cy="9" r="2"></circle>
+              <path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"></path>
+            </svg>
+            <span>Image Studio</span>
+            <span class="pill-count" data-harness-tab-count="images">0</span>
+          </button>
+        </div>
+
+        <!-- HARNESS SUB-TAB 1: TIMELINE & RUN -->
+        <div id="harness-panel-timeline" class="harness-panel-stack" role="tabpanel">
+          <!-- Run & Rollback Panel -->
+          <div class="harness-panel">
+            <div class="harness-panel-head">
+              <div class="harness-panel-title-wrap">
+                <div class="install-panel-title">
+                  <svg class="panel-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+                  </svg>
+                  <span>Execute Harness Task</span>
+                </div>
+                <span id="harness-run-chain-hint" class="install-syntax mono">Auto failover chain ready</span>
+              </div>
+
+              <div class="harness-rollback-wrap">
+                <button type="button" id="btn-harness-rollback" class="btn btn-ghost btn-sm btn-danger-ghost" title="Reset uncommitted workspace edits via git checkout -- .">
+                  <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M3 7v6h6"></path>
+                    <path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"></path>
+                  </svg>
+                  <span class="btn-label">Rollback Workspace</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Inline Two-Step Rollback Confirmation -->
+            <div id="harness-rollback-confirm-bar" class="rollback-confirm-bar" role="alert" hidden>
+              <div class="rollback-confirm-text">
+                <span class="status-dot is-error" aria-hidden="true"></span>
+                <span>Discard all unstaged workspace changes (<span class="mono">git checkout -- .</span>)?</span>
+              </div>
+              <div class="rollback-confirm-actions">
+                <button type="button" id="btn-harness-rollback-cancel" class="btn btn-ghost btn-xs">Cancel</button>
+                <button type="button" id="btn-harness-rollback-confirm" class="btn btn-primary btn-xs">
+                  <span class="btn-spinner" aria-hidden="true" hidden></span>
+                  <span class="btn-label">Confirm Rollback</span>
+                </button>
+              </div>
+            </div>
+
+            <form id="harness-run-form" class="harness-form" novalidate>
+              <div class="form-field">
+                <label for="harness-prompt-input" class="form-label">Task Prompt</label>
+                <textarea
+                  id="harness-prompt-input"
+                  class="harness-textarea"
+                  rows="2"
+                  placeholder="Describe the coding task to execute through the failover harness..."
+                  spellcheck="false"
+                  required
+                ></textarea>
+              </div>
+
+              <div class="harness-form-controls">
+                <div class="form-field">
+                  <label for="harness-worker-select" class="form-label">Worker</label>
+                  <select id="harness-worker-select" class="harness-select mono" aria-label="Target worker">
+                    <option value="">Auto (Default Chain)</option>
+                  </select>
+                </div>
+
+                <div class="form-field">
+                  <label for="harness-profile-select" class="form-label">Instruction Profile</label>
+                  <select id="harness-profile-select" class="harness-select mono" aria-label="Instruction profile">
+                    <option value="">None</option>
+                  </select>
+                </div>
+
+                <div class="harness-form-submit">
+                  <button type="submit" id="btn-harness-run" class="btn btn-primary btn-harness-submit">
+                    <span class="btn-spinner" aria-hidden="true" hidden></span>
+                    <svg class="btn-icon run-default-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <polygon points="5 3 19 12 5 21 5 3"></polygon>
+                    </svg>
+                    <span class="btn-label">Run</span>
+                  </button>
+                </div>
+              </div>
+            </form>
+
+            <div id="harness-run-feedback" class="install-feedback mono" hidden></div>
+          </div>
+
+          <!-- Failover Timeline Feed -->
+          <div class="harness-section">
+            <div class="section-bar">
+              <div class="section-bar-left">
+                <h2 class="section-heading">Failover Timeline</h2>
+                <span id="harness-runs-count" class="section-meta mono">0 runs</span>
+              </div>
+            </div>
+
+            <div class="toolbar">
+              <div class="filter-pills" id="harness-runs-filters" role="tablist" aria-label="Filter harness runs by status">
+                <button type="button" class="filter-pill is-active" data-runs-filter="all" role="tab" aria-selected="true">All</button>
+                <button type="button" class="filter-pill" data-runs-filter="completed" role="tab" aria-selected="false">Completed</button>
+                <button type="button" class="filter-pill" data-runs-filter="failed" role="tab" aria-selected="false">Failed</button>
+              </div>
+
+              <div class="search-field search-field-wide">
+                <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="11" cy="11" r="8"></circle>
+                  <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+                </svg>
+                <input
+                  type="search"
+                  id="harness-runs-search"
+                  class="search-input"
+                  placeholder="Filter runs by prompt, worker, or status..."
+                  aria-label="Filter harness runs"
+                  autocomplete="off"
+                  spellcheck="false"
+                >
+                <kbd class="search-kbd" aria-hidden="true">/</kbd>
+              </div>
+            </div>
+
+            <div id="harness-runs-list" class="harness-runs-list" aria-live="polite">
+              <!-- Rendered by app.js -->
+            </div>
+          </div>
+        </div>
+
+        <!-- HARNESS SUB-TAB 2: ROUTERS & MODELS (SMART PROBING) -->
+        <div id="harness-panel-routers" class="harness-panel-stack" role="tabpanel" hidden>
+          <!-- Default Failover Chain Visual Strip -->
+          <div class="harness-panel">
+            <div class="harness-panel-head">
+              <div class="install-panel-title">
+                <svg class="panel-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="6" cy="12" r="3"></circle>
+                  <circle cx="18" cy="12" r="3"></circle>
+                  <line x1="9" y1="12" x2="15" y2="12"></line>
+                </svg>
+                <span>Default Failover Chain</span>
+              </div>
+              <span id="harness-chain-count" class="install-syntax mono">0 workers in chain</span>
+            </div>
+
+            <div id="harness-default-chain" class="failover-chain-strip" aria-live="polite">
+              <!-- Rendered by app.js -->
+            </div>
+
+            <div id="harness-workers-list" class="harness-workers-grid" aria-live="polite">
+              <!-- Rendered by app.js -->
+            </div>
+          </div>
+
+          <!-- Zero-Token Probing Control & Ad-Hoc Probe Form -->
+          <div class="harness-panel">
+            <div class="harness-panel-head">
+              <div class="harness-panel-title-wrap">
+                <div class="install-panel-title">
+                  <svg class="panel-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"></path>
+                    <path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"></path>
+                    <circle cx="12" cy="12" r="2"></circle>
+                    <path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"></path>
+                    <path d="M19.1 4.9C23 8.8 23 15.1 19.1 19"></path>
+                  </svg>
+                  <span>Smart Router Probing</span>
+                </div>
+                <span class="install-syntax mono">GET /models discovery · 0 completion tokens</span>
+              </div>
+
+              <button type="button" id="btn-harness-probe-all" class="btn btn-primary btn-sm">
+                <span class="btn-spinner" aria-hidden="true" hidden></span>
+                <svg class="btn-icon probe-default-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
+                </svg>
+                <span class="btn-label">Probe All Routers (0 tokens)</span>
+              </button>
+            </div>
+
+            <form id="harness-adhoc-probe-form" class="harness-probe-form" novalidate>
+              <div class="form-field">
+                <label for="harness-probe-url" class="form-label">Ad-Hoc Endpoint URL</label>
+                <input
+                  type="text"
+                  id="harness-probe-url"
+                  class="harness-input mono"
+                  placeholder="https://openrouter.ai/api/v1"
+                  autocomplete="off"
+                  spellcheck="false"
+                >
+              </div>
+              <div class="form-field">
+                <label for="harness-probe-env" class="form-label">API Key Env Var</label>
+                <input
+                  type="text"
+                  id="harness-probe-env"
+                  class="harness-input mono"
+                  placeholder="OPENROUTER_API_KEY"
+                  autocomplete="off"
+                  spellcheck="false"
+                >
+              </div>
+              <div class="form-field">
+                <label for="harness-probe-router-id" class="form-label">Router ID (Optional)</label>
+                <input
+                  type="text"
+                  id="harness-probe-router-id"
+                  class="harness-input mono"
+                  placeholder="custom-router"
+                  autocomplete="off"
+                  spellcheck="false"
+                >
+              </div>
+              <div class="harness-form-submit">
+                <button type="submit" id="btn-harness-probe-adhoc" class="btn btn-secondary">
+                  <span class="btn-spinner" aria-hidden="true" hidden></span>
+                  <span class="btn-label">Probe URL</span>
+                </button>
+              </div>
+            </form>
+
+            <div id="harness-probe-feedback" class="install-feedback mono" hidden></div>
+          </div>
+
+          <!-- Configured Routers & Searchable Model Chips -->
+          <div class="harness-section">
+            <div class="toolbar">
+              <div class="section-bar-left">
+                <h2 class="section-heading">Routers &amp; Discovered Models</h2>
+                <span id="harness-models-count" class="section-meta mono">0 models</span>
+              </div>
+
+              <div class="search-field search-field-wide">
+                <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="11" cy="11" r="8"></circle>
+                  <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+                </svg>
+                <input
+                  type="search"
+                  id="harness-models-search"
+                  class="search-input"
+                  placeholder="Search routers or model IDs..."
+                  aria-label="Search routers and discovered models"
+                  autocomplete="off"
+                  spellcheck="false"
+                >
+                <kbd class="search-kbd" aria-hidden="true">/</kbd>
+              </div>
+            </div>
+
+            <div id="harness-routers-grid" class="harness-routers-grid" aria-live="polite">
+              <!-- Rendered by app.js -->
+            </div>
+          </div>
+        </div>
+
+        <!-- HARNESS SUB-TAB 3: INSTRUCTION FORGE -->
+        <div id="harness-panel-forge" class="harness-panel-stack" role="tabpanel" hidden>
+          <!-- Forge Profile Builder -->
+          <div class="harness-panel">
+            <div class="harness-panel-head">
+              <div class="install-panel-title">
+                <svg class="panel-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 20h9"></path>
+                  <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"></path>
+                </svg>
+                <span>Instruction Forge</span>
+              </div>
+              <span class="install-syntax mono">~/.sweat/profiles/&lt;name&gt;.md</span>
+            </div>
+
+            <form id="harness-forge-form" class="harness-form" novalidate>
+              <div class="harness-forge-row">
+                <div class="form-field">
+                  <label for="harness-forge-name" class="form-label">Profile Name</label>
+                  <input
+                    type="text"
+                    id="harness-forge-name"
+                    class="harness-input mono"
+                    placeholder="rust-perf-auditor"
+                    autocomplete="off"
+                    spellcheck="false"
+                    required
+                  >
+                </div>
+
+                <div class="form-field">
+                  <label for="harness-forge-area" class="form-label">Area</label>
+                  <select id="harness-forge-area" class="harness-select mono" aria-label="Profile area">
+                    <option value="backend">backend</option>
+                    <option value="frontend">frontend</option>
+                    <option value="devops">devops</option>
+                    <option value="security">security</option>
+                    <option value="blood-sqlite">blood-sqlite</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="form-field">
+                <label for="harness-forge-description" class="form-label">Description &amp; Guardrails</label>
+                <textarea
+                  id="harness-forge-description"
+                  class="harness-textarea"
+                  rows="2"
+                  placeholder="Define constraints, conventions, architecture patterns, and verification steps for this profile..."
+                  spellcheck="false"
+                  required
+                ></textarea>
+              </div>
+
+              <div class="harness-form-footer">
+                <span class="form-hint mono">Writes reusable markdown instructions into local Sweat profiles.</span>
+                <button type="submit" id="btn-harness-forge" class="btn btn-primary">
+                  <span class="btn-spinner" aria-hidden="true" hidden></span>
+                  <svg class="btn-icon forge-default-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <line x1="12" y1="5" x2="12" y2="19"></line>
+                    <line x1="5" y1="12" x2="19" y2="12"></line>
+                  </svg>
+                  <span class="btn-label">Forge Profile</span>
+                </button>
+              </div>
+            </form>
+
+            <div id="harness-forge-feedback" class="install-feedback mono" hidden></div>
+
+            <!-- Forged Profile Preview -->
+            <div id="harness-forge-preview" class="forge-preview" hidden>
+              <div class="forge-preview-head">
+                <div class="forge-preview-meta">
+                  <span class="kind-badge">FORGED</span>
+                  <span id="harness-forge-preview-name" class="mono forge-preview-title">—</span>
+                  <span id="harness-forge-preview-path" class="mono forge-preview-path truncate"></span>
+                </div>
+                <div class="forge-preview-actions">
+                  <div id="harness-forge-preview-mode" class="segmented-control" role="group" aria-label="Preview format">
+                    <button type="button" class="segment-btn is-active" data-forge-mode="rendered">Rendered</button>
+                    <button type="button" class="segment-btn" data-forge-mode="raw">Raw</button>
+                  </div>
+                  <button type="button" id="btn-harness-forge-copy" class="btn btn-secondary btn-xs">Copy</button>
+                </div>
+              </div>
+              <div id="harness-forge-preview-body" class="forge-preview-body"></div>
+            </div>
+          </div>
+
+          <!-- Profiles Inventory -->
+          <div class="harness-section">
+            <div class="toolbar">
+              <div class="filter-pills" id="harness-profiles-filters" role="tablist" aria-label="Filter instruction profiles by source">
+                <button type="button" class="filter-pill is-active" data-profiles-filter="all" role="tab" aria-selected="true">All</button>
+                <button type="button" class="filter-pill" data-profiles-filter="builtin" role="tab" aria-selected="false">Built-in</button>
+                <button type="button" class="filter-pill" data-profiles-filter="local" role="tab" aria-selected="false">Local</button>
+              </div>
+
+              <div class="search-field search-field-wide">
+                <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="11" cy="11" r="8"></circle>
+                  <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+                </svg>
+                <input
+                  type="search"
+                  id="harness-profiles-search"
+                  class="search-input"
+                  placeholder="Filter profiles by name, area, or path..."
+                  aria-label="Filter instruction profiles"
+                  autocomplete="off"
+                  spellcheck="false"
+                >
+                <kbd class="search-kbd" aria-hidden="true">/</kbd>
+              </div>
+            </div>
+
+            <div class="section-bar">
+              <div class="section-bar-left">
+                <h2 class="section-heading">Available Profiles</h2>
+                <span id="harness-profiles-count" class="section-meta mono">0 profiles</span>
+              </div>
+            </div>
+
+            <div id="harness-profiles-grid" class="card-grid" aria-live="polite">
+              <!-- Rendered by app.js -->
+            </div>
+          </div>
+        </div>
+
+        <!-- HARNESS SUB-TAB 4: IMAGE STUDIO (sweat-mcp-image) -->
+        <div id="harness-panel-images" class="harness-panel-stack" role="tabpanel" hidden>
+          <div class="harness-panel">
+            <div class="harness-panel-head">
+              <div class="harness-panel-title-wrap">
+                <div class="install-panel-title">
+                  <svg class="panel-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="3" y="3" width="18" height="18" rx="2"></rect>
+                    <circle cx="9" cy="9" r="2"></circle>
+                    <path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"></path>
+                  </svg>
+                  <span>Image Studio</span>
+                  <span class="kind-badge">sweat-mcp-image</span>
+                </div>
+                <span id="harness-image-tool-status" class="install-syntax mono">Checking image worker configuration...</span>
+              </div>
+            </div>
+
+            <form id="harness-image-form" class="harness-form" novalidate>
+              <div class="form-field">
+                <label for="harness-image-prompt" class="form-label">Image Prompt</label>
+                <textarea
+                  id="harness-image-prompt"
+                  class="harness-textarea"
+                  rows="2"
+                  placeholder="Minimalist matte-black developer workstation icon with crisp crimson accent lighting..."
+                  spellcheck="false"
+                  required
+                ></textarea>
+              </div>
+
+              <div class="harness-image-controls">
+                <div class="form-field">
+                  <label for="harness-image-aspect" class="form-label">Aspect Ratio</label>
+                  <select id="harness-image-aspect" class="harness-select mono" aria-label="Aspect ratio">
+                    <option value="1:1">1:1 (Square)</option>
+                    <option value="16:9" selected>16:9 (Widescreen)</option>
+                    <option value="9:16">9:16 (Vertical)</option>
+                    <option value="4:3">4:3 (Classic)</option>
+                  </select>
+                </div>
+
+                <div class="form-field">
+                  <label for="harness-image-worker" class="form-label">Image Worker</label>
+                  <select id="harness-image-worker" class="harness-select mono" aria-label="Image worker">
+                    <option value="">Default Worker</option>
+                  </select>
+                </div>
+
+                <div class="form-field">
+                  <label for="harness-image-output" class="form-label">Output Path (Optional)</label>
+                  <input
+                    type="text"
+                    id="harness-image-output"
+                    class="harness-input mono"
+                    placeholder="assets/images/concept.png"
+                    autocomplete="off"
+                    spellcheck="false"
+                  >
+                </div>
+
+                <div class="harness-form-submit">
+                  <button type="submit" id="btn-harness-generate-image" class="btn btn-primary btn-harness-submit">
+                    <span class="btn-spinner" aria-hidden="true" hidden></span>
+                    <svg class="btn-icon image-default-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"></path>
+                    </svg>
+                    <span class="btn-label">Generate Image</span>
+                  </button>
+                </div>
+              </div>
+            </form>
+
+            <div id="harness-image-feedback" class="install-feedback mono" hidden></div>
+          </div>
+
+          <!-- Active Image Preview -->
+          <div id="harness-image-preview-panel" class="harness-panel image-preview-panel" hidden>
+            <div class="harness-panel-head">
+              <div class="image-preview-meta-head">
+                <span class="kind-badge" id="harness-image-preview-provider">PROVIDER</span>
+                <span id="harness-image-preview-model" class="mono image-preview-model">—</span>
+              </div>
+              <div class="image-preview-actions">
+                <a id="harness-image-open-link" class="btn btn-ghost btn-xs" href="#" target="_blank" rel="noopener noreferrer">Open Raw</a>
+                <button type="button" id="btn-harness-copy-image-path" class="btn btn-secondary btn-xs">Copy Path</button>
+              </div>
+            </div>
+
+            <div class="image-stage">
+              <img id="harness-image-preview-img" class="image-preview-img" src="" alt="Generated image preview">
+            </div>
+
+            <div class="image-path-bar mono">
+              <span class="image-path-label">PATH</span>
+              <span id="harness-image-preview-path" class="image-path-value truncate">—</span>
+            </div>
+
+            <div id="harness-image-preview-stats" class="image-stats-strip mono"></div>
+          </div>
+
+          <!-- Configured Image Workers & Session Gallery -->
+          <div id="harness-image-history" class="harness-image-history" aria-live="polite">
+            <!-- Rendered by app.js -->
           </div>
         </div>
       </section>
