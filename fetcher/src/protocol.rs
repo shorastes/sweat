@@ -12,13 +12,15 @@ pub struct RawEnvelope {
     pub op: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
     Ping {},
     FetchRegistry(FetchRegistryRequest),
     FetchFile(FetchFileRequest),
     FetchRepo(FetchRepoRequest),
+    ProbeRouter(ProbeRouterRequest),
+    ChatCompletion(ChatCompletionRequest),
 }
 
 impl Request {
@@ -28,6 +30,8 @@ impl Request {
             Request::FetchRegistry(_) => "fetch_registry",
             Request::FetchFile(_) => "fetch_file",
             Request::FetchRepo(_) => "fetch_repo",
+            Request::ProbeRouter(_) => "probe_router",
+            Request::ChatCompletion(_) => "chat_completion",
         }
     }
 }
@@ -78,6 +82,32 @@ pub struct FetchRepoRequest {
     pub dest_dir: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct ProbeRouterRequest {
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct ChatCompletionRequest {
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub max_tokens: Option<u64>,
+    #[serde(default)]
+    pub temperature: Option<f64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Response<T> {
     pub protocol: u32,
@@ -93,6 +123,8 @@ pub enum ResponseData {
     Ping(PingData),
     Registry(FetchRegistryData),
     Artifact(FetchArtifactData),
+    ProbeRouter(ProbeRouterData),
+    ChatCompletion(ChatCompletionData),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +157,25 @@ pub struct FetchArtifactData {
     pub files: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeRouterData {
+    pub base_url: String,
+    pub endpoint_used: String,
+    pub provider_format: String,
+    pub model_count: usize,
+    pub models: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatCompletionData {
+    pub model: String,
+    pub content: String,
+    pub finish_reason: String,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ErrorCode {
@@ -132,6 +183,8 @@ pub enum ErrorCode {
     NotFound,
     AuthRequired,
     RateLimited,
+    PaymentRequired,
+    Overloaded,
     HttpError,
     NetworkError,
     ExtractError,
@@ -165,6 +218,18 @@ pub enum FetcherError {
 
     #[error("{message}")]
     RateLimited {
+        message: String,
+        http_status: Option<u16>,
+    },
+
+    #[error("{message}")]
+    PaymentRequired {
+        message: String,
+        http_status: Option<u16>,
+    },
+
+    #[error("{message}")]
+    Overloaded {
         message: String,
         http_status: Option<u16>,
     },
@@ -218,6 +283,24 @@ impl FetcherError {
                 http_status,
             } => ErrorBody {
                 code: ErrorCode::RateLimited,
+                message: message.clone(),
+                http_status: *http_status,
+                retryable: true,
+            },
+            FetcherError::PaymentRequired {
+                message,
+                http_status,
+            } => ErrorBody {
+                code: ErrorCode::PaymentRequired,
+                message: message.clone(),
+                http_status: *http_status,
+                retryable: true,
+            },
+            FetcherError::Overloaded {
+                message,
+                http_status,
+            } => ErrorBody {
+                code: ErrorCode::Overloaded,
                 message: message.clone(),
                 http_status: *http_status,
                 retryable: true,
@@ -318,16 +401,9 @@ pub fn parse_request(input: &str) -> Result<Request, (String, FetcherError)> {
         .map(str::to_string)
         .unwrap_or_else(|| "unknown".to_string());
 
-    // Security rule: NEVER accept GITHUB_TOKEN in JSON payload.
-    for key in obj.keys() {
-        if key.eq_ignore_ascii_case("github_token") {
-            return Err((
-                op_name,
-                FetcherError::InvalidRequest(
-                    "github_token must not be passed in JSON; use GITHUB_TOKEN env var".to_string(),
-                ),
-            ));
-        }
+    // Security rule: NEVER accept raw secrets/tokens in JSON payloads.
+    if let Some(err) = check_forbidden_secret_keys(&value) {
+        return Err((op_name, err));
     }
 
     // Validate protocol version.
@@ -441,7 +517,117 @@ fn validate_request(req: &Request) -> Result<(), FetcherError> {
             }
             Ok(())
         }
+        Request::ProbeRouter(r) => {
+            validate_http_base_url("base_url", &r.base_url)?;
+            if let Some(env_name) = non_empty(&r.api_key_env) {
+                validate_env_var_name("api_key_env", env_name)?;
+            }
+            Ok(())
+        }
+        Request::ChatCompletion(r) => {
+            validate_http_base_url("base_url", &r.base_url)?;
+            if let Some(env_name) = non_empty(&r.api_key_env) {
+                validate_env_var_name("api_key_env", env_name)?;
+            }
+            if r.model.trim().is_empty() {
+                return Err(FetcherError::InvalidRequest(
+                    "chat_completion requires non-empty 'model'".to_string(),
+                ));
+            }
+            if r.prompt.trim().is_empty() {
+                return Err(FetcherError::InvalidRequest(
+                    "chat_completion requires non-empty 'prompt'".to_string(),
+                ));
+            }
+            if let Some(0) = r.max_tokens {
+                return Err(FetcherError::InvalidRequest(
+                    "chat_completion 'max_tokens' must be greater than 0".to_string(),
+                ));
+            }
+            if let Some(temp) = r.temperature {
+                if !temp.is_finite() || !(0.0..=2.0).contains(&temp) {
+                    return Err(FetcherError::InvalidRequest(
+                        "chat_completion 'temperature' must be a finite number between 0.0 and 2.0"
+                            .to_string(),
+                    ));
+                }
+            }
+            Ok(())
+        }
     }
+}
+
+fn check_forbidden_secret_keys(value: &serde_json::Value) -> Option<FetcherError> {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, val) in map {
+                if key.eq_ignore_ascii_case("github_token") {
+                    return Some(FetcherError::InvalidRequest(
+                        "github_token must not be passed in JSON; use GITHUB_TOKEN env var"
+                            .to_string(),
+                    ));
+                }
+                if key.eq_ignore_ascii_case("api_key")
+                    || key.eq_ignore_ascii_case("apikey")
+                    || key.eq_ignore_ascii_case("api-key")
+                    || key.eq_ignore_ascii_case("bearer_token")
+                    || key.eq_ignore_ascii_case("authorization")
+                {
+                    return Some(FetcherError::InvalidRequest(format!(
+                        "'{key}' must not be passed in JSON; pass the environment variable name via 'api_key_env'"
+                    )));
+                }
+                if let Some(err) = check_forbidden_secret_keys(val) {
+                    return Some(err);
+                }
+            }
+            None
+        }
+        serde_json::Value::Array(items) => items.iter().find_map(check_forbidden_secret_keys),
+        _ => None,
+    }
+}
+
+pub fn validate_http_base_url(field: &str, raw: &str) -> Result<(), FetcherError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(FetcherError::InvalidRequest(format!(
+            "missing or empty '{field}'"
+        )));
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| FetcherError::InvalidRequest(format!("invalid '{field}': {e}")))?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err(FetcherError::InvalidRequest(format!(
+            "unsupported URL scheme '{}' in '{field}'; expected http or https",
+            parsed.scheme()
+        )));
+    }
+    if parsed.host_str().is_none() {
+        return Err(FetcherError::InvalidRequest(format!(
+            "invalid '{field}': missing host"
+        )));
+    }
+    if parsed.password().is_some() {
+        return Err(FetcherError::InvalidRequest(format!(
+            "'{field}' must not contain embedded credentials; use 'api_key_env'"
+        )));
+    }
+    Ok(())
+}
+
+pub fn validate_env_var_name(field: &str, raw: &str) -> Result<(), FetcherError> {
+    let mut chars = raw.chars();
+    let valid_first = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+    let valid_rest = chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !valid_first || !valid_rest {
+        return Err(FetcherError::InvalidRequest(format!(
+            "invalid environment variable name in '{field}'; pass an env var identifier (e.g. CUSTOM_ROUTER_KEY), not a raw secret"
+        )));
+    }
+    Ok(())
 }
 
 pub fn validate_github_ident(field: &str, value: &str) -> Result<(), FetcherError> {
@@ -662,5 +848,164 @@ mod tests {
         assert_eq!(av["data"]["detected_kind"], "skill");
         assert_eq!(av["data"]["entrypoint"], "SKILL.md");
         assert!(av["error"].is_null());
+    }
+
+    #[test]
+    fn parses_probe_router_and_serializes_response() {
+        let raw = r#"{"protocol":1,"op":"probe_router","base_url":"https://api.example.com","api_key_env":"CUSTOM_ROUTER_KEY"}"#;
+        let req = parse_request(raw).expect("valid probe_router");
+        match req {
+            Request::ProbeRouter(r) => {
+                assert_eq!(r.base_url, "https://api.example.com");
+                assert_eq!(r.api_key_env.as_deref(), Some("CUSTOM_ROUTER_KEY"));
+            }
+            _ => panic!("expected ProbeRouter"),
+        }
+
+        // Omitted and null api_key_env should both parse cleanly (e.g. local Ollama).
+        let raw_ollama = r#"{"protocol":1,"op":"probe_router","base_url":"http://localhost:11434","api_key_env":null}"#;
+        let req2 = parse_request(raw_ollama).expect("valid probe_router without key");
+        match req2 {
+            Request::ProbeRouter(r) => {
+                assert_eq!(r.base_url, "http://localhost:11434");
+                assert!(r.api_key_env.is_none());
+            }
+            _ => panic!("expected ProbeRouter"),
+        }
+
+        let resp = Response::ok(
+            "probe_router",
+            ResponseData::ProbeRouter(ProbeRouterData {
+                base_url: "https://api.example.com".to_string(),
+                endpoint_used: "https://api.example.com/v1/models".to_string(),
+                provider_format: "openai".to_string(),
+                model_count: 2,
+                models: vec!["gpt-4o".to_string(), "deepseek-chat".to_string()],
+            }),
+        );
+        let v: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&resp).unwrap()).unwrap();
+        assert_eq!(v["protocol"], 1);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["op"], "probe_router");
+        assert_eq!(v["data"]["base_url"], "https://api.example.com");
+        assert_eq!(v["data"]["endpoint_used"], "https://api.example.com/v1/models");
+        assert_eq!(v["data"]["provider_format"], "openai");
+        assert_eq!(v["data"]["model_count"], 2);
+        assert_eq!(v["data"]["models"][0], "gpt-4o");
+        assert!(v["error"].is_null());
+    }
+
+    #[test]
+    fn parses_chat_completion_and_serializes_response() {
+        let raw = r#"{"protocol":1,"op":"chat_completion","base_url":"http://localhost:11434/v1","api_key_env":null,"model":"qwen2.5-coder:14b","system_prompt":"You are concise.","prompt":"Say hi","max_tokens":null,"temperature":null}"#;
+        let req = parse_request(raw).expect("valid chat_completion");
+        match req {
+            Request::ChatCompletion(r) => {
+                assert_eq!(r.base_url, "http://localhost:11434/v1");
+                assert!(r.api_key_env.is_none());
+                assert_eq!(r.model, "qwen2.5-coder:14b");
+                assert_eq!(r.system_prompt.as_deref(), Some("You are concise."));
+                assert_eq!(r.prompt, "Say hi");
+                assert!(r.max_tokens.is_none());
+                assert!(r.temperature.is_none());
+            }
+            _ => panic!("expected ChatCompletion"),
+        }
+
+        let resp = Response::ok(
+            "chat_completion",
+            ResponseData::ChatCompletion(ChatCompletionData {
+                model: "qwen2.5-coder:14b".to_string(),
+                content: "Hi!".to_string(),
+                finish_reason: "stop".to_string(),
+                prompt_tokens: 10,
+                completion_tokens: 2,
+                total_tokens: 12,
+            }),
+        );
+        let v: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&resp).unwrap()).unwrap();
+        assert_eq!(v["protocol"], 1);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["op"], "chat_completion");
+        assert_eq!(v["data"]["model"], "qwen2.5-coder:14b");
+        assert_eq!(v["data"]["content"], "Hi!");
+        assert_eq!(v["data"]["finish_reason"], "stop");
+        assert_eq!(v["data"]["prompt_tokens"], 10);
+        assert_eq!(v["data"]["completion_tokens"], 2);
+        assert_eq!(v["data"]["total_tokens"], 12);
+        assert!(v["error"].is_null());
+    }
+
+    #[test]
+    fn rejects_raw_api_key_and_secrets_in_json() {
+        let cases = [
+            (
+                "probe_router",
+                r#"{"protocol":1,"op":"probe_router","base_url":"https://api.example.com","api_key":"sk-live-secret"}"#,
+            ),
+            (
+                "probe_router",
+                r#"{"protocol":1,"op":"probe_router","base_url":"https://api.example.com","API_KEY":"sk-live-secret"}"#,
+            ),
+            (
+                "chat_completion",
+                r#"{"protocol":1,"op":"chat_completion","base_url":"https://api.example.com","api_key":"sk-secret","model":"m","prompt":"hi"}"#,
+            ),
+            (
+                "chat_completion",
+                r#"{"protocol":1,"op":"chat_completion","base_url":"https://api.example.com","authorization":"Bearer sk-secret","model":"m","prompt":"hi"}"#,
+            ),
+            (
+                "probe_router",
+                r#"{"protocol":1,"op":"probe_router","base_url":"https://api.example.com","api_key_env":"sk-not-an-env-var"}"#,
+            ),
+            (
+                "probe_router",
+                r#"{"protocol":1,"op":"probe_router","base_url":"https://user:secret@api.example.com"}"#,
+            ),
+        ];
+
+        for (expected_op, raw) in cases {
+            let (op, err) = parse_request(raw).expect_err("must reject raw secret in JSON");
+            assert_eq!(op, expected_op);
+            let body = err.to_error_body();
+            assert_eq!(body.code, ErrorCode::InvalidRequest);
+            assert!(
+                !body.message.contains("sk-live-secret") && !body.message.contains("sk-secret"),
+                "error message must never echo secret values: {}",
+                body.message
+            );
+        }
+    }
+
+    #[test]
+    fn serializes_payment_required_and_overloaded_as_retryable() {
+        let pay_resp = Response::err(
+            "chat_completion",
+            FetcherError::PaymentRequired {
+                message: "HTTP 402 Payment Required".to_string(),
+                http_status: Some(402),
+            },
+        );
+        let pv: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&pay_resp).unwrap()).unwrap();
+        assert_eq!(pv["error"]["code"], "PAYMENT_REQUIRED");
+        assert_eq!(pv["error"]["http_status"], 402);
+        assert_eq!(pv["error"]["retryable"], true);
+
+        let ov_resp = Response::err(
+            "chat_completion",
+            FetcherError::Overloaded {
+                message: "HTTP 529 Overloaded".to_string(),
+                http_status: Some(529),
+            },
+        );
+        let ov: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&ov_resp).unwrap()).unwrap();
+        assert_eq!(ov["error"]["code"], "OVERLOADED");
+        assert_eq!(ov["error"]["http_status"], 529);
+        assert_eq!(ov["error"]["retryable"], true);
     }
 }

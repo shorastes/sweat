@@ -3,15 +3,23 @@ use std::path::{Path, PathBuf};
 use std::sync::Once;
 use std::time::Duration;
 
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, ETAG, IF_NONE_MATCH, RETRY_AFTER};
+use reqwest::header::{
+    HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, ETAG, IF_NONE_MATCH, RETRY_AFTER,
+};
 use reqwest::{Client, Response as HttpResponse, StatusCode, Url};
 
 use crate::archive::{extract_tarball_safe, validate_dest_filename};
 use crate::detect::{detect_artifact, detect_single_file, sha256_bytes};
 use crate::protocol::{
-    non_empty, normalize_repo_path, FetchArtifactData, FetchFileRequest, FetchRegistryData,
-    FetchRegistryRequest, FetchRepoRequest, FetcherError, PingData, Request, Response,
-    ResponseData, FETCHER_VERSION,
+    non_empty, normalize_repo_path, ChatCompletionData, ChatCompletionRequest, FetchArtifactData,
+    FetchFileRequest, FetchRegistryData, FetchRegistryRequest, FetchRepoRequest, FetcherError,
+    PingData, ProbeRouterData, ProbeRouterRequest, Request, Response, ResponseData,
+    FETCHER_VERSION,
+};
+use crate::router::{
+    build_bearer_header, build_chat_completion_payload, build_chat_completions_url,
+    build_probe_candidates, map_router_error_status, normalize_base_url,
+    parse_chat_completion_response, parse_models_response, resolve_api_key,
 };
 
 const USER_AGENT: &str = concat!("sweat-fetcher/", env!("CARGO_PKG_VERSION"));
@@ -66,6 +74,14 @@ impl FetcherClient {
                 .map(ResponseData::Registry),
             Request::FetchFile(req) => self.fetch_file(&req).await.map(ResponseData::Artifact),
             Request::FetchRepo(req) => self.fetch_repo(&req).await.map(ResponseData::Artifact),
+            Request::ProbeRouter(req) => self
+                .probe_router(&req)
+                .await
+                .map(ResponseData::ProbeRouter),
+            Request::ChatCompletion(req) => self
+                .chat_completion(&req)
+                .await
+                .map(ResponseData::ChatCompletion),
         };
 
         match result {
@@ -317,6 +333,148 @@ impl FetcherClient {
             entrypoint,
             files: extracted.files,
         })
+    }
+
+    pub async fn probe_router(
+        &self,
+        req: &ProbeRouterRequest,
+    ) -> Result<ProbeRouterData, FetcherError> {
+        let base_url = normalize_base_url(&req.base_url);
+        let api_key_env = non_empty(&req.api_key_env);
+        let api_key = resolve_api_key(api_key_env);
+        let auth_header = match (&api_key, api_key_env) {
+            (Some(secret), Some(env_name)) => Some(build_bearer_header(secret, env_name)?),
+            _ => None,
+        };
+
+        let candidates = build_probe_candidates(&base_url);
+        let mut first_auth_err: Option<FetcherError> = None;
+        let mut first_overloaded_err: Option<FetcherError> = None;
+        let mut last_err: Option<FetcherError> = None;
+
+        for candidate in candidates {
+            let mut req_builder = self
+                .http
+                .get(&candidate)
+                .header(ACCEPT, "application/json")
+                .timeout(Duration::from_secs(15));
+
+            // Security: ONLY attach router key from api_key_env; NEVER attach GITHUB_TOKEN.
+            if let Some(ref auth_val) = auth_header {
+                req_builder = req_builder.header(AUTHORIZATION, auth_val.clone());
+            }
+
+            let resp = req_builder
+                .send()
+                .await
+                .map_err(|e| FetcherError::NetworkError(format!("probe request failed: {e}")))?;
+
+            let status = resp.status();
+            let code = status.as_u16();
+
+            if status.is_success() {
+                let body = resp.bytes().await.map_err(|e| {
+                    FetcherError::NetworkError(format!("failed reading probe response body: {e}"))
+                })?;
+
+                if let Some((provider_format, models)) = parse_models_response(&body, &candidate) {
+                    let model_count = models.len();
+                    return Ok(ProbeRouterData {
+                        base_url,
+                        endpoint_used: candidate,
+                        provider_format,
+                        model_count,
+                        models,
+                    });
+                }
+
+                last_err = Some(FetcherError::HttpError {
+                    message: format!(
+                        "endpoint {candidate} returned HTTP {code} with unrecognized models payload"
+                    ),
+                    http_status: code,
+                    retryable: false,
+                });
+                continue;
+            }
+
+            let mapped =
+                map_router_error_status(&candidate, resp, api_key_env, api_key.is_some()).await;
+
+            match code {
+                401 | 402 | 429 | 529 => return Err(mapped),
+                403 => {
+                    if matches!(mapped, FetcherError::RateLimited { .. }) {
+                        return Err(mapped);
+                    }
+                    if first_auth_err.is_none() {
+                        first_auth_err = Some(mapped);
+                    }
+                }
+                503 => {
+                    if first_overloaded_err.is_none() {
+                        first_overloaded_err = Some(mapped);
+                    }
+                }
+                _ => {
+                    last_err = Some(mapped);
+                }
+            }
+        }
+
+        Err(first_auth_err
+            .or(first_overloaded_err)
+            .or(last_err)
+            .unwrap_or_else(|| FetcherError::NotFound {
+                message: format!("no supported models metadata endpoint found at {base_url}"),
+                http_status: Some(404),
+            }))
+    }
+
+    pub async fn chat_completion(
+        &self,
+        req: &ChatCompletionRequest,
+    ) -> Result<ChatCompletionData, FetcherError> {
+        let url = build_chat_completions_url(&req.base_url);
+        let api_key_env = non_empty(&req.api_key_env);
+        let api_key = resolve_api_key(api_key_env);
+        let auth_header = match (&api_key, api_key_env) {
+            (Some(secret), Some(env_name)) => Some(build_bearer_header(secret, env_name)?),
+            _ => None,
+        };
+
+        let payload = build_chat_completion_payload(req);
+        let body_bytes = serde_json::to_vec(&payload).map_err(|e| {
+            FetcherError::InvalidRequest(format!("failed serializing chat completion payload: {e}"))
+        })?;
+
+        let mut req_builder = self
+            .http
+            .post(&url)
+            .header(CONTENT_TYPE, "application/json")
+            .header(ACCEPT, "application/json")
+            .body(body_bytes);
+
+        // Security: ONLY attach router key from api_key_env; NEVER attach GITHUB_TOKEN.
+        if let Some(auth_val) = auth_header {
+            req_builder = req_builder.header(AUTHORIZATION, auth_val);
+        }
+
+        let resp = req_builder.send().await.map_err(|e| {
+            FetcherError::NetworkError(format!("chat completion request failed: {e}"))
+        })?;
+
+        if !resp.status().is_success() {
+            return Err(
+                map_router_error_status(&url, resp, api_key_env, api_key.is_some()).await,
+            );
+        }
+
+        let resp_bytes = resp.bytes().await.map_err(|e| {
+            FetcherError::NetworkError(format!("failed reading chat completion response body: {e}"))
+        })?;
+
+        parse_chat_completion_response(&resp_bytes, &req.model)
     }
 
     async fn get_with_optional_etag(
@@ -728,5 +886,397 @@ mod tests {
         assert!(body.retryable);
 
         server.await.unwrap();
+    }
+
+    async fn read_full_http_request(sock: &mut tokio::net::TcpStream) -> (String, String) {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+
+        loop {
+            let n = sock.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+
+            if header_end.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let headers_str = String::from_utf8_lossy(&buf[..pos]);
+                    for line in headers_str.lines() {
+                        if let Some((name, val)) = line.split_once(':') {
+                            if name.trim().eq_ignore_ascii_case("content-length") {
+                                content_len = val.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(end) = header_end {
+                if buf.len() >= end + content_len {
+                    break;
+                }
+            }
+        }
+
+        let end = header_end.unwrap_or(buf.len());
+        let headers = String::from_utf8_lossy(&buf[..end]).to_string();
+        let body = String::from_utf8_lossy(&buf[end..]).to_string();
+        (headers, body)
+    }
+
+    #[tokio::test]
+    async fn probe_router_openai_v1_models_uses_env_key_and_never_leaks_github_token() {
+        let env_key = "SWEAT_TEST_PROBE_OPENAI_KEY";
+        std::env::set_var(env_key, "router-secret-token-123");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (headers, _) = read_full_http_request(&mut sock).await;
+            let first_line = headers.lines().next().unwrap_or("");
+            assert!(
+                first_line.starts_with("GET /v1/models "),
+                "expected GET /v1/models, got: {first_line}"
+            );
+            assert!(
+                headers.contains("authorization: Bearer router-secret-token-123")
+                    || headers.contains("Authorization: Bearer router-secret-token-123"),
+                "expected Bearer token from api_key_env, got:\n{headers}"
+            );
+            assert!(
+                !headers.contains("ghp_must_never_leak"),
+                "GITHUB_TOKEN must never be sent to router!"
+            );
+
+            let body = r#"{"object":"list","data":[{"id":"deepseek/deepseek-chat"},{"id":"gpt-4o"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let client = FetcherClient::new(Some("ghp_must_never_leak".to_string())).unwrap();
+        let data = client
+            .probe_router(&ProbeRouterRequest {
+                base_url: format!("http://{addr}/"),
+                api_key_env: Some(env_key.to_string()),
+            })
+            .await
+            .expect("probe_router should succeed");
+
+        std::env::remove_var(env_key);
+        server.await.unwrap();
+
+        assert_eq!(data.base_url, format!("http://{addr}"));
+        assert_eq!(data.endpoint_used, format!("http://{addr}/v1/models"));
+        assert_eq!(data.provider_format, "openai");
+        assert_eq!(data.model_count, 2);
+        assert_eq!(data.models, vec!["deepseek/deepseek-chat", "gpt-4o"]);
+    }
+
+    #[tokio::test]
+    async fn probe_router_falls_back_through_candidates_to_ollama_api_tags() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut visited = Vec::new();
+            for _ in 0..4 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (headers, _) = read_full_http_request(&mut sock).await;
+                let path = headers
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_string();
+                visited.push(path.clone());
+
+                if path == "/api/tags" {
+                    let body = r#"{"models":[{"name":"qwen2.5-coder:14b"},{"name":"llama3.2:latest"}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else {
+                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found";
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                }
+            }
+            visited
+        });
+
+        let client = FetcherClient::new(None).unwrap();
+        let data = client
+            .probe_router(&ProbeRouterRequest {
+                base_url: format!("http://{addr}"),
+                api_key_env: None,
+            })
+            .await
+            .expect("probe_router should fall back to /api/tags");
+
+        let visited = server.await.unwrap();
+        assert_eq!(
+            visited,
+            vec!["/v1/models", "/models", "/api/v1/models", "/api/tags"]
+        );
+        assert_eq!(data.endpoint_used, format!("http://{addr}/api/tags"));
+        assert_eq!(data.provider_format, "ollama");
+        assert_eq!(data.model_count, 2);
+        assert_eq!(data.models, vec!["qwen2.5-coder:14b", "llama3.2:latest"]);
+    }
+
+    #[tokio::test]
+    async fn probe_router_skips_html_200_and_parses_bare_array_fallback() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // 1. /v1/models returns 200 HTML catch-all page -> should fall through
+            let (mut sock1, _) = listener.accept().await.unwrap();
+            let (h1, _) = read_full_http_request(&mut sock1).await;
+            assert!(h1.starts_with("GET /v1/models "));
+            let html = "<!doctype html><html><body>SPA</body></html>";
+            let r1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                html.len(),
+                html
+            );
+            sock1.write_all(r1.as_bytes()).await.unwrap();
+            drop(sock1);
+
+            // 2. /models returns bare JSON string array
+            let (mut sock2, _) = listener.accept().await.unwrap();
+            let (h2, _) = read_full_http_request(&mut sock2).await;
+            assert!(h2.starts_with("GET /models "));
+            let arr = r#"["custom-alpha","custom-beta"]"#;
+            let r2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                arr.len(),
+                arr
+            );
+            sock2.write_all(r2.as_bytes()).await.unwrap();
+        });
+
+        let client = FetcherClient::new(None).unwrap();
+        let data = client
+            .probe_router(&ProbeRouterRequest {
+                base_url: format!("http://{addr}/v1"),
+                api_key_env: None,
+            })
+            .await
+            .expect("probe_router should fall through HTML 200 to /models");
+
+        server.await.unwrap();
+        assert_eq!(data.endpoint_used, format!("http://{addr}/models"));
+        assert_eq!(data.provider_format, "openai");
+        assert_eq!(data.model_count, 2);
+        assert_eq!(data.models, vec!["custom-alpha", "custom-beta"]);
+    }
+
+    #[tokio::test]
+    async fn chat_completion_succeeds_with_system_prompt_and_env_auth() {
+        let env_key = "SWEAT_TEST_CHAT_COMPLETION_KEY";
+        std::env::set_var(env_key, "chat-secret-999");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (headers, body) = read_full_http_request(&mut sock).await;
+            assert!(
+                headers.starts_with("POST /v1/chat/completions "),
+                "expected POST /v1/chat/completions, got:\n{headers}"
+            );
+            assert!(
+                headers.contains("authorization: Bearer chat-secret-999")
+                    || headers.contains("Authorization: Bearer chat-secret-999"),
+                "expected Bearer token header"
+            );
+
+            let req_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(req_json["model"], "deepseek/deepseek-chat");
+            assert_eq!(req_json["stream"], false);
+            assert_eq!(req_json["max_tokens"], 256);
+            assert_eq!(req_json["temperature"], 0.3);
+            assert_eq!(req_json["messages"][0]["role"], "system");
+            assert_eq!(req_json["messages"][0]["content"], "You are a Rust expert.");
+            assert_eq!(req_json["messages"][1]["role"], "user");
+            assert_eq!(req_json["messages"][1]["content"], "Explain ownership briefly.");
+
+            let resp_body = r#"{"id":"cmpl-1","model":"deepseek/deepseek-chat","choices":[{"index":0,"message":{"role":"assistant","content":"Ownership ensures memory safety."},"finish_reason":"stop"}],"usage":{"prompt_tokens":18,"completion_tokens":6,"total_tokens":24}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let client = FetcherClient::new(None).unwrap();
+        let data = client
+            .chat_completion(&ChatCompletionRequest {
+                base_url: format!("http://{addr}"),
+                api_key_env: Some(env_key.to_string()),
+                model: "deepseek/deepseek-chat".to_string(),
+                system_prompt: Some("You are a Rust expert.".to_string()),
+                prompt: "Explain ownership briefly.".to_string(),
+                max_tokens: Some(256),
+                temperature: Some(0.3),
+            })
+            .await
+            .expect("chat_completion should succeed");
+
+        std::env::remove_var(env_key);
+        server.await.unwrap();
+
+        assert_eq!(data.model, "deepseek/deepseek-chat");
+        assert_eq!(data.content, "Ownership ensures memory safety.");
+        assert_eq!(data.finish_reason, "stop");
+        assert_eq!(data.prompt_tokens, 18);
+        assert_eq!(data.completion_tokens, 6);
+        assert_eq!(data.total_tokens, 24);
+    }
+
+    #[tokio::test]
+    async fn chat_completion_with_v1_base_url_and_no_auth_targets_v1_chat_completions() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (headers, body) = read_full_http_request(&mut sock).await;
+            assert!(
+                headers.starts_with("POST /v1/chat/completions "),
+                "must not duplicate /v1 in path, got:\n{headers}"
+            );
+            assert!(
+                !headers.to_ascii_lowercase().contains("authorization:"),
+                "local Ollama call without api_key_env must not send Authorization"
+            );
+            let req_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(req_json["messages"].as_array().unwrap().len(), 1);
+            assert!(req_json.get("max_tokens").is_none());
+            assert!(req_json.get("temperature").is_none());
+
+            let resp_body = r#"{"model":"qwen2.5-coder:14b","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let client = FetcherClient::new(Some("ghp_unused".to_string())).unwrap();
+        let data = client
+            .chat_completion(&ChatCompletionRequest {
+                base_url: format!("http://{addr}/v1"),
+                api_key_env: None,
+                model: "qwen2.5-coder:14b".to_string(),
+                system_prompt: None,
+                prompt: "ping".to_string(),
+                max_tokens: None,
+                temperature: None,
+            })
+            .await
+            .expect("Ollama chat_completion should succeed");
+
+        server.await.unwrap();
+        assert_eq!(data.model, "qwen2.5-coder:14b");
+        assert_eq!(data.content, "ok");
+        assert_eq!(data.total_tokens, 6);
+    }
+
+    #[tokio::test]
+    async fn chat_completion_maps_429_402_529_503_for_auto_failover() {
+        use crate::protocol::ErrorCode;
+
+        let cases = [
+            (
+                429u16,
+                "Too Many Requests",
+                r#"{"error":{"message":"rate limit exceeded"}}"#,
+                ErrorCode::RateLimited,
+                true,
+            ),
+            (
+                402u16,
+                "Payment Required",
+                r#"{"error":{"message":"insufficient credits"}}"#,
+                ErrorCode::PaymentRequired,
+                true,
+            ),
+            (
+                529u16,
+                "Overloaded",
+                r#"{"error":{"message":"engine overloaded"}}"#,
+                ErrorCode::Overloaded,
+                true,
+            ),
+            (
+                503u16,
+                "Service Unavailable",
+                r#"{"error":{"message":"upstream busy"}}"#,
+                ErrorCode::Overloaded,
+                true,
+            ),
+            (
+                401u16,
+                "Unauthorized",
+                r#"{"error":{"message":"bad key"}}"#,
+                ErrorCode::AuthRequired,
+                false,
+            ),
+        ];
+
+        for (status_code, reason, err_body, expected_code, expected_retryable) in cases {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let err_body_owned = err_body.to_string();
+
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let _ = read_full_http_request(&mut sock).await;
+                let resp = format!(
+                    "HTTP/1.1 {status_code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    err_body_owned.len(),
+                    err_body_owned
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            });
+
+            let client = FetcherClient::new(None).unwrap();
+            let err = client
+                .chat_completion(&ChatCompletionRequest {
+                    base_url: format!("http://{addr}"),
+                    api_key_env: Some("SWEAT_MISSING_TEST_KEY".to_string()),
+                    model: "test-model".to_string(),
+                    system_prompt: None,
+                    prompt: "hello".to_string(),
+                    max_tokens: None,
+                    temperature: None,
+                })
+                .await
+                .expect_err("non-2xx status must error");
+
+            server.await.unwrap();
+
+            let body = err.to_error_body();
+            assert_eq!(body.code, expected_code, "status {status_code}");
+            assert_eq!(body.http_status, Some(status_code));
+            assert_eq!(body.retryable, expected_retryable, "status {status_code}");
+        }
     }
 }

@@ -2,6 +2,7 @@ pub mod archive;
 pub mod client;
 pub mod detect;
 pub mod protocol;
+pub mod router;
 
 use client::FetcherClient;
 use protocol::{parse_request, Response, ResponseData};
