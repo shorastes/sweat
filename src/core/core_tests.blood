@@ -552,13 +552,26 @@ test "cli contract json flags hub routing import detect sync global parsing and 
     assert p_global.cmd == .SyncGlobal { target: "claude" }
 
     let p_import = parse_cli(["import", "open-code"])?
-    assert p_import.cmd == .Import { agent: "opencode" }
+    assert p_import.cmd == .Import { agent: "opencode", no_sync: false }
+
+    let p_import_nosync = parse_cli(["import", "open-code", "--no-sync"])?
+    assert p_import_nosync.cmd == .Import { agent: "opencode", no_sync: true }
+
+    let p_import_nosync_pre = parse_cli(["--no-sync", "import", "OpenCode"])?
+    assert p_import_nosync_pre.cmd == .Import { agent: "opencode", no_sync: true }
+    assert help_text().contains("--no-sync")
 
     let p_detect = parse_cli(["detect"])?
     assert p_detect.cmd == .Detect
 
     let p_harness = parse_cli(["harness"])?
     assert p_harness.cmd == .HarnessHelp
+
+    let p_harness_help = parse_cli(["harness", "--help"])?
+    assert p_harness_help.cmd == .HarnessHelp
+
+    let p_hub_help_flag = parse_cli(["hub", "--help"])?
+    assert p_hub_help_flag.cmd == .Help
 
     let p_help = parse_cli(["--json", "--help"])?
     assert p_help.cmd == .Help
@@ -577,6 +590,10 @@ test "cli contract json flags hub routing import detect sync global parsing and 
     assert bad_import.is_err()
     let bad_global = try parse_cli(["list", "--global"])
     assert bad_global.is_err()
+    let bad_no_sync = try parse_cli(["list", "--no-sync"])
+    assert bad_no_sync.is_err()
+    let bad_no_sync_only = try parse_cli(["--no-sync"])
+    assert bad_no_sync_only.is_err()
 
     let rate = CoreError.FetcherError {
         code: "RATE_LIMITED",
@@ -851,4 +868,100 @@ mcp_servers:
         assert std.sys.Fs.exists(std.path.join(machine_home, ".codex/config.toml"))?
         assert std.sys.Fs.exists(std.path.join(machine_home, ".hermes/config.yaml"))?
     }
+}
+
+test "sweat import --no-sync skips immediate global replication" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-import-nosync-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let machine_home = std.path.join(root, "machine-home")
+        let home = std.path.join(machine_home, ".sweat")
+        let project_dir = std.path.join(root, "proj")
+        std.sys.Fs.make_dir_all(project_dir)?
+        std.sys.Fs.make_dir_all(std.path.join(machine_home, ".gemini/antigravity"))?
+        let manifest_path = std.path.join(project_dir, "sweat.yaml")
+
+        assert run_cli(["--home", home.clone(), "--manifest", manifest_path.clone(), "init"]) == 0
+
+        let oc_skill = std.path.join(project_dir, ".opencode/skills/solo-skill")
+        std.sys.Fs.make_dir_all(oc_skill)?
+        std.sys.write_text(std.path.join(oc_skill, "SKILL.md"), "# Solo Skill\n")?
+        std.sys.write_text(
+            std.path.join(project_dir, "opencode.json"),
+            "{\"mcp\":{\"solo-mcp\":{\"type\":\"local\",\"command\":[\"npx\",\"-y\",\"solo-mcp\"],\"enabled\":true}}}\n",
+        )?
+
+        // Import with --no-sync: saves into global.yaml & packages/, does NOT sync to detected agents
+        let res = import_agent(home, project_dir, "opencode", true)?
+        assert res.imported_skills.len() == 1u64
+        assert res.imported_mcp_servers.len() == 1u64
+        assert res.synced_targets.is_empty()
+        assert res.sync_summaries.is_empty()
+
+        let gm = read_global_manifest(home)?
+        assert gm.skills.len() == 1u64
+        assert gm.skills[0].id == "solo-skill"
+        assert gm.mcp_servers.len() == 1u64
+        assert gm.mcp_servers[0].id == "solo-mcp"
+        assert std.sys.Fs.exists(std.path.join(home, "packages/solo-skill/SKILL.md"))?
+        assert !std.sys.Fs.exists(std.path.join(machine_home, ".gemini/antigravity/mcp_config.json"))?
+        assert !std.sys.Fs.exists(std.path.join(machine_home, ".opencode/skills/solo-skill/SKILL.md"))?
+
+        // CLI invocation with --no-sync also succeeds cleanly without syncing
+        assert run_cli(["--home", home.clone(), "--manifest", manifest_path.clone(), "--json", "import", "opencode", "--no-sync"]) == 0
+        assert !std.sys.Fs.exists(std.path.join(machine_home, ".gemini/antigravity/mcp_config.json"))?
+
+        // Explicit global sync afterwards replicates to detected agents
+        assert run_cli(["--home", home.clone(), "--manifest", manifest_path.clone(), "sync", "--global"]) == 0
+        assert std.sys.Fs.exists(std.path.join(machine_home, ".gemini/antigravity/mcp_config.json"))?
+    }
+}
+
+test "ui browser auto-open guard respects --no-open --no-tty and --json" {
+    let base_opts = GlobalOpts {
+        manifest_path: "sweat.yaml",
+        home_dir: "",
+        fetcher_path: "",
+        json: false,
+        yes: false,
+        no_tty: false,
+    }
+    let base_ui = sweat.ui.UiServerOpts {
+        port: 3333u16,
+        host: "127.0.0.1",
+        ui_dir: "",
+        no_open: false,
+    }
+    assert sweat.ui.should_auto_open_browser(base_opts, base_ui)
+    assert sweat.ui.browser_open_url(3333u16) == "http://localhost:3333"
+
+    let no_open_ui = sweat.ui.UiServerOpts {
+        port: 3333u16,
+        host: "127.0.0.1",
+        ui_dir: "",
+        no_open: true,
+    }
+    assert !sweat.ui.should_auto_open_browser(base_opts, no_open_ui)
+
+    let no_tty_opts = GlobalOpts {
+        manifest_path: "sweat.yaml",
+        home_dir: "",
+        fetcher_path: "",
+        json: false,
+        yes: false,
+        no_tty: true,
+    }
+    assert !sweat.ui.should_auto_open_browser(no_tty_opts, base_ui)
+
+    let json_opts = GlobalOpts {
+        manifest_path: "sweat.yaml",
+        home_dir: "",
+        fetcher_path: "",
+        json: true,
+        yes: false,
+        no_tty: false,
+    }
+    assert !sweat.ui.should_auto_open_browser(json_opts, base_ui)
 }

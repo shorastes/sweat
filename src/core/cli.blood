@@ -23,7 +23,10 @@ pub enum Command {
     Search { term: str }
     Add { source: str }
     List
-    Import { agent: str }
+    Import {
+        agent: str
+        no_sync: bool
+    }
     Detect
     Sync { target: str }
     SyncGlobal { target: str }
@@ -192,7 +195,7 @@ COMMANDS:
   search <term>              Search cached registry entries instantaneously offline
   add <source>               Install a registry ID or github:owner/repo[@ref][/path]
   list                       List all items in sweat.yaml with active/inactive status
-  import <agent>             Import skills and MCPs from an existing agent into ~/.sweat/global.yaml
+  import <agent> [--no-sync] Import skills and MCPs from an existing agent into ~/.sweat/global.yaml
   detect                     Auto-detect installed/configured agents and their items
   sync <target>              Export enabled items to a target agent's native config
   sync --global [target]     Sync ~/.sweat/global.yaml to all detected agents (or one target)
@@ -219,6 +222,7 @@ OPTIONS:
   --yes, -y                  Non-interactive mode: accept defaults without prompting
   --no-tty                   Non-interactive mode: disable terminal prompts/ANSI output
   --global                   Select Sweat Global scope (used with 'sync', 'mcp', 'serve')
+  --no-sync                  Skip immediate global replication during 'sweat import'
   --refresh                  Force fresh upstream MCP discovery (used with 'mcp search|inspect')
   --args <json>              JSON arguments object for 'mcp call' (default: '{}')
   --http                     Expose 'sweat serve' over HTTP (POST /mcp, GET /health)
@@ -281,6 +285,7 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
     let yes_mode = false
     let no_tty_mode = false
     let global_flag = false
+    let import_no_sync = false
     let help_requested = false
     let version_requested = false
     let positionals: Vec<str> = []
@@ -315,6 +320,11 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
         }
         if arg == "--global" {
             global_flag = true
+            i += 1
+            continue
+        }
+        if arg == "--no-sync" {
+            import_no_sync = true
             i += 1
             continue
         }
@@ -513,6 +523,9 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
         no_tty: no_tty_mode,
     }
     if help_requested {
+        if positionals.len() >= 1 && positionals[0] == "harness" {
+            return ParsedCli { opts, cmd: .HarnessHelp }
+        }
         return ParsedCli { opts, cmd: .Help }
     }
     if version_requested {
@@ -543,10 +556,16 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
         if saw_any_harness_flag {
             fail .InvalidArgs { message: "Harness options require 'sweat harness <subcommand>' or 'sweat run'" }
         }
+        if import_no_sync {
+            fail .InvalidArgs { message: "'--no-sync' requires the 'import' subcommand" }
+        }
         return ParsedCli { opts, cmd: .Help }
     }
 
     let sub = positionals[0].clone()
+    if import_no_sync && sub != "import" {
+        fail .InvalidArgs { message: "'--no-sync' is only valid with 'sweat import'" }
+    }
     if sub == "ui" {
         if positionals.len() > 1 {
             fail .InvalidArgs { message: "'sweat ui' takes no positional arguments" }
@@ -834,7 +853,7 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
     if sub == "import" {
         if positionals.len() != 2 {
             fail .InvalidArgs {
-                message: "usage: sweat import <agent> (supported: ${sweat.adapters.SUPPORTED_TARGETS_LIST})",
+                message: "usage: sweat import <agent> [--no-sync] (supported: ${sweat.adapters.SUPPORTED_TARGETS_LIST})",
             }
         }
         let agent = sweat.adapters.canonical_target(positionals[1])
@@ -843,7 +862,7 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
                 message: "unsupported import target '${positionals[1]}' (expected one of: ${sweat.adapters.SUPPORTED_TARGETS_LIST})",
             }
         }
-        return ParsedCli { opts, cmd: .Import { agent } }
+        return ParsedCli { opts, cmd: .Import { agent, no_sync: import_no_sync } }
     }
     if sub == "detect" {
         if positionals.len() > 1 {
@@ -1553,10 +1572,10 @@ priv fn cmd_detect(opts: GlobalOpts) needs { std.sys.Fs, std.sys.Env, std.sys.St
     }
 }
 
-priv fn cmd_import(opts: GlobalOpts, agent: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { CoreError } {
+priv fn cmd_import(opts: GlobalOpts, agent: str, no_sync: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { CoreError } {
     let home = resolve_home_dir(opts)?
     let project_dir = project_dir_for_manifest(opts.manifest_path)
-    let res = import_agent(home, project_dir, agent)?
+    let res = import_agent(home, project_dir, agent, no_sync)?
     if opts.json {
         write_json_envelope("import", std.json.encode(res))?
         return
@@ -1567,7 +1586,9 @@ priv fn cmd_import(opts: GlobalOpts, agent: str) needs { std.sys.Fs, std.sys.Env
     if !res.skipped.is_empty() {
         write_stdout("  skipped (already present): ${res.skipped.len()}\n")?
     }
-    if res.synced_targets.is_empty() {
+    if no_sync {
+        write_stdout("  global sync: skipped (--no-sync)\n")?
+    } else if res.synced_targets.is_empty() {
         write_stdout("  global sync: no agents detected\n")?
     } else {
         let targets = std.text.join(res.synced_targets, ", ")
@@ -1803,7 +1824,7 @@ priv fn dispatch(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Proces
         .Search { term } => cmd_search(opts, term)?,
         .Add { source } => cmd_add(opts, source)?,
         .List => cmd_list(opts)?,
-        .Import { agent } => cmd_import(opts, agent)?,
+        .Import { agent, no_sync } => cmd_import(opts, agent, no_sync)?,
         .Detect => cmd_detect(opts)?,
         .Sync { target } => cmd_sync(opts, target)?,
         .SyncGlobal { target } => cmd_sync_global(opts, target)?,

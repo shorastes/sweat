@@ -1426,6 +1426,76 @@ pub fn format_startup_banner(
     "Sweat Hub UI ($ver) — Written in Blood and Sweat\n$local_line  Manifest: $manifest_path\n  UI dir:   $ui_dir\nPress Ctrl+C to stop.\n"
 }
 
+/// Returns true when `sweat ui` should attempt to auto-open a browser window.
+/// Disabled whenever `--no-open`, `--no-tty`, or `--json` is set.
+pub fn should_auto_open_browser(opts: sweat.core.GlobalOpts, server_opts: UiServerOpts) -> bool {
+    !server_opts.no_open && !opts.no_tty && !opts.json
+}
+
+/// Builds the local browser URL opened by `sweat ui`.
+pub fn browser_open_url(port: u16) -> str {
+    "http://localhost:$port"
+}
+
+priv fn spawn_detached_quiet(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: "",
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 0u64,
+    }
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child = std.sys.spawn_io(cmd, spawn_opts) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let detached = std.sys.IoChild.detach(move child)
+    match move detached {
+        .Ok(_) => true,
+        .Err(err) => {
+            let std.sys.IoDetachError { child: err_child, error: _ } = move err
+            std.sys.IoChild.abort(move err_child)
+            false
+        },
+    }
+}
+
+/// Fire-and-forget non-blocking browser opener for `sweat ui`.
+/// Silently ignores spawn errors so headless/CI environments never fail or block.
+pub fn try_open_browser(url: str) needs { std.sys.Env, std.sys.Process } {
+    match std.os.target() {
+        .Windows => {
+            let _ = spawn_detached_quiet("cmd.exe", ["/C", "start", "", url.clone()])
+        },
+        .MacOs => {
+            let _ = spawn_detached_quiet("open", [url.clone()])
+        },
+        .Linux => {
+            let wsl_distro = (std.sys.Env.var("WSL_DISTRO_NAME") ?? "").trim()
+            if !wsl_distro.is_empty() {
+                if !spawn_detached_quiet("cmd.exe", ["/C", "start", "", url.clone()]) {
+                    let _ = spawn_detached_quiet("wslview", [url.clone()])
+                }
+                return
+            }
+            let display = (std.sys.Env.var("DISPLAY") ?? "").trim()
+            let wayland = (std.sys.Env.var("WAYLAND_DISPLAY") ?? "").trim()
+            if !display.is_empty() || !wayland.is_empty() {
+                let _ = spawn_detached_quiet("xdg-open", [url.clone()])
+            }
+        },
+        .Wasm => (),
+    }
+}
+
 /// Starts the native Blood HTTP server for `sweat ui` and serves until SIGINT/SIGTERM.
 pub fn serve_ui(
     opts: sweat.core.GlobalOpts,
@@ -1433,7 +1503,6 @@ pub fn serve_ui(
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals } fails { sweat.core.CoreError } {
     let bind_addr = parse_bind_host(server_opts.host)?
     let resolved_ui_dir = resolve_ui_dir(server_opts.ui_dir)
-    let _ = server_opts.no_open
 
     let cfg = UiConfig {
         opts: opts.clone(),
@@ -1479,6 +1548,10 @@ pub fn serve_ui(
         std.sys.IoError { .. } => {
             fail .Io { message: "failed to write startup banner to stdout" }
         }
+    }
+
+    if should_auto_open_browser(opts, server_opts) {
+        try_open_browser(browser_open_url(server_opts.port))
     }
 
     provide { SweatUiApp(cfg) } {

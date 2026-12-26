@@ -1,0 +1,290 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (e.g. v0.1.0); leave blank for build-only dry run"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  BLOOD_VERSION: v0.0.23
+
+jobs:
+  build-linux:
+    name: Build Linux x86_64 CLI & Fetcher
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version tag
+        id: meta
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+
+      - name: Install Blood v0.0.23 (Linux x86_64)
+        run: |
+          set -euo pipefail
+          ARCHIVE="blood-${BLOOD_VERSION#v}-linux-x86_64.tar.gz"
+          URL="https://github.com/anomalyco/blood/releases/download/${BLOOD_VERSION}/${ARCHIVE}"
+          mkdir -p "$HOME/.blood"
+          curl -fsSL "$URL" -o "/tmp/${ARCHIVE}"
+          tar -xzf "/tmp/${ARCHIVE}" -C "$HOME/.blood"
+          BLOOD_BIN="$(find "$HOME/.blood" -maxdepth 3 -type f -name blood -perm -u+x | head -n 1)"
+          if [ -z "$BLOOD_BIN" ]; then
+            echo "Failed to locate extracted blood binary under $HOME/.blood" >&2
+            exit 1
+          fi
+          BLOOD_DIR="$(dirname "$BLOOD_BIN")"
+          echo "$BLOOD_DIR" >> "$GITHUB_PATH"
+          "$BLOOD_BIN" --version
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts (fetcher)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fetcher
+
+      - name: Fetch Blood packages
+        run: blood pkg fetch
+
+      - name: Verify Blood check
+        run: blood check
+
+      - name: Build Blood CLI binaries
+        run: |
+          set -euo pipefail
+          mkdir -p dist/linux-x86_64
+          blood build sweat.main -o ./dist/linux-x86_64/sweat
+          blood build sweat.hub.main -o ./dist/linux-x86_64/sweat-hub
+          blood build sweat.harness.main -o ./dist/linux-x86_64/sweat-harness
+
+      - name: Build Rust fetcher binary (Linux x86_64)
+        working-directory: fetcher
+        run: cargo build --release
+
+      - name: Smoke test Linux x86_64 binaries
+        run: |
+          set -euo pipefail
+          cp fetcher/target/release/sweat-fetcher dist/linux-x86_64/sweat-fetcher
+          chmod +x dist/linux-x86_64/sweat dist/linux-x86_64/sweat-hub dist/linux-x86_64/sweat-harness dist/linux-x86_64/sweat-fetcher
+          ./dist/linux-x86_64/sweat --version
+          ./dist/linux-x86_64/sweat-hub --help > /dev/null
+          ./dist/linux-x86_64/sweat-harness --help > /dev/null
+          printf '{"protocol":1,"op":"ping"}\n' | ./dist/linux-x86_64/sweat-fetcher
+
+      - name: Package Linux x86_64 release archive
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          STAGE="dist/sweat-${TAG}-linux-x86_64"
+          mkdir -p "${STAGE}" release-assets
+          cp dist/linux-x86_64/sweat "${STAGE}/"
+          cp dist/linux-x86_64/sweat-hub "${STAGE}/"
+          cp dist/linux-x86_64/sweat-harness "${STAGE}/"
+          cp dist/linux-x86_64/sweat-fetcher "${STAGE}/"
+          cp LICENSE README.md "${STAGE}/"
+          cp -r ui "${STAGE}/ui"
+          tar -czf "release-assets/sweat-${TAG}-linux-x86_64.tar.gz" -C dist "sweat-${TAG}-linux-x86_64"
+          ls -lh release-assets/
+
+      - name: Upload Linux release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: release-assets/sweat-*-linux-x86_64.tar.gz
+
+  build-windows-fetcher:
+    name: Build Windows x86_64 Fetcher
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version tag
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ("${{ inputs.tag }}" -ne "") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts (fetcher)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fetcher
+
+      - name: Build Rust fetcher binary (Windows x86_64)
+        working-directory: fetcher
+        run: cargo build --release
+
+      - name: Smoke test Windows sweat-fetcher.exe
+        shell: pwsh
+        run: |
+          $resp = '{"protocol":1,"op":"ping"}' | .\fetcher\target\release\sweat-fetcher.exe
+          Write-Host $resp
+          if ($LASTEXITCODE -ne 0 -or -not ($resp -match '"ok":true')) {
+            throw "sweat-fetcher.exe ping failed"
+          }
+
+      - name: Package Windows x86_64 fetcher archive
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $stage = "dist/sweat-fetcher-$tag-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path $stage, "release-assets" | Out-Null
+          Copy-Item "fetcher/target/release/sweat-fetcher.exe" "$stage/sweat-fetcher.exe"
+          Copy-Item "LICENSE", "README.md" "$stage/"
+          Compress-Archive -Path "$stage/*" -DestinationPath "release-assets/sweat-fetcher-$tag-windows-x86_64.zip" -Force
+          Copy-Item "fetcher/target/release/sweat-fetcher.exe" "release-assets/sweat-fetcher.exe"
+          Get-ChildItem release-assets
+
+      - name: Upload Windows fetcher artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x86_64
+          path: |
+            release-assets/sweat-fetcher-*-windows-x86_64.zip
+            release-assets/sweat-fetcher.exe
+
+  publish-cli-release:
+    name: Publish CLI Release
+    runs-on: ubuntu-latest
+    needs: [build-linux, build-windows-fetcher]
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum sweat-*.tar.gz sweat-fetcher-*.zip sweat-fetcher.exe > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload combined release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle-all
+          path: release-assets/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: Sweat ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            release-assets/*.tar.gz
+            release-assets/*.zip
+            release-assets/sweat-fetcher.exe
+            release-assets/SHA256SUMS.txt
+
+  desktop-release:
+    name: Build Desktop App (${{ matrix.label }})
+    needs: [publish-cli-release]
+    continue-on-error: true
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            os: ubuntu-latest
+            bundles: appimage,deb
+          - label: windows-x86_64
+            os: windows-latest
+            bundles: nsis,msi
+          - label: macos-arm64
+            os: macos-latest
+            bundles: dmg
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check for src-tauri configuration
+        id: check
+        shell: bash
+        run: |
+          if [ -f src-tauri/tauri.conf.json ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Linux Tauri dependencies
+        if: steps.check.outputs.present == 'true' && runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - name: Setup Rust toolchain
+        if: steps.check.outputs.present == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts (src-tauri)
+        if: steps.check.outputs.present == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install Tauri CLI v2
+        if: steps.check.outputs.present == 'true'
+        run: cargo install tauri-cli --version "^2" --locked
+
+      - name: Build Tauri desktop bundles
+        if: steps.check.outputs.present == 'true'
+        working-directory: src-tauri
+        run: cargo tauri build --bundles ${{ matrix.bundles }}
+
+      - name: Upload desktop installers to GitHub Release
+        if: steps.check.outputs.present == 'true' && (startsWith(github.ref, 'refs/tags/v') || inputs.tag != '')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          files: |
+            src-tauri/target/release/bundle/appimage/*.AppImage
+            src-tauri/target/release/bundle/deb/*.deb
+            src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/bundle/msi/*.msi
+            src-tauri/target/release/bundle/dmg/*.dmg

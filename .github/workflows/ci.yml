@@ -68,6 +68,9 @@ jobs:
           echo "$BLOOD_DIR" >> "$GITHUB_PATH"
           "$BLOOD_BIN" --version
 
+      - name: Fetch Blood packages
+        run: blood pkg fetch
+
       - name: Blood type & capability check
         run: blood check
 
@@ -77,11 +80,17 @@ jobs:
       - name: Blood test suite
         run: blood test
 
-      - name: Build sweat CLI binary
-        run: blood build sweat.main -o ./sweat
+      - name: Build sweat CLI binaries
+        run: |
+          blood build sweat.main -o ./sweat
+          blood build sweat.hub.main -o ./sweat-hub
+          blood build sweat.harness.main -o ./sweat-harness
 
-      - name: Smoke test built sweat binary
-        run: ./sweat --version
+      - name: Smoke test built sweat binaries
+        run: |
+          ./sweat --version
+          ./sweat-hub --help
+          ./sweat-harness --help
 
   ui-check:
     name: Web UI & Registry Check

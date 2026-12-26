@@ -724,11 +724,13 @@ pub fn detect_agents(home: str, project_dir: str) -> Vec<DetectedAgent> needs { 
 }
 
 /// Imports skills and MCP servers from one existing agent target (project + global roots)
-/// into `~/.sweat/global.yaml` and replicates globally to detected agents.
+/// into `~/.sweat/global.yaml`. Unless `no_sync` is true, also replicates globally to
+/// detected agents.
 pub fn import_agent(
     home: str,
     project_dir: str,
     raw_target: str,
+    no_sync: bool = false,
 ) -> ImportResult needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
     let target = sweat.adapters.canonical_target(raw_target)
     if target.is_empty() {
@@ -803,7 +805,11 @@ pub fn import_agent(
     }
 
     write_global_manifest(home, manifest)?
-    let summaries = sync_global_from(home, project_dir, "")?
+    let summaries: Vec<sweat.types.SyncSummary> = if no_sync {
+        []
+    } else {
+        sync_global_from(home, project_dir, "")?
+    }
     let synced_targets: Vec<str> = []
     for s in summaries {
         synced_targets.push(s.target.clone())
