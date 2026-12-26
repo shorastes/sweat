@@ -558,7 +558,7 @@ test "cli contract json flags hub routing import detect sync global parsing and 
     assert p_detect.cmd == .Detect
 
     let p_harness = parse_cli(["harness"])?
-    assert p_harness.cmd == .Harness { command: "help" }
+    assert p_harness.cmd == .HarnessHelp
 
     let p_help = parse_cli(["--json", "--help"])?
     assert p_help.cmd == .Help
