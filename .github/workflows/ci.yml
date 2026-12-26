@@ -1,0 +1,111 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-fetcher:
+    name: Rust Fetcher
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: fetcher
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fetcher
+
+      - name: Run fetcher tests
+        run: cargo test
+
+      - name: Build release fetcher binary
+        run: cargo build --release
+
+  blood-cli:
+    name: Blood CLI
+    runs-on: ubuntu-latest
+    env:
+      BLOOD_VERSION: v0.0.23
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+
+      - name: Install Blood v0.0.23 (Linux x86_64)
+        run: |
+          set -euo pipefail
+          ARCHIVE="blood-${BLOOD_VERSION#v}-linux-x86_64.tar.gz"
+          URL="https://github.com/anomalyco/blood/releases/download/${BLOOD_VERSION}/${ARCHIVE}"
+          mkdir -p "$HOME/.blood"
+          curl -fsSL "$URL" -o "/tmp/${ARCHIVE}"
+          tar -xzf "/tmp/${ARCHIVE}" -C "$HOME/.blood"
+          BLOOD_BIN="$(find "$HOME/.blood" -maxdepth 3 -type f -name blood -perm -u+x | head -n 1)"
+          if [ -z "$BLOOD_BIN" ]; then
+            echo "Failed to locate extracted blood binary under $HOME/.blood" >&2
+            exit 1
+          fi
+          BLOOD_DIR="$(dirname "$BLOOD_BIN")"
+          echo "$BLOOD_DIR" >> "$GITHUB_PATH"
+          "$BLOOD_BIN" --version
+
+      - name: Blood type & capability check
+        run: blood check
+
+      - name: Blood lint
+        run: blood lint
+
+      - name: Blood test suite
+        run: blood test
+
+      - name: Build sweat CLI binary
+        run: blood build sweat.main -o ./sweat
+
+      - name: Smoke test built sweat binary
+        run: ./sweat --version
+
+  ui-check:
+    name: Web UI & Registry Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check ui/app.js JavaScript syntax
+        run: node --check ui/app.js
+
+      - name: Validate examples/registry.json syntax
+        run: |
+          node -e '
+            const fs = require("fs");
+            const data = JSON.parse(fs.readFileSync("examples/registry.json", "utf8"));
+            if (!data || typeof data !== "object" || !Array.isArray(data.items)) {
+              console.error("examples/registry.json must be a JSON object with an items array");
+              process.exit(1);
+            }
+            console.log(`Validated examples/registry.json (${data.items.length} items)`);
+          '

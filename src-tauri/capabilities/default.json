@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Minimal default desktop capabilities for the Sweat Hub main window",
+  "windows": ["main"],
+  "permissions": [
+    "core:default"
+  ]
+}
