@@ -941,3 +941,40 @@ test "sync_target supports all 12 providers and guards traversal ids" {
         assert copilot_rejected
     }
 }
+
+test "opencode sync targets .config/opencode in global roots and merges jsonc cleanly" {
+    assert path_parent("C:\\Users\\mateu\\.sweat\\global.yaml") == "C:/Users/mateu/.sweat"
+    assert path_parent("C:\\opencode.json") == "C:/"
+
+    provide { std.sys.MemFs } {
+        let pkgs = "/home/user/.sweat/packages"
+        let user_home = "/home/user"
+        seed_packages(pkgs)?
+        std.sys.Fs.make_dir_all("$user_home/.config/opencode")?
+        std.sys.write_text(
+            "$user_home/.config/opencode/opencode.json",
+            "// existing comment\n{\n  \"theme\": \"dark\",\n  \"mcp\": {},\n}\n",
+        )?
+
+        let summary = sync_opencode(sample_manifest(), pkgs, user_home)?
+        assert summary.target == "opencode"
+        assert summary.instructions_synced == 1u64
+        assert summary.skills_synced == 1u64
+        assert summary.plugins_synced == 1u64
+        assert summary.mcp_servers_synced == 3u64
+        assert summary.files_written.contains(".config/opencode/AGENTS.md")
+        assert summary.files_written.contains(".config/opencode/skills/blood/SKILL.md")
+        assert summary.files_written.contains(".config/opencode/plugins/git-guard/hook.sh")
+        assert summary.files_written.contains(".config/opencode/opencode.json")
+
+        assert std.sys.Fs.exists("$user_home/.config/opencode/AGENTS.md")?
+        assert std.sys.Fs.exists("$user_home/.config/opencode/skills/blood/SKILL.md")?
+        assert !std.sys.Fs.exists("$user_home/opencode.json")?
+
+        let cfg = std.sys.Fs.read_text("$user_home/.config/opencode/opencode.json")?
+        let cfg_bytes = std.bytes.of_str(cfg)
+        let root = std.json.Cursor.new(cfg_bytes.view_of())
+        assert root.field("theme")?.as_str()? == "dark"
+        assert root.field("mcp")?.opt_field("filesystem")?.is_some()
+    }
+}

@@ -214,6 +214,15 @@ fn clean_path_for_cli(path: PathBuf) -> PathBuf {
     path
 }
 
+/// Converts a filesystem path into a CLI argument string with forward slashes (`/`)
+/// and any Windows verbatim prefix (`\\?\`) stripped so Blood's `std.path` handles
+/// it uniformly on native Windows and POSIX hosts.
+fn path_to_forward_slash_arg(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = strip_verbatim_prefix_str(&raw);
+    stripped.replace('\\', "/")
+}
+
 /// Converts a Windows path such as `C:\Users\me\Sweat\sweat` to `/mnt/c/Users/me/Sweat/sweat`.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn windows_path_to_wsl(path: &Path) -> Option<String> {
@@ -606,11 +615,11 @@ fn spawn_native_sidecar(
         "--no-open",
     ]);
     if let Some(dir) = cfg.ui_dir.as_deref() {
-        cmd.arg("--ui-dir").arg(dir);
+        cmd.arg("--ui-dir").arg(path_to_forward_slash_arg(dir));
     }
     if let Some(home) = cfg.home_dir.as_deref() {
         let _ = fs::create_dir_all(home);
-        cmd.arg("--home").arg(home);
+        cmd.arg("--home").arg(path_to_forward_slash_arg(home));
         if home.is_dir() {
             cmd.current_dir(home);
         }
@@ -621,10 +630,11 @@ fn spawn_native_sidecar(
                 let _ = fs::create_dir_all(parent);
             }
         }
-        cmd.arg("--manifest").arg(manifest);
+        cmd.arg("--manifest")
+            .arg(path_to_forward_slash_arg(manifest));
     }
     if let Some(fetcher) = cfg.fetcher.as_deref() {
-        cmd.arg("--fetcher").arg(fetcher);
+        cmd.arg("--fetcher").arg(path_to_forward_slash_arg(fetcher));
     }
 
     cmd.stdin(Stdio::null());
@@ -935,6 +945,28 @@ mod tests {
         assert_eq!(
             strip_verbatim_prefix_str(r"C:\Users\mateu\.sweat"),
             r"C:\Users\mateu\.sweat"
+        );
+    }
+
+    #[test]
+    fn normalizes_cli_path_args_to_forward_slashes() {
+        assert_eq!(
+            path_to_forward_slash_arg(Path::new(r"C:\Users\mateu\.sweat")),
+            "C:/Users/mateu/.sweat"
+        );
+        assert_eq!(
+            path_to_forward_slash_arg(Path::new(r"C:\Users\mateu\.sweat\global.yaml")),
+            "C:/Users/mateu/.sweat/global.yaml"
+        );
+        assert_eq!(
+            path_to_forward_slash_arg(Path::new(
+                r"\\?\C:\Program Files\Sweat Hub\binaries\sweat-fetcher.exe"
+            )),
+            "C:/Program Files/Sweat Hub/binaries/sweat-fetcher.exe"
+        );
+        assert_eq!(
+            path_to_forward_slash_arg(Path::new("/home/alice/.sweat/global.yaml")),
+            "/home/alice/.sweat/global.yaml"
         );
     }
 

@@ -1156,3 +1156,108 @@ test "ui api detect reflects .config/opencode jsonc global paths and ignores bar
         }
     }
 }
+
+test "ui first-launch auto-initializes missing global manifest and syncs to global root" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-ui-first-launch-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let user_home = std.path.join(root, "user")
+        let sweat_home = std.path.join(user_home, ".sweat")
+        let global_manifest = std.path.join(sweat_home, "global.yaml")
+        let ui_dir = std.path.join(root, "ui")
+        std.sys.Fs.make_dir_all(ui_dir)?
+        std.sys.write_text(std.path.join(ui_dir, "index.html"), "<html></html>")?
+
+        // Seed realistic global OpenCode layout under user_home/.config/opencode/
+        let oc_dir = std.path.join(user_home, ".config/opencode")
+        std.sys.Fs.make_dir_all(std.path.join(oc_dir, "skills/win-skill"))?
+        std.sys.write_text(std.path.join(oc_dir, "skills/win-skill/SKILL.md"), "# Win Skill\n")?
+        std.sys.write_text(
+            std.path.join(oc_dir, "opencode.jsonc"),
+            "// JSONC config\n{\"mcp\":{\"docs\":{\"type\":\"remote\",\"url\":\"https://docs.example.com/mcp\",},},}\n",
+        )?
+
+        // Confirm neither .sweat nor global.yaml exists before first launch (no `sweat init` run).
+        assert !std.sys.Fs.exists(sweat_home)?
+        assert !std.sys.Fs.exists(global_manifest)?
+
+        let cfg = UiConfig {
+            opts: sweat.core.GlobalOpts {
+                manifest_path: global_manifest.clone(),
+                home_dir: sweat_home.clone(),
+                fetcher_path: "",
+            },
+            ui_dir,
+        }
+
+        provide { SweatUiApp(cfg) } {
+            // 1. First-launch GET /api/status auto-initializes home + manifest and reports manifest_exists: true
+            let r_status = http.call(.Get, "/api/status")
+            assert r_status.status == 200u16
+            let st = std.json.decode<StatusResp>(response_body_text(r_status)?)?
+            assert st.ok
+            assert st.data.manifest_exists
+            assert st.data.version == "0.1.2"
+            assert st.data.project_dir == user_home
+            assert std.sys.Fs.exists(global_manifest)?
+            assert std.sys.Fs.exists(std.path.join(sweat_home, "index.db"))?
+
+            // 2. First-launch POST /api/sync {"target":"opencode"} succeeds with HTTP 200 without `sweat init`
+            let r_sync0 = http.call(
+                .Post,
+                "/api/sync",
+                "Content-Type: application/json",
+                "{\"target\":\"opencode\"}",
+            )
+            assert r_sync0.status == 200u16
+            let sync0 = std.json.decode<SyncResp>(response_body_text(r_sync0)?)?
+            assert sync0.ok
+            assert sync0.data.target == "opencode"
+
+            // 3. POST /api/import imports OpenCode into global.yaml, immediately visible in GET /api/items
+            let r_imp = http.call(
+                .Post,
+                "/api/import",
+                "Content-Type: application/json",
+                "{\"target\":\"opencode\"}",
+            )
+            assert r_imp.status == 200u16
+            let imp = std.json.decode<ImportApiResp>(response_body_text(r_imp)?)?
+            assert imp.ok
+            assert imp.data.skills_imported == 1u64
+            assert imp.data.mcps_imported == 1u64
+
+            let r_items = http.call(.Get, "/api/items")
+            assert r_items.status == 200u16
+            let items = std.json.decode<ItemsResp>(response_body_text(r_items)?)?
+            assert items.ok
+            assert items.data.items.len() == 2u64
+
+            // 4. POST /api/sync in global mode writes to global_sync_root (user_home), NOT into .sweat/
+            let r_sync_oc = http.call(
+                .Post,
+                "/api/sync",
+                "Content-Type: application/json",
+                "{\"target\":\"opencode\"}",
+            )
+            assert r_sync_oc.status == 200u16
+            assert std.sys.Fs.exists(std.path.join(user_home, ".config/opencode/skills/win-skill/SKILL.md"))?
+            assert std.sys.Fs.exists(std.path.join(user_home, ".config/opencode/opencode.json"))?
+            assert !std.sys.Fs.exists(std.path.join(sweat_home, "opencode.json"))?
+            assert !std.sys.Fs.exists(std.path.join(sweat_home, ".opencode/skills/win-skill/SKILL.md"))?
+
+            let r_sync_codex = http.call(
+                .Post,
+                "/api/sync",
+                "Content-Type: application/json",
+                "{\"target\":\"codex\"}",
+            )
+            assert r_sync_codex.status == 200u16
+            assert std.sys.Fs.exists(std.path.join(user_home, ".agents/skills/win-skill/SKILL.md"))?
+            assert std.sys.Fs.exists(std.path.join(user_home, ".codex/config.toml"))?
+            assert !std.sys.Fs.exists(std.path.join(sweat_home, ".codex/config.toml"))?
+        }
+    }
+}

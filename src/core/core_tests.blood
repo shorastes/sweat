@@ -1186,3 +1186,50 @@ test "copilot is not falsely detected on bare .github workflows directory" {
         assert detected_now
     }
 }
+
+test "windows backslash path normalization for global_sync_root project_dir_for_manifest and parse_cli" {
+    assert SWEAT_VERSION == "0.1.2"
+    assert normalize_slashes("C:\\Users\\mateu\\.sweat") == "C:/Users/mateu/.sweat"
+    assert normalize_slashes("\\\\?\\C:\\Program Files\\Sweat Hub\\binaries\\sweat.exe") == "C:/Program Files/Sweat Hub/binaries/sweat.exe"
+    assert normalize_slashes("\\\\?\\UNC\\server\\share\\sweat") == "//server/share/sweat"
+
+    assert global_sync_root("C:\\Users\\mateu\\.sweat") == "C:/Users/mateu"
+    assert global_sync_root("C:\\Users\\mateu\\.sweat\\") == "C:/Users/mateu"
+    assert global_sync_root("C:/Users/mateu/.sweat") == "C:/Users/mateu"
+    assert global_sync_root("C:\\.sweat") == "C:/"
+    assert global_sync_root("C:\\") == "C:/"
+    assert global_sync_root("C:/") == "C:/"
+    assert global_sync_root("/home/alice/.sweat") == "/home/alice"
+
+    assert project_dir_for_manifest("C:\\Users\\mateu\\.sweat\\global.yaml") == "C:/Users/mateu/.sweat"
+    assert project_dir_for_manifest("C:\\sweat.yaml") == "C:/"
+    assert project_dir_for_manifest("sweat.yaml") == "."
+
+    assert is_global_manifest("C:\\Users\\mateu\\.sweat\\global.yaml", "C:\\Users\\mateu\\.sweat")
+    assert is_global_manifest("c:/users/mateu/.sweat/global.yaml", "C:/Users/mateu/.sweat/")
+    assert !is_global_manifest("C:\\Work\\proj\\sweat.yaml", "C:\\Users\\mateu\\.sweat")
+
+    assert sync_dir_for_manifest("C:\\Users\\mateu\\.sweat\\global.yaml", "C:\\Users\\mateu\\.sweat") == "C:/Users/mateu"
+    assert sync_dir_for_manifest("C:\\Work\\proj\\sweat.yaml", "C:\\Users\\mateu\\.sweat") == "C:/Work/proj"
+
+    let parsed = parse_cli([
+        "--home",
+        "C:\\Users\\mateu\\.sweat",
+        "--manifest",
+        "C:\\Users\\mateu\\.sweat\\global.yaml",
+        "--fetcher",
+        "C:\\Program Files\\Sweat Hub\\binaries\\sweat-fetcher.exe",
+        "ui",
+        "--ui-dir",
+        "C:\\Program Files\\Sweat Hub\\ui",
+    ])?
+    assert parsed.opts.home_dir == "C:/Users/mateu/.sweat"
+    assert parsed.opts.manifest_path == "C:/Users/mateu/.sweat/global.yaml"
+    assert parsed.opts.fetcher_path == "C:/Program Files/Sweat Hub/binaries/sweat-fetcher.exe"
+    assert parsed.cmd == .Ui {
+        port: 3333u16,
+        host: "127.0.0.1",
+        ui_dir: "C:/Program Files/Sweat Hub/ui",
+        no_open: false,
+    }
+}

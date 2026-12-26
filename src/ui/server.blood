@@ -509,7 +509,7 @@ priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
 
 /// Resolves the static UI directory: explicit `--ui-dir`, else `./ui`, else `<exe_dir>/ui`.
 pub fn resolve_ui_dir(explicit: str) -> str needs { std.sys.Fs, std.sys.Env } {
-    let trimmed = explicit.trim()
+    let trimmed = sweat.core.normalize_slashes(explicit.trim())
     if !trimmed.is_empty() {
         return trimmed
     }
@@ -519,7 +519,8 @@ pub fn resolve_ui_dir(explicit: str) -> str needs { std.sys.Fs, std.sys.Env } {
     if std.os.argv0_bytes() is .Some(argv0_bytes) {
         let argv0_opt: Option<str> = try { .Some(std.text.from_utf8_slice(argv0_bytes.view_of())?) } catch { std.Malformed { .. } => .None }
         if argv0_opt is .Some(exe_path) {
-            let parent_opt: Option<str> = try { .Some(std.path.parent(exe_path)?) } catch { NotFound { .. } => .None }
+            let norm_exe = sweat.core.normalize_slashes(exe_path)
+            let parent_opt: Option<str> = try { .Some(std.path.parent(norm_exe)?) } catch { NotFound { .. } => .None }
             if parent_opt is .Some(exe_dir) {
                 if !exe_dir.is_empty() {
                     let cand = std.path.join(exe_dir, "ui")
@@ -531,6 +532,47 @@ pub fn resolve_ui_dir(explicit: str) -> str needs { std.sys.Fs, std.sys.Env } {
         }
     }
     "ui"
+}
+
+/// Ensures Sweat's home directory layout (`packages/`, `cache/`, `index.db`) and
+/// active manifest file exist on disk so first-launch Web UI and Desktop App actions
+/// (status, sync, toggle, add, import) succeed immediately without running `sweat init`.
+pub fn ensure_ui_initialized(
+    opts: sweat.core.GlobalOpts,
+) -> sweat.core.GlobalOpts needs { std.sys.Fs, std.sys.Env } fails { sweat.core.CoreError } {
+    let norm_opts = sweat.core.GlobalOpts {
+        manifest_path: sweat.core.normalize_slashes(opts.manifest_path.trim()),
+        home_dir: sweat.core.normalize_slashes(opts.home_dir.trim()),
+        fetcher_path: sweat.core.normalize_slashes(opts.fetcher_path.trim()),
+        json: opts.json,
+        yes: opts.yes,
+        no_tty: opts.no_tty,
+    }
+    if norm_opts.manifest_path.is_empty() {
+        norm_opts.manifest_path = "sweat.yaml"
+    }
+    let home_dir = sweat.core.resolve_home_dir(norm_opts)?
+    norm_opts.home_dir = home_dir.clone()
+    let _ = sweat.core.ensure_home_layout(home_dir)?
+    if !sweat.core.fs_exists(norm_opts.manifest_path) {
+        sweat.core.write_manifest_file(norm_opts.manifest_path, sweat.core.default_manifest())?
+    }
+    norm_opts
+}
+
+priv fn prepare_api_cfg(cfg: UiConfig) -> UiConfig needs { std.sys.Fs, std.sys.Env } {
+    let ready_opts = (try ensure_ui_initialized(cfg.opts)).ok() ?? sweat.core.GlobalOpts {
+        manifest_path: sweat.core.normalize_slashes(cfg.opts.manifest_path.trim()),
+        home_dir: sweat.core.normalize_slashes(cfg.opts.home_dir.trim()),
+        fetcher_path: sweat.core.normalize_slashes(cfg.opts.fetcher_path.trim()),
+        json: cfg.opts.json,
+        yes: cfg.opts.yes,
+        no_tty: cfg.opts.no_tty,
+    }
+    UiConfig {
+        opts: ready_opts,
+        ui_dir: sweat.core.normalize_slashes(cfg.ui_dir),
+    }
 }
 
 priv fn hex_digit_val(b: u8) -> Option<u8> {
@@ -763,7 +805,7 @@ priv fn resolve_item_local_dir(
 priv fn handle_status(cfg: UiConfig) -> http.Response needs { std.sys.Fs, std.sys.Env } {
     let manifest_exists = sweat.core.fs_exists(cfg.opts.manifest_path)
     let home_dir = (try sweat.core.resolve_home_dir(cfg.opts)).ok() ?? ""
-    let project_dir = sweat.core.project_dir_for_manifest(cfg.opts.manifest_path)
+    let project_dir = sweat.core.sync_dir_for_manifest(cfg.opts.manifest_path, home_dir)
     let fetcher_ready = (try sweat.core.resolve_fetcher_path(cfg.opts.fetcher_path)) is .Ok(_)
 
     let registry_url = sweat.core.DEFAULT_REGISTRY_URL
@@ -1986,36 +2028,39 @@ pub fn handle_request(
     if req.match_status != 200u16 || req.route_id == http.NO_ROUTE {
         return handle_unmatched(req)
     }
+    if req.route_id == ROUTE_INDEX {
+        return serve_static_asset(cfg.ui_dir, "index.html")
+    }
+    if req.route_id == ROUTE_STATIC {
+        let rel = req.param(0u64) ?? ""
+        return serve_static_asset(cfg.ui_dir, rel)
+    }
+    let ready_cfg = prepare_api_cfg(cfg)
     match req.route_id {
-        ROUTE_INDEX => serve_static_asset(cfg.ui_dir, "index.html"),
-        ROUTE_API_STATUS => handle_status(cfg),
-        ROUTE_API_ITEMS => handle_items(cfg),
-        ROUTE_API_ITEM_CONTENT => handle_item_content(cfg, req),
-        ROUTE_API_TOGGLE => handle_toggle(cfg, req),
-        ROUTE_API_SEARCH => handle_search(cfg, req),
-        ROUTE_API_ADD => handle_add(cfg, req),
-        ROUTE_API_SYNC => handle_sync(cfg, req),
-        ROUTE_API_SYNC_GLOBAL => handle_sync_global(cfg, req),
-        ROUTE_API_UPDATE => handle_update(cfg, req),
-        ROUTE_API_DETECT => handle_detect(cfg),
-        ROUTE_API_IMPORT => handle_import(cfg, req),
-        ROUTE_API_HARNESS_RUNS => handle_harness_runs(cfg, req),
-        ROUTE_API_HARNESS_ROUTERS => handle_harness_routers(cfg),
-        ROUTE_API_HARNESS_PROBE => handle_harness_probe(cfg, req),
-        ROUTE_API_HARNESS_RUN => handle_harness_run(cfg, req),
-        ROUTE_API_HARNESS_PROFILES => handle_harness_profiles(cfg),
-        ROUTE_API_HARNESS_FORGE => handle_harness_forge(cfg, req),
-        ROUTE_API_HARNESS_PUBLISH_BUNDLE => handle_harness_publish_bundle(cfg, req),
-        ROUTE_API_HARNESS_ROLLBACK => handle_harness_rollback(cfg, req),
-        ROUTE_API_IMAGES_GENERATE => handle_images_generate(cfg, req),
-        ROUTE_API_IMAGES_VIEW => handle_images_view(cfg, req),
-        ROUTE_V1_MODELS => sweat.harness.handle_proxy_models(cfg.opts),
-        ROUTE_V1_CHAT_COMPLETIONS => sweat.harness.handle_proxy_chat_completions(cfg.opts, req),
-        ROUTE_V1_MESSAGES => sweat.harness.handle_proxy_messages(cfg.opts, req),
-        ROUTE_STATIC => {
-            let rel = req.param(0u64) ?? ""
-            serve_static_asset(cfg.ui_dir, rel)
-        },
+        ROUTE_API_STATUS => handle_status(ready_cfg),
+        ROUTE_API_ITEMS => handle_items(ready_cfg),
+        ROUTE_API_ITEM_CONTENT => handle_item_content(ready_cfg, req),
+        ROUTE_API_TOGGLE => handle_toggle(ready_cfg, req),
+        ROUTE_API_SEARCH => handle_search(ready_cfg, req),
+        ROUTE_API_ADD => handle_add(ready_cfg, req),
+        ROUTE_API_SYNC => handle_sync(ready_cfg, req),
+        ROUTE_API_SYNC_GLOBAL => handle_sync_global(ready_cfg, req),
+        ROUTE_API_UPDATE => handle_update(ready_cfg, req),
+        ROUTE_API_DETECT => handle_detect(ready_cfg),
+        ROUTE_API_IMPORT => handle_import(ready_cfg, req),
+        ROUTE_API_HARNESS_RUNS => handle_harness_runs(ready_cfg, req),
+        ROUTE_API_HARNESS_ROUTERS => handle_harness_routers(ready_cfg),
+        ROUTE_API_HARNESS_PROBE => handle_harness_probe(ready_cfg, req),
+        ROUTE_API_HARNESS_RUN => handle_harness_run(ready_cfg, req),
+        ROUTE_API_HARNESS_PROFILES => handle_harness_profiles(ready_cfg),
+        ROUTE_API_HARNESS_FORGE => handle_harness_forge(ready_cfg, req),
+        ROUTE_API_HARNESS_PUBLISH_BUNDLE => handle_harness_publish_bundle(ready_cfg, req),
+        ROUTE_API_HARNESS_ROLLBACK => handle_harness_rollback(ready_cfg, req),
+        ROUTE_API_IMAGES_GENERATE => handle_images_generate(ready_cfg, req),
+        ROUTE_API_IMAGES_VIEW => handle_images_view(ready_cfg, req),
+        ROUTE_V1_MODELS => sweat.harness.handle_proxy_models(ready_cfg.opts),
+        ROUTE_V1_CHAT_COMPLETIONS => sweat.harness.handle_proxy_chat_completions(ready_cfg.opts, req),
+        ROUTE_V1_MESSAGES => sweat.harness.handle_proxy_messages(ready_cfg.opts, req),
         _ => handle_unmatched(req),
     }
 }
@@ -2124,10 +2169,11 @@ pub fn serve_ui(
     server_opts: UiServerOpts,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals } fails { sweat.core.CoreError } {
     let bind_addr = parse_bind_host(server_opts.host)?
+    let ready_opts = ensure_ui_initialized(opts)?
     let resolved_ui_dir = resolve_ui_dir(server_opts.ui_dir)
 
     let cfg = UiConfig {
-        opts: opts.clone(),
+        opts: ready_opts.clone(),
         ui_dir: resolved_ui_dir.clone(),
     }
 
@@ -2147,14 +2193,14 @@ pub fn serve_ui(
     }
     defer { signals.close() ?? () }
 
-    let startup_text = if opts.json {
+    let startup_text = if ready_opts.json {
         let output = std.bytes.Bytes.new()
         output.push_str("{\"ok\":true,\"command\":\"ui\",\"data\":{\"host\":")
         std.json.push_str(mut output, server_opts.host)
         output.push_str(",\"port\":")
         output.push_u64(server_opts.port.to_u64())
         output.push_str(",\"manifest_path\":")
-        std.json.push_str(mut output, opts.manifest_path)
+        std.json.push_str(mut output, ready_opts.manifest_path)
         output.push_str(",\"ui_dir\":")
         std.json.push_str(mut output, resolved_ui_dir)
         output.push_str("}}\n")
@@ -2164,7 +2210,7 @@ pub fn serve_ui(
             }
         }
     } else {
-        format_startup_banner(server_opts.host, server_opts.port, opts.manifest_path, resolved_ui_dir)
+        format_startup_banner(server_opts.host, server_opts.port, ready_opts.manifest_path, resolved_ui_dir)
     }
     std.sys.Stdio.write_out(std.bytes.of_str(startup_text).view_of()) catch {
         std.sys.IoError { .. } => {
@@ -2172,7 +2218,7 @@ pub fn serve_ui(
         }
     }
 
-    if should_auto_open_browser(opts, server_opts) {
+    if should_auto_open_browser(ready_opts, server_opts) {
         try_open_browser(browser_open_url(server_opts.port))
     }
 

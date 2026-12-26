@@ -5,18 +5,29 @@ namespace sweat.adapters
 /// - `.opencode/skills/<id>/SKILL.md` (and companion files)
 /// - `.opencode/plugins/<id>/...` (installed enabled plugins)
 /// - `opencode.json` (`mcp` section, preserving existing top-level keys)
+///
+/// When `project_dir` is a global home directory containing `.config/opencode/` (and no
+/// project-root `opencode.json`/`opencode.jsonc`), syncs directly into `.config/opencode/`.
 pub fn sync_opencode(
     manifest: sweat.types.Manifest,
     packages_dir: str,
     project_dir: str,
 ) -> sweat.types.SyncSummary needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let files_written: Vec<str> = []
+    let use_xdg = is_dir(path_join(project_dir, ".config/opencode"))?
+        && !is_file(path_join(project_dir, "opencode.json"))?
+        && !is_file(path_join(project_dir, "opencode.jsonc"))?
+
+    let instr_rel = if use_xdg { ".config/opencode/AGENTS.md" } else { "AGENTS.md" }
+    let skills_rel = if use_xdg { ".config/opencode/skills" } else { ".opencode/skills" }
+    let plugins_rel = if use_xdg { ".config/opencode/plugins" } else { ".opencode/plugins" }
+    let mcp_rel = if use_xdg { ".config/opencode/opencode.json" } else { "opencode.json" }
 
     let instructions_synced = sync_instructions_file(
         manifest,
         packages_dir,
         project_dir,
-        InstructionTarget { target: "opencode", filename: "AGENTS.md" },
+        InstructionTarget { target: "opencode", filename: instr_rel },
         mut files_written,
     )?
 
@@ -24,7 +35,7 @@ pub fn sync_opencode(
         manifest,
         packages_dir,
         project_dir,
-        ".opencode/skills",
+        skills_rel,
         mut files_written,
     )?
 
@@ -32,11 +43,11 @@ pub fn sync_opencode(
         manifest,
         packages_dir,
         project_dir,
-        ".opencode/plugins",
+        plugins_rel,
         mut files_written,
     )?
 
-    let mcp_servers_synced = sync_opencode_mcp(manifest, project_dir, mut files_written)?
+    let mcp_servers_synced = sync_opencode_mcp(manifest, project_dir, mcp_rel, mut files_written)?
 
     sweat.types.SyncSummary {
         target: "opencode",
@@ -51,6 +62,7 @@ pub fn sync_opencode(
 priv fn sync_opencode_mcp(
     manifest: sweat.types.Manifest,
     project_dir: str,
+    rel_path: str,
     mut files_written: Vec<str>,
 ) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let mcp_buf = std.bytes.Bytes.new()
@@ -92,7 +104,6 @@ priv fn sync_opencode_mcp(
     }
     mcp_buf.push_str("}")
 
-    let rel_path = "opencode.json"
     let cfg_path = path_join(project_dir, rel_path)
     let exists = std.sys.Fs.exists(cfg_path)?
     if count == 0u64 && !exists {
@@ -111,8 +122,8 @@ priv fn sync_opencode_mcp(
         mcp_json,
     )?
 
-    ensure_dir(project_dir)?
+    ensure_parent_dir(cfg_path)?
     std.sys.write_text(cfg_path, merged)?
-    files_written.push(move rel_path)
+    files_written.push(rel_path.clone())
     count
 }

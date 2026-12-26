@@ -31,7 +31,24 @@ priv struct JsonField {
 
 /// Returns the Sweat Global manifest path (`<home>/global.yaml`).
 pub fn global_manifest_path(home: str) -> str {
-    std.path.join(home, "global.yaml")
+    std.path.join(normalize_slashes(home.trim()), "global.yaml")
+}
+
+/// Returns true when `manifest_path` refers to `<home>/global.yaml` (global Desktop App mode).
+pub fn is_global_manifest(manifest_path: str, home: str) -> bool {
+    let norm_m = normalize_slashes(manifest_path.trim())
+    let norm_h = trim_trailing_slash(normalize_slashes(home.trim()))
+    if norm_m.is_empty() || norm_h.is_empty() {
+        return false
+    }
+    let expected = global_manifest_path(norm_h)
+    if norm_m == expected {
+        return true
+    }
+    norm_m.len() >= 2u64
+        && is_ascii_alpha(norm_m.byte(0u64))
+        && norm_m.byte(1u64) == 58u8
+        && to_ascii_lower(norm_m) == to_ascii_lower(expected)
 }
 
 /// Reads `~/.sweat/global.yaml`, returning an empty default manifest when absent.
@@ -48,13 +65,36 @@ pub fn write_global_manifest(home: str, m: sweat.types.Manifest) needs { std.sys
     write_manifest_file(global_manifest_path(home), m)?
 }
 
+priv fn is_windows_drive_root(s: str) -> bool {
+    s.len() == 3u64 && is_ascii_alpha(s.byte(0u64)) && s.byte(1u64) == 58u8 && s.byte(2u64) == 47u8
+}
+
+priv fn is_windows_drive_bare(s: str) -> bool {
+    s.len() == 2u64 && is_ascii_alpha(s.byte(0u64)) && s.byte(1u64) == 58u8
+}
+
 /// Returns the machine-level root where global agent configs live.
 /// For the default `~/.sweat` home this is the user's home directory.
 pub fn global_sync_root(home: str) -> str {
-    let parent_opt: Option<str> = try { .Some(std.path.parent(home)?) } catch { NotFound { .. } => .None }
+    let norm = trim_trailing_slash(normalize_slashes(home.trim()))
+    if norm.is_empty() || norm == "/" || is_windows_drive_root(norm) {
+        return norm
+    }
+    if is_windows_drive_bare(norm) {
+        return "$norm/"
+    }
+    let parent_opt: Option<str> = try { .Some(std.path.parent(norm)?) } catch { NotFound { .. } => .None }
     match parent_opt {
-        .Some(p) => if p.is_empty() { home.clone() } else { p },
-        .None => home.clone(),
+        .Some(p) => {
+            if p.is_empty() {
+                norm
+            } else if is_windows_drive_bare(p) {
+                "$p/"
+            } else {
+                p
+            }
+        },
+        .None => norm,
     }
 }
 
@@ -72,7 +112,7 @@ priv fn ascii_lower_byte(b: u8) -> u8 {
 
 priv fn trim_trailing_slash(raw: str) -> str {
     let cur = raw.clone()
-    while cur.len() > 1u64 && cur.ends_with("/") {
+    while cur.len() > 1u64 && cur.ends_with("/") && !is_windows_drive_root(cur) {
         cur = cur[0u64..(cur.len() - 1u64)].clone()
     }
     cur
@@ -225,12 +265,12 @@ pub fn windows_wsl_home_root() -> Option<str> needs { std.sys.Env, std.sys.Fs } 
 }
 
 priv fn is_temp_dir_root(path: str) -> bool needs { std.sys.Env } {
-    let clean = trim_trailing_slash(path.trim())
+    let clean = trim_trailing_slash(normalize_slashes(path.trim()))
     if clean == "/tmp" || clean.starts_with("/tmp/") || clean == "/var/tmp" || clean.starts_with("/var/tmp/") {
         return true
     }
     if std.sys.Env.var("TMPDIR") is .Some(td) {
-        let clean_td = trim_trailing_slash(td.trim())
+        let clean_td = trim_trailing_slash(normalize_slashes(td.trim()))
         if !clean_td.is_empty() && (clean == clean_td || clean.starts_with("$clean_td/")) {
             return true
         }
@@ -1015,9 +1055,11 @@ priv fn list_skill_dirs(root: str, rel_skills_dir: str) -> Vec<str> needs { std.
 /// Scans project + machine-global roots (including Windows user home under WSL2) for the
 /// 12 supported agent targets and reports detected skills and MCP servers for each.
 pub fn detect_agents(home: str, project_dir: str) -> Vec<DetectedAgent> needs { std.sys.Fs, std.sys.Env } {
-    let scan_roots: Vec<str> = [project_dir.clone()]
+    let norm_home = normalize_slashes(home.trim())
+    let norm_project = normalize_slashes(project_dir.trim())
+    let scan_roots: Vec<str> = [norm_project.clone()]
     let scan_labels: Vec<str> = ["project"]
-    for gr in global_scan_roots(home) {
+    for gr in global_scan_roots(norm_home) {
         scan_roots.push(gr.clone())
         scan_labels.push("global")
     }
@@ -1097,9 +1139,11 @@ pub fn import_agent(
             message: "unsupported import target '$raw_target' (expected one of: ${sweat.adapters.SUPPORTED_TARGETS_LIST})",
         }
     }
-    let _ = ensure_home_layout(home)?
-    let packages_dir = std.path.join(home, "packages")
-    let global_path = global_manifest_path(home)
+    let norm_home = normalize_slashes(home.trim())
+    let norm_project = normalize_slashes(project_dir.trim())
+    let _ = ensure_home_layout(norm_home)?
+    let packages_dir = std.path.join(norm_home, "packages")
+    let global_path = global_manifest_path(norm_home)
     let manifest = if path_exists(global_path) {
         read_manifest_file(global_path)?
     } else {
@@ -1112,10 +1156,10 @@ pub fn import_agent(
     let skipped: Vec<str> = []
 
     let scan_roots: Vec<str> = []
-    if !project_dir.is_empty() {
-        scan_roots.push(project_dir.clone())
+    if !norm_project.is_empty() {
+        scan_roots.push(norm_project.clone())
     }
-    for gr in global_scan_roots(home) {
+    for gr in global_scan_roots(norm_home) {
         if !vec_has_str(scan_roots, gr) {
             scan_roots.push(gr.clone())
         }
@@ -1174,11 +1218,11 @@ pub fn import_agent(
         }
     }
 
-    write_global_manifest(home, manifest)?
+    write_global_manifest(norm_home, manifest)?
     let summaries: Vec<sweat.types.SyncSummary> = if no_sync {
         []
     } else {
-        sync_global_from(home, project_dir, "")?
+        sync_global_from(norm_home, norm_project, "")?
     }
     let synced_targets: Vec<str> = []
     for s in summaries {
@@ -1220,10 +1264,12 @@ pub fn sync_global_from(
     project_dir: str,
     only_target: str,
 ) -> Vec<sweat.types.SyncSummary> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { CoreError } {
-    let db_path = ensure_home_layout(home)?
-    let packages_dir = std.path.join(home, "packages")
-    let manifest = read_global_manifest(home)?
-    let global_root = global_sync_root(home)
+    let norm_home = normalize_slashes(home.trim())
+    let norm_project = normalize_slashes(project_dir.trim())
+    let db_path = ensure_home_layout(norm_home)?
+    let packages_dir = std.path.join(norm_home, "packages")
+    let manifest = read_global_manifest(norm_home)?
+    let global_root = global_sync_root(norm_home)
 
     let targets: Vec<str> = []
     if !only_target.trim().is_empty() {
@@ -1235,7 +1281,7 @@ pub fn sync_global_from(
         }
         targets.push(t)
     } else {
-        let detected = detect_agents(home, project_dir)
+        let detected = detect_agents(norm_home, norm_project)
         for agent in detected {
             if agent.detected {
                 targets.push(agent.target.clone())

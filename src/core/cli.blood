@@ -1,6 +1,28 @@
 namespace sweat.core
 
-pub const SWEAT_VERSION: str = "0.1.0"
+pub const SWEAT_VERSION: str = "0.1.2"
+
+priv fn is_ascii_letter_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_bare_drive(s: str) -> bool {
+    s.len() == 2u64 && is_ascii_letter_byte(s.byte(0u64)) && s.byte(1u64) == 58u8
+}
+
+/// Normalizes Windows backslashes (`\`) to forward slashes (`/`) and strips Windows
+/// verbatim path prefixes (`\\?\`, `\\?\UNC\`) so Blood `std.path` helpers work
+/// identically on native Windows and POSIX hosts.
+pub fn normalize_slashes(p: str) -> str {
+    if p.starts_with("\\\\?\\UNC\\") {
+        let rest = p[8u64..p.len()].clone().replace("\\", "/")
+        return "//$rest"
+    }
+    if p.starts_with("\\\\?\\") {
+        return p[4u64..p.len()].clone().replace("\\", "/")
+    }
+    p.replace("\\", "/")
+}
 
 /// Global CLI options applicable to every Sweat subcommand.
 @derive(Eq, Show)
@@ -377,7 +399,7 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
             if i + 1 >= args.len() {
                 fail .InvalidArgs { message: "--manifest requires a file path" }
             }
-            manifest_path = args[i + 1].clone()
+            manifest_path = normalize_slashes(args[i + 1].clone())
             i += 2
             continue
         }
@@ -385,7 +407,7 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
             if i + 1 >= args.len() {
                 fail .InvalidArgs { message: "--home requires a directory path" }
             }
-            home_dir = args[i + 1].clone()
+            home_dir = normalize_slashes(args[i + 1].clone())
             i += 2
             continue
         }
@@ -393,7 +415,7 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
             if i + 1 >= args.len() {
                 fail .InvalidArgs { message: "--fetcher requires a binary path" }
             }
-            fetcher_path = args[i + 1].clone()
+            fetcher_path = normalize_slashes(args[i + 1].clone())
             i += 2
             continue
         }
@@ -434,7 +456,7 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
             if i + 1 >= args.len() {
                 fail .InvalidArgs { message: "--ui-dir requires a directory path" }
             }
-            ui_dir = args[i + 1].trim()
+            ui_dir = normalize_slashes(args[i + 1].trim())
             saw_ui_only_flag = true
             i += 2
             continue
@@ -1098,21 +1120,21 @@ priv fn emit_json_error(kind: str, message: str, code: u8) needs { std.sys.Stdio
 /// Resolves the Sweat home directory from CLI options or environment variables.
 pub fn resolve_home_dir(opts: GlobalOpts) -> str needs { std.sys.Env } fails { CoreError } {
     if !opts.home_dir.trim().is_empty() {
-        return opts.home_dir.trim()
+        return normalize_slashes(opts.home_dir.trim())
     }
     if std.sys.Env.var("SWEAT_HOME") is .Some(sh) {
         if !sh.trim().is_empty() {
-            return sh.trim()
+            return normalize_slashes(sh.trim())
         }
     }
     if std.sys.Env.var("HOME") is .Some(home) {
         if !home.trim().is_empty() {
-            return std.path.join(home.trim(), ".sweat")
+            return std.path.join(normalize_slashes(home.trim()), ".sweat")
         }
     }
     if std.sys.Env.var("USERPROFILE") is .Some(up) {
         if !up.trim().is_empty() {
-            return std.path.join(up.trim(), ".sweat")
+            return std.path.join(normalize_slashes(up.trim()), ".sweat")
         }
     }
     fail .Io { message: "unable to determine home directory (set HOME or pass --home <dir>)" }
@@ -1150,11 +1172,34 @@ pub fn now_rfc3339() -> str needs { std.sys.Clock } {
 
 /// Returns the project directory containing `manifest_path`.
 pub fn project_dir_for_manifest(manifest_path: str) -> str {
-    let parent_opt: Option<str> = try { .Some(std.path.parent(manifest_path)?) } catch { NotFound { .. } => .None }
+    let norm = normalize_slashes(manifest_path.trim())
+    if norm.is_empty() {
+        return "."
+    }
+    let parent_opt: Option<str> = try { .Some(std.path.parent(norm)?) } catch { NotFound { .. } => .None }
     match parent_opt {
-        .Some(p) => if p.is_empty() { "." } else { p },
+        .Some(p) => {
+            if p.is_empty() {
+                "."
+            } else if is_bare_drive(p) {
+                "$p/"
+            } else {
+                p
+            }
+        },
         .None => ".",
     }
+}
+
+/// Returns the destination directory for syncing `manifest_path`.
+/// In global mode (`manifest_path == global_manifest_path(home_dir)`), returns
+/// `global_sync_root(home_dir)` so targets sync into the user's home directory
+/// instead of inside `.sweat/`.
+pub fn sync_dir_for_manifest(manifest_path: str, home_dir: str) -> str {
+    if is_global_manifest(manifest_path, home_dir) {
+        return global_sync_root(home_dir)
+    }
+    project_dir_for_manifest(manifest_path)
 }
 
 /// Returns true if `path` exists on disk, swallowing I/O errors as false.
@@ -1649,9 +1694,9 @@ pub fn run_sync(
     let db_path = ensure_home_layout(home)?
     let packages_dir = std.path.join(home, "packages")
     let manifest = read_manifest_file(opts.manifest_path)?
-    let project_dir = project_dir_for_manifest(opts.manifest_path)
+    let sync_dir = sync_dir_for_manifest(opts.manifest_path, home)
 
-    let summary = sweat.adapters.sync_target(target, manifest, packages_dir, project_dir) catch {
+    let summary = sweat.adapters.sync_target(target, manifest, packages_dir, sync_dir) catch {
         std.sys.IoError { .. } => {
             fail .Io { message: "$target sync failed due to I/O error" }
         }
@@ -1660,7 +1705,7 @@ pub fn run_sync(
         }
     }
 
-    record_sync(db_path, project_dir, summary, now_rfc3339())?
+    record_sync(db_path, sync_dir, summary, now_rfc3339())?
     summary
 }
 
@@ -1679,13 +1724,14 @@ priv fn print_sync_summary(summary: sweat.types.SyncSummary, heading: str) needs
 }
 
 priv fn cmd_sync(opts: GlobalOpts, target: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { CoreError } {
-    let project_dir = project_dir_for_manifest(opts.manifest_path)
+    let home = resolve_home_dir(opts)?
+    let sync_dir = sync_dir_for_manifest(opts.manifest_path, home)
     let summary = run_sync(opts, target)?
     if opts.json {
         write_json_envelope("sync", std.json.encode(summary))?
         return
     }
-    print_sync_summary(summary, "Synced target '${summary.target}' into $project_dir:")?
+    print_sync_summary(summary, "Synced target '${summary.target}' into $sync_dir:")?
 }
 
 priv fn cmd_sync_global(opts: GlobalOpts, target: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { CoreError } {

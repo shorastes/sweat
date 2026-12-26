@@ -2,7 +2,7 @@ namespace sweat.mcp
 
 pub const MCP_PROTOCOL_VERSION: str = "2024-11-05"
 pub const GATEWAY_SERVER_NAME: str = "sweat-mcp-gateway"
-pub const GATEWAY_SERVER_VERSION: str = "0.1.0"
+pub const GATEWAY_SERVER_VERSION: str = "0.1.2"
 pub const DEFAULT_SERVE_PORT: u16 = 3334u16
 
 priv const DEFAULT_STDIO_TIMEOUT_NS: u64 = 15_000_000_000u64
@@ -1411,7 +1411,8 @@ priv fn make_default_image_filename(prompt: str) -> str needs { std.sys.Clock } 
 }
 
 priv fn ensure_parent_dir(full_path: str) needs { std.sys.Fs } fails { sweat.core.CoreError } {
-    let parent_opt: Option<str> = try { .Some(std.path.parent(full_path)?) } catch { NotFound { .. } => .None }
+    let norm = sweat.core.normalize_slashes(full_path)
+    let parent_opt: Option<str> = try { .Some(std.path.parent(norm)?) } catch { NotFound { .. } => .None }
     if parent_opt is .Some(parent) {
         if !parent.trim().is_empty() && parent.trim() != "." {
             std.sys.Fs.make_dir_all(parent) catch {

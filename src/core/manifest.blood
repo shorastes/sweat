@@ -1055,29 +1055,39 @@ priv fn emit_image_workers_section(
 
 /// Reads and parses a `sweat.yaml` file from disk.
 pub fn read_manifest_file(path: str) -> sweat.types.Manifest needs { std.sys.Fs } fails { CoreError } {
-    let exists = std.sys.Fs.exists(path) catch {
+    let norm_path = normalize_slashes(path)
+    let exists = std.sys.Fs.exists(norm_path) catch {
         std.sys.IoError { .. } => false
     }
     if !exists {
-        fail .NotFound { message: "manifest file '$path' does not exist (run 'sweat init' first)" }
+        fail .NotFound { message: "manifest file '$norm_path' does not exist (run 'sweat init' first)" }
     }
-    let text = std.sys.Fs.read_text(path) catch {
+    let text = std.sys.Fs.read_text(norm_path) catch {
         std.sys.IoError { .. } => {
-            fail .Io { message: "failed to read manifest '$path'" }
+            fail .Io { message: "failed to read manifest '$norm_path'" }
         }
         std.Malformed { .. } => {
-            fail .ManifestError { message: "manifest '$path' is not valid UTF-8" }
+            fail .ManifestError { message: "manifest '$norm_path' is not valid UTF-8" }
         }
     }
     parse_manifest(text)?
 }
 
-/// Writes a `sweat.types.Manifest` deterministically to disk.
+/// Writes a `sweat.types.Manifest` deterministically to disk, creating parent directories if needed.
 pub fn write_manifest_file(path: str, m: sweat.types.Manifest) needs { std.sys.Fs } fails { CoreError } {
+    let norm_path = normalize_slashes(path)
+    let parent = project_dir_for_manifest(norm_path)
+    if !parent.is_empty() && parent != "." {
+        std.sys.Fs.make_dir_all(parent) catch {
+            std.sys.IoError { .. } => {
+                fail .Io { message: "failed to create parent directory for manifest '$norm_path'" }
+            }
+        }
+    }
     let content = emit_manifest(m)
-    std.sys.write_text(path, content) catch {
+    std.sys.write_text(norm_path, content) catch {
         std.sys.IoError { .. } => {
-            fail .Io { message: "failed to write manifest '$path'" }
+            fail .Io { message: "failed to write manifest '$norm_path'" }
         }
     }
 }

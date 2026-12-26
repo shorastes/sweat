@@ -11,6 +11,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.1.2] - 2026-12-26
+
+Native Windows Desktop App bug-fix release resolving backslash path handling, zero-setup first launch, and global agent sync routing.
+
+### Fixed
+- **Native Windows Backslash Path Normalization (`src/core/cli.blood`, `src/core/global.blood`, `src/adapters/common.blood`, `src-tauri/src/lib.rs`)**: Added `normalize_slashes` (`\` -> `/`, stripping `\\?\` prefixes) across CLI option parsing (`--home`, `--manifest`, `--fetcher`, `--ui-dir`), `resolve_home_dir`, `global_sync_root`, `project_dir_for_manifest`, `path_parent`, and Tauri sidecar arguments so `sweat detect`, `sweat import`, and `sweat sync` accurately discover Windows agent directories (OpenCode, Codex, Antigravity, Gemini, etc.) when invoked with native backslash paths.
+- **Zero-Setup First Launch in `sweat ui` (`src/ui/server.blood`)**: `sweat ui` now auto-initializes `~/.sweat/` (`ensure_home_layout`) and creates the active manifest (`global.yaml` / `sweat.yaml`) on startup when missing, ensuring `GET /api/status` immediately reports `manifest_exists: true` and Sync, Toggle, Add, and Import work out of the box without running `sweat init`.
+- **Global Desktop App Sync Target & OpenCode `.config/opencode/` Sync (`src/core/cli.blood`, `src/adapters/opencode.blood`, `src/adapters/common.blood`)**: When the active manifest is `<home>/global.yaml`, syncing now targets the user's machine home directory (`global_sync_root(home)`) instead of `.sweat/`. OpenCode global sync detects `.config/opencode/` layouts directly and safely merges JSONC files with comments/trailing commas without breaking project-mode behavior.
+- **Version Synchronization**: Bumped `SWEAT_VERSION`, `GATEWAY_SERVER_VERSION`, UI fallback badge, and Tauri desktop metadata to `0.1.2`.
+
+---
+
 ## [0.1.1] - 2026-12-26
 
 Self-contained Desktop App installers across Windows, macOS, and Linux, plus real Windows/WSL2 agent auto-detection fixes.
@@ -97,6 +109,7 @@ Initial open-source release spanning **Phases 1–5** of the Sweat Hub & Sweat H
 - Environment-variable-only secret handling (`GITHUB_TOKEN`, `api_key_env`); inline secret fields in JSON IPC are actively rejected by `sweat-fetcher`.
 - Strict path-traversal, symlink-escape, and decompression-bomb guards in tarball extraction, static asset serving, and `/api/images/view`.
 
-[Unreleased]: https://github.com/shorastes/sweat/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/shorastes/sweat/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/shorastes/sweat/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/shorastes/sweat/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/shorastes/sweat/releases/tag/v0.1.0
