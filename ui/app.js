@@ -154,6 +154,19 @@
     mcpsFilter: "all",
     mcpsQuery: "",
 
+    agents: [],
+    agentsDetectedCount: 0,
+    agentsTotalTargets: 12,
+    agentsLoaded: false,
+    agentsLoading: false,
+    agentsError: null,
+    agentsFilter: "all",
+    agentsQuery: "",
+    agentsImporting: new Set(),
+    agentsImportStatus: {},
+    syncGlobalRunning: false,
+    agentsLog: [],
+
     syncCategory: "all",
     syncQuery: "",
     syncSelected: new Set(),
@@ -181,6 +194,7 @@
 
   let exploreDebounceTimer = null;
   let exploreRequestSeq = 0;
+  let detectRequestSeq = 0;
   let drawerRequestSeq = 0;
   let drawerCopyTimer = null;
 
@@ -202,6 +216,7 @@
     badgeInstalled: $("badge-installed"),
     badgeExplore: $("badge-explore"),
     badgeMcps: $("badge-mcps"),
+    badgeAgents: $("badge-agents"),
     badgeSync: $("badge-sync"),
 
     manifestPill: $("manifest-pill"),
@@ -221,6 +236,7 @@
       installed: $("view-installed"),
       explore: $("view-explore"),
       mcps: $("view-mcps"),
+      agents: $("view-agents"),
       sync: $("view-sync"),
     },
 
@@ -256,6 +272,18 @@
     mcpsFilters: $("mcps-filters"),
     mcpsSearch: $("mcps-search"),
     mcpsGrid: $("mcps-grid"),
+
+    // Detected Agents
+    agentsSummary: $("agents-summary"),
+    btnAgentsRescan: $("btn-agents-rescan"),
+    btnSyncGlobal: $("btn-sync-global"),
+    agentsFilters: $("agents-filters"),
+    agentsSearch: $("agents-search"),
+    agentsGrid: $("agents-grid"),
+    agentsLogCount: $("agents-log-count"),
+    btnCopyAgentsLog: $("btn-copy-agents-log"),
+    btnClearAgentsLog: $("btn-clear-agents-log"),
+    agentsLogBody: $("agents-log-body"),
 
     // Sync
     btnSyncClearSelection: $("btn-sync-clear-selection"),
@@ -1589,6 +1617,647 @@
   }
 
   // ------------------------------------------------------------------------
+  // Detected Agents View, 1-Click Import & Sync Global
+  // ------------------------------------------------------------------------
+  function syncAgentsHeaderButtons() {
+    if (dom.btnAgentsRescan) {
+      dom.btnAgentsRescan.disabled =
+        state.agentsLoading || state.syncGlobalRunning || state.agentsImporting.size > 0;
+      const icon = dom.btnAgentsRescan.querySelector(".spin-target");
+      const label = dom.btnAgentsRescan.querySelector(".btn-label");
+      if (icon) icon.classList.toggle("is-spinning", state.agentsLoading);
+      if (label) label.textContent = state.agentsLoading ? "Scanning..." : "Rescan";
+    }
+
+    if (dom.btnSyncGlobal && !state.syncGlobalRunning) {
+      dom.btnSyncGlobal.disabled = state.agentsImporting.size > 0;
+    }
+  }
+
+  function normalizeDetectedAgent(raw) {
+    const target = String((raw && raw.target) || "").trim();
+    const provider = SYNC_PROVIDERS.find((p) => p.id === target);
+    const detected = Boolean(raw && raw.detected);
+    const rawScope = String((raw && raw.scope) || (detected ? "project" : "none"))
+      .toLowerCase()
+      .trim();
+    const scope = ["project", "global", "both", "none"].includes(rawScope)
+      ? rawScope
+      : detected
+        ? "project"
+        : "none";
+    const skillsCount =
+      raw && typeof raw.skills_count === "number" ? raw.skills_count : 0;
+    const mcpsCount =
+      raw && typeof raw.mcps_count === "number"
+        ? raw.mcps_count
+        : raw && typeof raw.mcp_count === "number"
+          ? raw.mcp_count
+          : 0;
+    const paths = Array.isArray(raw && raw.paths)
+      ? raw.paths.map((p) => String(p)).filter(Boolean)
+      : Array.isArray(raw && raw.roots)
+        ? raw.roots.map((p) => String(p)).filter(Boolean)
+        : [];
+    const name =
+      (raw && raw.name) || (provider && provider.name) || target || "Unknown";
+    const monogram =
+      (provider && provider.monogram) ||
+      target.slice(0, 2).toUpperCase() ||
+      "AG";
+
+    return {
+      target,
+      name,
+      monogram,
+      detected,
+      scope,
+      skills_count: skillsCount,
+      mcps_count: mcpsCount,
+      instructions_found: Boolean(raw && raw.instructions_found),
+      paths,
+    };
+  }
+
+  async function loadDetectedAgents(options = {}) {
+    const seq = ++detectRequestSeq;
+    state.agentsLoading = true;
+    state.agentsError = null;
+    syncAgentsHeaderButtons();
+
+    if (!state.agentsLoaded && !options.silent) {
+      renderAgentsView();
+    }
+
+    try {
+      const data = await apiRequest("/api/detect");
+      if (seq !== detectRequestSeq) return;
+
+      const rawAgents = Array.isArray(data && data.agents) ? data.agents : [];
+      const normalized = rawAgents.map(normalizeDetectedAgent);
+      const totalTargets =
+        data && typeof data.total_targets === "number"
+          ? data.total_targets
+          : normalized.length || SYNC_PROVIDERS.length;
+      const detectedCount =
+        data && typeof data.detected_count === "number"
+          ? data.detected_count
+          : normalized.filter((a) => a.detected).length;
+
+      state.agents = normalized;
+      state.agentsTotalTargets = totalTargets;
+      state.agentsDetectedCount = detectedCount;
+      state.agentsLoaded = true;
+      state.agentsError = null;
+
+      if (options.announceToast) {
+        showToast({
+          title: "Agent scan complete",
+          detail: `${detectedCount} of ${totalTargets} agent${
+            totalTargets === 1 ? "" : "s"
+          } detected on this machine.`,
+          type: "info",
+          duration: 3000,
+        });
+      }
+    } catch (err) {
+      if (seq !== detectRequestSeq) return;
+      const msg = err.rawMessage || err.message;
+      state.agentsError = msg;
+      if (!options.silent) {
+        showToast({
+          title: "Failed to detect agents",
+          detail: msg,
+          type: "error",
+        });
+      }
+    } finally {
+      if (seq === detectRequestSeq) {
+        state.agentsLoading = false;
+        syncAgentsHeaderButtons();
+        renderAgentsView();
+      }
+    }
+  }
+
+  function updateAgentsBadgeAndCounts() {
+    const total = state.agentsTotalTargets || 12;
+    const detected = state.agentsDetectedCount || 0;
+    const notFound = Math.max(0, total - detected);
+
+    if (dom.badgeAgents) {
+      dom.badgeAgents.textContent = state.agentsLoaded
+        ? `${detected}/${total}`
+        : `—/${total}`;
+    }
+
+    if (dom.agentsSummary) {
+      if (state.agentsLoading && !state.agentsLoaded) {
+        dom.agentsSummary.textContent = `Scanning ${total} supported coding agents on this machine...`;
+      } else if (state.agentsError && !state.agentsLoaded) {
+        dom.agentsSummary.textContent = "Unable to scan agents. Check local Sweat Hub API connection.";
+      } else {
+        dom.agentsSummary.textContent = `${detected} of ${total} agent${
+          total === 1 ? "" : "s"
+        } detected on this machine`;
+      }
+    }
+
+    if (dom.agentsFilters) {
+      const countMap = {
+        all: total,
+        detected,
+        "not-found": notFound,
+      };
+      Object.entries(countMap).forEach(([key, val]) => {
+        const el = dom.agentsFilters.querySelector(`[data-agents-count="${key}"]`);
+        if (el) el.textContent = String(val);
+      });
+    }
+  }
+
+  function getFilteredDetectedAgents() {
+    const needle = state.agentsQuery.trim().toLowerCase();
+    const list = state.agents.filter((agent) => {
+      if (state.agentsFilter === "detected" && !agent.detected) return false;
+      if (state.agentsFilter === "not-found" && agent.detected) return false;
+      if (!needle) return true;
+      const hay = [
+        agent.target,
+        agent.name,
+        agent.scope,
+        agent.detected ? "detected" : "not detected",
+        agent.instructions_found ? "instructions" : "",
+        ...agent.paths,
+      ]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+      return hay.includes(needle);
+    });
+
+    // Place detected agents first while preserving backend ordering within each group
+    return [
+      ...list.filter((a) => a.detected),
+      ...list.filter((a) => !a.detected),
+    ];
+  }
+
+  function setAgentsFilter(filter) {
+    state.agentsFilter = filter;
+    if (dom.agentsFilters) {
+      dom.agentsFilters.querySelectorAll(".filter-pill").forEach((pill) => {
+        const active = pill.dataset.agentsFilter === filter;
+        pill.classList.toggle("is-active", active);
+        pill.setAttribute("aria-selected", active ? "true" : "false");
+      });
+    }
+    renderAgentsView();
+  }
+
+  function renderAgentCard(agent) {
+    const isImporting = state.agentsImporting.has(agent.target);
+    const importStatus = state.agentsImportStatus[agent.target] || null;
+
+    const skillsText = `${agent.skills_count} skill${agent.skills_count === 1 ? "" : "s"}`;
+    const mcpsText = `${agent.mcps_count} MCP${agent.mcps_count === 1 ? "" : "s"}`;
+
+    const statusPillHtml = agent.detected
+      ? `<span class="agent-status-pill is-detected"><span class="agent-status-dot" aria-hidden="true"></span><span>Detected</span></span>`
+      : `<span class="agent-status-pill"><span class="agent-status-dot" aria-hidden="true"></span><span>Not detected</span></span>`;
+
+    const scopeChipHtml =
+      agent.scope && agent.scope !== "none"
+        ? `<span class="scope-chip mono is-${escapeHtml(agent.scope)}" title="Detected configuration scope: ${escapeHtml(agent.scope)}">${escapeHtml(agent.scope)}</span>`
+        : "";
+
+    const instructionsBadgeHtml = agent.instructions_found
+      ? `<span class="instructions-badge mono" title="Instructions file detected">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="20 6 9 17 4 12"></polyline>
+          </svg>
+          <span>Instructions</span>
+        </span>`
+      : agent.detected
+        ? `<span class="instructions-badge is-absent mono" title="No instructions file detected">No instructions</span>`
+        : "";
+
+    const pathsHtml = agent.paths.length
+      ? `<ul class="agent-paths-list mono">${agent.paths
+          .map(
+            (p) => `
+          <li class="agent-path-item">
+            <span class="agent-path-text" title="${escapeHtml(p)}">${escapeHtml(p)}</span>
+            <button
+              type="button"
+              class="agent-path-copy"
+              title="Copy path"
+              aria-label="Copy path ${escapeHtml(p)}"
+              data-copy-text="${escapeHtml(p)}"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect width="14" height="14" x="8" y="8" rx="2" ry="2"></rect>
+                <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path>
+              </svg>
+            </button>
+          </li>
+        `
+          )
+          .join("")}</ul>`
+      : `<div class="agent-paths-empty mono">${
+          agent.detected
+            ? "Detected with no explicit config paths reported."
+            : "No local or global config paths found."
+        }</div>`;
+
+    let footMetaHtml = `<span class="agent-foot-meta mono">${
+      agent.detected ? "Ready to import into Sweat" : "Install agent to enable import"
+    }</span>`;
+    if (importStatus && importStatus.state === "imported") {
+      footMetaHtml = `<span class="agent-foot-meta is-imported mono" title="${escapeHtml(
+        importStatus.summary
+      )}">Imported ${escapeHtml(importStatus.time)}</span>`;
+    } else if (importStatus && importStatus.state === "error") {
+      footMetaHtml = `<span class="agent-foot-meta is-error mono" title="${escapeHtml(
+        importStatus.error
+      )}">Import failed</span>`;
+    }
+
+    const importBtnClass = agent.detected ? "btn btn-primary btn-sm" : "btn btn-ghost btn-sm";
+    const importDisabled = !agent.detected || isImporting || state.syncGlobalRunning;
+
+    return `
+      <article class="agent-card ${agent.detected ? "is-detected" : "is-undetected"}" data-agent-card="${escapeHtml(agent.target)}">
+        <div class="agent-card-head">
+          <div class="sync-agent-identity">
+            <div class="sync-agent-badge mono" aria-hidden="true">${escapeHtml(agent.monogram)}</div>
+            <div class="sync-agent-titles">
+              <h2 class="sync-agent-name" title="${escapeHtml(agent.name)}">${escapeHtml(agent.name)}</h2>
+              <div class="sync-agent-meta-row">
+                <span class="sync-agent-tag mono">${escapeHtml(agent.target)}</span>
+                ${scopeChipHtml}
+              </div>
+            </div>
+          </div>
+          ${statusPillHtml}
+        </div>
+
+        <div class="agent-meta-strip">
+          <div class="agent-counts-row mono ${agent.detected ? "" : "is-muted"}">
+            <span>${escapeHtml(skillsText)}</span>
+            <span class="agent-count-sep" aria-hidden="true">·</span>
+            <span>${escapeHtml(mcpsText)}</span>
+          </div>
+          <div class="agent-chips-row">
+            ${instructionsBadgeHtml}
+          </div>
+        </div>
+
+        <div class="agent-paths-box">
+          ${pathsHtml}
+        </div>
+
+        <div class="agent-card-foot">
+          ${footMetaHtml}
+          <button
+            type="button"
+            class="${importBtnClass}"
+            data-import-target="${escapeHtml(agent.target)}"
+            ${importDisabled ? "disabled" : ""}
+            title="${
+              agent.detected
+                ? `Import skills and MCPs from ${escapeHtml(agent.name)}`
+                : `${escapeHtml(agent.name)} was not detected on this machine`
+            }"
+          >
+            <span class="btn-spinner" aria-hidden="true" ${isImporting ? "" : "hidden"}></span>
+            <svg class="btn-icon import-default-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" ${isImporting ? "hidden" : ""}>
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+              <polyline points="7 10 12 15 17 10"></polyline>
+              <line x1="12" y1="15" x2="12" y2="3"></line>
+            </svg>
+            <span class="btn-label">${isImporting ? "Importing..." : "Import"}</span>
+          </button>
+        </div>
+      </article>
+    `;
+  }
+
+  function renderAgentsView() {
+    updateAgentsBadgeAndCounts();
+    syncAgentsHeaderButtons();
+    if (!dom.agentsGrid) return;
+
+    if (!state.agentsLoaded && !state.agentsError) {
+      dom.agentsGrid.innerHTML = Array.from({ length: 4 })
+        .map(
+          () => `
+          <div class="skeleton-card" aria-hidden="true">
+            <div class="skeleton-line w-40"></div>
+            <div class="skeleton-line w-85"></div>
+            <div class="skeleton-line w-65"></div>
+          </div>
+        `
+        )
+        .join("");
+      return;
+    }
+
+    if (state.agentsError && !state.agentsLoaded) {
+      dom.agentsGrid.innerHTML = `
+        <div class="empty-state">
+          <div class="empty-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="9"></circle>
+              <line x1="12" y1="8" x2="12" y2="12"></line>
+              <line x1="12" y1="16" x2="12.01" y2="16"></line>
+            </svg>
+          </div>
+          <h3 class="empty-title">Agent detection failed</h3>
+          <p class="empty-desc">${escapeHtml(state.agentsError)}</p>
+          <button type="button" class="btn btn-primary" data-empty-action="rescan-agents">Retry Scan</button>
+        </div>
+      `;
+      return;
+    }
+
+    const filtered = getFilteredDetectedAgents();
+    if (filtered.length === 0) {
+      const isNoDetected =
+        state.agentsFilter === "detected" && !state.agentsQuery.trim();
+      dom.agentsGrid.innerHTML = `
+        <div class="empty-state">
+          <div class="empty-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="11" cy="11" r="8"></circle>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+            </svg>
+          </div>
+          <h3 class="empty-title">${
+            isNoDetected ? "No agents detected yet" : "No matching agents"
+          }</h3>
+          <p class="empty-desc">${
+            isNoDetected
+              ? "None of the 12 supported coding agents were found in local project or global home directories."
+              : "No coding agent matches the current filter or search query."
+          }</p>
+          <button type="button" class="btn btn-secondary" data-empty-action="clear-agents-filters">${
+            isNoDetected ? "Show All Agents" : "Reset Filters"
+          }</button>
+        </div>
+      `;
+      return;
+    }
+
+    dom.agentsGrid.innerHTML = filtered.map(renderAgentCard).join("");
+  }
+
+  async function runImportAgent(target) {
+    if (!target || state.agentsImporting.has(target) || state.syncGlobalRunning) {
+      return false;
+    }
+
+    const agent = state.agents.find((a) => a.target === target);
+    const displayName = (agent && agent.name) || target;
+
+    state.agentsImporting.add(target);
+    renderAgentsView();
+
+    try {
+      const data = await apiRequest("/api/import", {
+        method: "POST",
+        body: { target },
+      });
+
+      const skillsImported =
+        data && typeof data.skills_imported === "number" ? data.skills_imported : 0;
+      const mcpsImported =
+        data && typeof data.mcps_imported === "number" ? data.mcps_imported : 0;
+      const syncedTargets = Array.isArray(data && data.synced_targets)
+        ? data.synced_targets
+        : [];
+      const filesWritten = Array.isArray(data && data.files_written)
+        ? data.files_written
+        : [];
+      const sourceTarget = (data && data.source_target) || target;
+      const timeStr = formatTime();
+
+      const summaryParts = [
+        `${skillsImported} skill${skillsImported === 1 ? "" : "s"} imported`,
+        `${mcpsImported} MCP${mcpsImported === 1 ? "" : "s"} imported`,
+      ];
+      if (syncedTargets.length > 0) {
+        summaryParts.push(`synced ${syncedTargets.join(", ")}`);
+      }
+      const summary = summaryParts.join(" · ");
+
+      state.agentsImportStatus[target] = {
+        state: "imported",
+        time: timeStr,
+        summary,
+      };
+
+      state.agentsLog.unshift({
+        time: timeStr,
+        cmd: `sweat import ${sourceTarget}`,
+        ok: true,
+        summary,
+        files: filesWritten,
+      });
+      renderAgentsLog();
+
+      showToast({
+        title: `Imported ${displayName}`,
+        detail: `${skillsImported} skill${skillsImported === 1 ? "" : "s"}, ${mcpsImported} MCP${
+          mcpsImported === 1 ? "" : "s"
+        }${filesWritten.length ? ` · ${filesWritten.length} file${filesWritten.length === 1 ? "" : "s"} written` : ""}`,
+        type: "success",
+      });
+
+      await Promise.allSettled([
+        loadWorkspaceData({ silent: true }),
+        loadDetectedAgents({ silent: true }),
+      ]);
+      return true;
+    } catch (err) {
+      const timeStr = formatTime();
+      const msg = err.rawMessage || err.message;
+      state.agentsImportStatus[target] = {
+        state: "error",
+        time: timeStr,
+        error: msg,
+      };
+      state.agentsLog.unshift({
+        time: timeStr,
+        cmd: `sweat import ${target}`,
+        ok: false,
+        error: msg,
+        files: [],
+      });
+      renderAgentsLog();
+
+      showToast({
+        title: `Import failed for ${displayName}`,
+        detail: msg,
+        type: "error",
+        duration: 5500,
+      });
+      return false;
+    } finally {
+      state.agentsImporting.delete(target);
+      renderAgentsView();
+    }
+  }
+
+  async function runSyncGlobal() {
+    if (state.syncGlobalRunning || state.agentsImporting.size > 0) return false;
+    state.syncGlobalRunning = true;
+    setButtonLoading(dom.btnSyncGlobal, true, "Syncing Global...");
+    renderAgentsView();
+
+    try {
+      const data = await apiRequest("/api/sync/global", {
+        method: "POST",
+        body: {},
+      });
+
+      const results = Array.isArray(data && data.results) ? data.results : [];
+      const syncedCount =
+        data && typeof data.synced_count === "number"
+          ? data.synced_count
+          : results.length;
+      const allFiles = [];
+      let totalSkills = 0;
+      let totalMcps = 0;
+
+      for (const r of results) {
+        totalSkills += typeof r.skills_synced === "number" ? r.skills_synced : 0;
+        totalMcps +=
+          typeof r.mcp_servers_synced === "number" ? r.mcp_servers_synced : 0;
+        if (Array.isArray(r.files_written)) {
+          for (const f of r.files_written) {
+            allFiles.push(`[${r.target || "global"}] ${f}`);
+          }
+        }
+      }
+
+      const timeStr = formatTime();
+      const summary = `${syncedCount} target${syncedCount === 1 ? "" : "s"} · ${allFiles.length} file${
+        allFiles.length === 1 ? "" : "s"
+      } · ${totalSkills} skills · ${totalMcps} mcps`;
+
+      state.agentsLog.unshift({
+        time: timeStr,
+        cmd: "sweat sync --global",
+        ok: true,
+        summary,
+        files: allFiles,
+      });
+      renderAgentsLog();
+
+      showToast({
+        title: `Synced ${syncedCount} agent${syncedCount === 1 ? "" : "s"} globally`,
+        detail:
+          allFiles.length > 0
+            ? `Wrote ${allFiles.length} file${allFiles.length === 1 ? "" : "s"} across machine-level configs.`
+            : "Global agent configurations are up to date.",
+        type: "success",
+        duration: 4500,
+      });
+
+      await loadDetectedAgents({ silent: true });
+      return true;
+    } catch (err) {
+      const timeStr = formatTime();
+      const msg = err.rawMessage || err.message;
+      state.agentsLog.unshift({
+        time: timeStr,
+        cmd: "sweat sync --global",
+        ok: false,
+        error: msg,
+        files: [],
+      });
+      renderAgentsLog();
+
+      showToast({
+        title: "Global sync failed",
+        detail: msg,
+        type: "error",
+        duration: 5500,
+      });
+      return false;
+    } finally {
+      state.syncGlobalRunning = false;
+      setButtonLoading(dom.btnSyncGlobal, false, "Sync Global");
+      renderAgentsView();
+    }
+  }
+
+  function renderAgentsLog() {
+    if (!dom.agentsLogCount || !dom.agentsLogBody) return;
+    const count = state.agentsLog.length;
+    dom.agentsLogCount.textContent = `${count} run${count === 1 ? "" : "s"}`;
+
+    if (count === 0) {
+      dom.agentsLogBody.innerHTML = `
+        <div class="terminal-empty">
+          <span class="term-prompt">$</span> Ready. Import a detected agent or run Sync Global to inspect imported counts and written files.
+        </div>
+      `;
+      return;
+    }
+
+    dom.agentsLogBody.innerHTML = state.agentsLog
+      .map((entry) => {
+        if (!entry.ok) {
+          return `
+            <div class="log-entry">
+              <div class="log-head">
+                <span class="log-time">[${escapeHtml(entry.time)}]</span>
+                <span class="log-cmd">${escapeHtml(entry.cmd)}</span>
+                <span class="log-error">ERR ${escapeHtml(entry.error)}</span>
+              </div>
+            </div>
+          `;
+        }
+
+        const filesHtml = entry.files.length
+          ? `<ul class="log-files">${entry.files
+              .map(
+                (f) =>
+                  `<li class="log-file-item"><span class="log-file-plus">+</span>${escapeHtml(f)}</li>`
+              )
+              .join("")}</ul>`
+          : `<ul class="log-files"><li class="log-file-item"><span class="log-time">(no files written)</span></li></ul>`;
+
+        return `
+          <div class="log-entry">
+            <div class="log-head">
+              <span class="log-time">[${escapeHtml(entry.time)}]</span>
+              <span class="log-cmd">${escapeHtml(entry.cmd)}</span>
+              <span class="log-summary">— ${escapeHtml(entry.summary)}</span>
+            </div>
+            ${filesHtml}
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  function formatAgentsLogPlaintext() {
+    return state.agentsLog
+      .map((entry) => {
+        if (!entry.ok) {
+          return `[${entry.time}] ${entry.cmd} — ERR ${entry.error}`;
+        }
+        const header = `[${entry.time}] ${entry.cmd} — ${entry.summary}`;
+        const lines = entry.files.map((f) => `  + ${f}`);
+        return [header, ...lines].join("\n");
+      })
+      .join("\n\n");
+  }
+
+  // ------------------------------------------------------------------------
   // Sync Panel Rendering, Actions & Activity Log
   // ------------------------------------------------------------------------
   function setButtonLoading(btn, loading, labelText) {
@@ -2229,6 +2898,15 @@
       }
     }
 
+    // Load detected agents when opening Agents view if not yet scanned
+    if (viewName === "agents") {
+      if (!state.agentsLoaded && !state.agentsLoading) {
+        loadDetectedAgents();
+      } else {
+        renderAgentsView();
+      }
+    }
+
     if (options.focusInput) {
       const targetEl = $(options.focusInput);
       if (targetEl) {
@@ -2299,10 +2977,20 @@
     dom.btnMobileMenu.addEventListener("click", openMobileSidebar);
     dom.btnSidebarClose.addEventListener("click", closeMobileSidebar);
     dom.sidebarBackdrop.addEventListener("click", closeMobileSidebar);
-    dom.btnMobileRefresh.addEventListener("click", () => loadWorkspaceData());
+    dom.btnMobileRefresh.addEventListener("click", () => {
+      loadWorkspaceData();
+      if (state.view === "agents" || state.agentsLoaded) {
+        loadDetectedAgents({ silent: state.view !== "agents" });
+      }
+    });
 
     // Connection retry & refresh
-    dom.btnRetryConnection.addEventListener("click", () => loadWorkspaceData());
+    dom.btnRetryConnection.addEventListener("click", () => {
+      loadWorkspaceData();
+      if (state.view === "agents" || state.agentsError) {
+        loadDetectedAgents();
+      }
+    });
     dom.btnRefreshInstalled.addEventListener("click", () => loadWorkspaceData());
     dom.btnQuickAdd.addEventListener("click", () =>
       switchView("explore", { focusInput: "github-install-input" })
@@ -2433,10 +3121,60 @@
           state.syncQuery = "";
           dom.syncSearch.value = "";
           setSyncFilter("all");
+        } else if (act === "clear-agents-filters") {
+          state.agentsQuery = "";
+          dom.agentsSearch.value = "";
+          setAgentsFilter("all");
+        } else if (act === "rescan-agents") {
+          loadDetectedAgents({ announceToast: true });
         } else if (act === "update-registry") {
           handleUpdateRegistry();
         }
       }
+    });
+
+    // Detected Agents filters, search, actions & log
+    dom.btnAgentsRescan.addEventListener("click", () => {
+      loadDetectedAgents({ announceToast: true });
+    });
+
+    dom.btnSyncGlobal.addEventListener("click", runSyncGlobal);
+
+    dom.agentsFilters.addEventListener("click", (e) => {
+      const pill = e.target.closest(".filter-pill");
+      if (!pill) return;
+      setAgentsFilter(pill.dataset.agentsFilter || "all");
+    });
+
+    dom.agentsSearch.addEventListener("input", (e) => {
+      state.agentsQuery = e.target.value;
+      renderAgentsView();
+    });
+
+    dom.agentsGrid.addEventListener("click", (e) => {
+      const importBtn = e.target.closest("[data-import-target]");
+      if (importBtn) {
+        const target = importBtn.dataset.importTarget;
+        if (target) runImportAgent(target);
+      }
+    });
+
+    dom.btnCopyAgentsLog.addEventListener("click", async () => {
+      if (state.agentsLog.length === 0) {
+        showToast({ title: "Activity log is empty", type: "info", duration: 2000 });
+        return;
+      }
+      try {
+        await copyToClipboard(formatAgentsLogPlaintext());
+        showToast({ title: "Copied activity log", type: "info", duration: 2200 });
+      } catch (_err) {
+        showToast({ title: "Unable to copy log", type: "error" });
+      }
+    });
+
+    dom.btnClearAgentsLog.addEventListener("click", () => {
+      state.agentsLog = [];
+      renderAgentsLog();
     });
 
     // Sync Panel filters, search & delegated card actions
@@ -2572,6 +3310,9 @@
         } else if (state.view === "mcps") {
           dom.mcpsSearch.focus();
           dom.mcpsSearch.select();
+        } else if (state.view === "agents") {
+          dom.agentsSearch.focus();
+          dom.agentsSearch.select();
         } else if (state.view === "sync") {
           dom.syncSearch.focus();
           dom.syncSearch.select();
@@ -2596,6 +3337,8 @@
   async function init() {
     bindEvents();
     renderSyncView();
+    renderAgentsView();
+    renderAgentsLog();
 
     const initialHash = window.location.hash.replace(/^#/, "");
     if (dom.views[initialHash]) {
@@ -2603,6 +3346,11 @@
     }
 
     await loadWorkspaceData();
+
+    // Silently prefetch detected agents so sidebar Agents badge is live
+    if (!state.agentsLoaded && !state.agentsLoading) {
+      loadDetectedAgents({ silent: state.view !== "agents" });
+    }
 
     // Silently prefetch registry count so Explore badge and grid are live
     apiRequest("/api/search?q=")
