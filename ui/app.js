@@ -7,6 +7,132 @@
   "use strict";
 
   // ------------------------------------------------------------------------
+  // Sync Provider Catalog (12 Supported AI Coding Agents)
+  // ------------------------------------------------------------------------
+  const SYNC_PROVIDERS = [
+    {
+      id: "opencode",
+      name: "OpenCode",
+      monogram: "OC",
+      category: "cli",
+      categoryLabel: "CLI",
+      instructions: "AGENTS.md",
+      skills: ".opencode/skills/",
+      mcps: "opencode.json",
+    },
+    {
+      id: "codex",
+      name: "OpenAI Codex",
+      monogram: "CX",
+      category: "cli",
+      categoryLabel: "CLI",
+      instructions: "AGENTS.md",
+      skills: ".agents/skills/",
+      mcps: ".codex/config.toml",
+    },
+    {
+      id: "claude",
+      name: "Claude Code",
+      monogram: "CC",
+      category: "cli",
+      categoryLabel: "CLI",
+      instructions: "CLAUDE.md",
+      skills: ".claude/skills/",
+      mcps: ".mcp.json",
+    },
+    {
+      id: "antigravity",
+      name: "Antigravity",
+      monogram: "AG",
+      category: "agent",
+      categoryLabel: "Agent",
+      instructions: ".agents/rules/sweat.md",
+      skills: ".agents/skills/",
+      mcps: ".gemini/antigravity/mcp_config.json",
+    },
+    {
+      id: "hermes",
+      name: "Hermes Agent",
+      monogram: "HM",
+      category: "agent",
+      categoryLabel: "Agent",
+      instructions: "AGENTS.md",
+      skills: ".hermes/skills/",
+      mcps: ".hermes/config.yaml",
+    },
+    {
+      id: "cursor",
+      name: "Cursor",
+      monogram: "CR",
+      category: "ide",
+      categoryLabel: "IDE",
+      instructions: ".cursor/rules/sweat.mdc",
+      skills: ".cursor/skills/",
+      mcps: ".cursor/mcp.json",
+    },
+    {
+      id: "grok",
+      name: "Grok CLI",
+      monogram: "GK",
+      category: "cli",
+      categoryLabel: "CLI",
+      instructions: "AGENTS.md",
+      skills: ".grok/skills/",
+      mcps: ".grok/config.toml",
+    },
+    {
+      id: "zcode",
+      name: "ZCode",
+      monogram: "ZC",
+      category: "agent",
+      categoryLabel: "Agent",
+      instructions: "AGENTS.md",
+      skills: ".zcode/skills/",
+      mcps: ".zcode/config.json",
+    },
+    {
+      id: "windsurf",
+      name: "Windsurf",
+      monogram: "WS",
+      category: "ide",
+      categoryLabel: "IDE",
+      instructions: ".windsurf/rules/sweat.md",
+      skills: ".windsurf/skills/",
+      mcps: ".windsurf/mcp_config.json",
+    },
+    {
+      id: "copilot",
+      name: "GitHub Copilot",
+      monogram: "CP",
+      category: "ide",
+      categoryLabel: "IDE",
+      instructions: ".github/copilot-instructions.md",
+      skills: ".github/skills/",
+      mcps: ".vscode/mcp.json",
+    },
+    {
+      id: "gemini",
+      name: "Gemini CLI",
+      monogram: "GM",
+      category: "cli",
+      categoryLabel: "CLI",
+      instructions: "GEMINI.md",
+      skills: ".gemini/skills/",
+      mcps: ".gemini/settings.json",
+    },
+    {
+      id: "cline",
+      name: "Cline",
+      monogram: "CL",
+      category: "ide",
+      categoryLabel: "IDE",
+      instructions: ".clinerules/sweat.md",
+      skills: ".cline/skills/",
+      mcps: ".cline/mcp.json",
+    },
+  ];
+
+  // ------------------------------------------------------------------------
   // State
   // ------------------------------------------------------------------------
   const state = {
@@ -28,7 +154,12 @@
     mcpsFilter: "all",
     mcpsQuery: "",
 
+    syncCategory: "all",
+    syncQuery: "",
+    syncSelected: new Set(),
     syncRunning: new Set(),
+    syncBatchRunning: false,
+    syncStatus: {},
     syncLog: [],
 
     togglingKeys: new Set(),
@@ -127,8 +258,11 @@
     mcpsGrid: $("mcps-grid"),
 
     // Sync
+    btnSyncClearSelection: $("btn-sync-clear-selection"),
     btnSyncAll: $("btn-sync-all"),
-    syncButtons: Array.from(document.querySelectorAll(".btn-sync-target")),
+    syncFilters: $("sync-filters"),
+    syncSearch: $("sync-search"),
+    syncGrid: $("sync-grid"),
     syncLogCount: $("sync-log-count"),
     btnCopySyncLog: $("btn-copy-sync-log"),
     btnClearSyncLog: $("btn-clear-sync-log"),
@@ -1123,7 +1257,7 @@
             </svg>
           </div>
           <h3 class="empty-title">No MCP servers declared</h3>
-          <p class="empty-desc">Add stdio or remote HTTP/SSE servers under <span class="mono">mcp_servers:</span> in <span class="mono">sweat.yaml</span> to manage and sync them across OpenCode, Codex, and Claude Code.</p>
+          <p class="empty-desc">Add stdio or remote HTTP/SSE servers under <span class="mono">mcp_servers:</span> in <span class="mono">sweat.yaml</span> to manage and sync them across all 12 supported coding agents.</p>
           <pre class="empty-snippet mono">mcp_servers:
   - id: filesystem
     command: npx
@@ -1455,7 +1589,7 @@
   }
 
   // ------------------------------------------------------------------------
-  // Sync Panel Actions & Activity Log
+  // Sync Panel Rendering, Actions & Activity Log
   // ------------------------------------------------------------------------
   function setButtonLoading(btn, loading, labelText) {
     if (!btn) return;
@@ -1468,13 +1602,220 @@
     if (label && labelText) label.textContent = labelText;
   }
 
-  async function runSyncTarget(target) {
+  function getFilteredSyncProviders() {
+    const needle = state.syncQuery.trim().toLowerCase();
+    return SYNC_PROVIDERS.filter((provider) => {
+      if (state.syncCategory !== "all" && provider.category !== state.syncCategory) {
+        return false;
+      }
+      if (!needle) return true;
+      const hay = [
+        provider.id,
+        provider.name,
+        provider.category,
+        provider.categoryLabel,
+        provider.instructions,
+        provider.skills,
+        provider.mcps,
+      ]
+        .join(" ")
+        .toLowerCase();
+      return hay.includes(needle);
+    });
+  }
+
+  function updateSyncCountsAndBatchControls() {
+    if (dom.badgeSync) {
+      dom.badgeSync.textContent = String(SYNC_PROVIDERS.length);
+    }
+
+    const counts = { all: SYNC_PROVIDERS.length, cli: 0, ide: 0, agent: 0 };
+    for (const p of SYNC_PROVIDERS) {
+      if (counts[p.category] !== undefined) counts[p.category] += 1;
+    }
+    if (dom.syncFilters) {
+      Object.entries(counts).forEach(([cat, val]) => {
+        const el = dom.syncFilters.querySelector(`[data-sync-count="${cat}"]`);
+        if (el) el.textContent = String(val);
+      });
+    }
+
+    const selCount = state.syncSelected.size;
+    if (dom.btnSyncClearSelection) {
+      dom.btnSyncClearSelection.hidden = selCount === 0;
+      dom.btnSyncClearSelection.disabled = state.syncBatchRunning;
+      dom.btnSyncClearSelection.textContent = `Clear (${selCount})`;
+    }
+
+    if (dom.btnSyncAll && !state.syncBatchRunning) {
+      const label = dom.btnSyncAll.querySelector(".btn-label");
+      if (label) {
+        label.textContent =
+          selCount > 0
+            ? `Sync Selected (${selCount})`
+            : `Sync All (${SYNC_PROVIDERS.length})`;
+      }
+      dom.btnSyncAll.classList.toggle("btn-primary", selCount > 0);
+      dom.btnSyncAll.classList.toggle("btn-secondary", selCount === 0);
+    }
+  }
+
+  function renderSyncCard(provider) {
+    const isRunning = state.syncRunning.has(provider.id);
+    const isSelected = state.syncSelected.has(provider.id);
+    const status = state.syncStatus[provider.id] || { state: "ready" };
+
+    let statusClass = "";
+    let dotClass = "";
+    let statusText = "Ready";
+    let statusTitle = "Not synced in this session";
+
+    if (isRunning) {
+      statusClass = "is-syncing";
+      dotClass = "is-live";
+      statusText = "Syncing";
+      statusTitle = `Syncing ${provider.name}...`;
+    } else if (status.state === "synced") {
+      statusClass = "is-synced";
+      dotClass = "is-live";
+      statusText = status.time;
+      statusTitle = `Synced at ${status.time} (${status.filesCount} file${
+        status.filesCount === 1 ? "" : "s"
+      })`;
+    } else if (status.state === "error") {
+      statusClass = "is-error";
+      dotClass = "is-error";
+      statusText = "Failed";
+      statusTitle = status.error || "Sync failed";
+    }
+
+    return `
+      <article class="sync-card ${isSelected ? "is-selected" : ""}" data-sync-card="${escapeHtml(provider.id)}">
+        <div class="sync-card-head">
+          <div class="sync-agent-identity">
+            <div class="sync-agent-badge mono" aria-hidden="true">${escapeHtml(provider.monogram)}</div>
+            <div class="sync-agent-titles">
+              <h2 class="sync-agent-name" title="${escapeHtml(provider.name)}">${escapeHtml(provider.name)}</h2>
+              <div class="sync-agent-meta-row">
+                <span class="sync-agent-tag mono">${escapeHtml(provider.id)}</span>
+                <span class="kind-badge sync-cat-badge">${escapeHtml(provider.categoryLabel)}</span>
+              </div>
+            </div>
+          </div>
+          <span
+            class="sync-status-pill mono ${statusClass}"
+            data-sync-meta="${escapeHtml(provider.id)}"
+            title="${escapeHtml(statusTitle)}"
+          >
+            <span class="status-dot ${dotClass}" aria-hidden="true"></span>
+            <span>${escapeHtml(statusText)}</span>
+          </span>
+        </div>
+
+        <ul class="sync-targets-list mono">
+          <li title="Instructions: ${escapeHtml(provider.instructions)}">
+            <span class="target-role">Rules</span>
+            <span class="target-path">${escapeHtml(provider.instructions)}</span>
+          </li>
+          <li title="Skills: ${escapeHtml(provider.skills)}">
+            <span class="target-role">Skills</span>
+            <span class="target-path">${escapeHtml(provider.skills)}</span>
+          </li>
+          <li title="MCP Config: ${escapeHtml(provider.mcps)}">
+            <span class="target-role">MCP</span>
+            <span class="target-path">${escapeHtml(provider.mcps)}</span>
+          </li>
+        </ul>
+
+        <div class="sync-card-actions">
+          <button
+            type="button"
+            class="sync-select-btn"
+            data-sync-select="${escapeHtml(provider.id)}"
+            aria-pressed="${isSelected ? "true" : "false"}"
+            aria-label="Select ${escapeHtml(provider.name)} for batch sync"
+            title="${isSelected ? "Remove from batch sync" : "Select for batch sync"}"
+            ${state.syncBatchRunning ? "disabled" : ""}
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="20 6 9 17 4 12"></polyline>
+            </svg>
+          </button>
+
+          <button
+            type="button"
+            class="btn btn-primary btn-sm btn-sync-target"
+            data-sync-target="${escapeHtml(provider.id)}"
+            ${isRunning || state.syncBatchRunning ? "disabled" : ""}
+          >
+            <span class="btn-spinner" aria-hidden="true" ${isRunning ? "" : "hidden"}></span>
+            <svg class="btn-icon sync-default-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" ${isRunning ? "hidden" : ""}>
+              <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
+              <path d="M3 3v5h5"></path>
+              <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path>
+              <path d="M16 16h5v5"></path>
+            </svg>
+            <span class="btn-label">${isRunning ? "Syncing..." : "Sync"}</span>
+          </button>
+        </div>
+      </article>
+    `;
+  }
+
+  function renderSyncView() {
+    updateSyncCountsAndBatchControls();
+    if (!dom.syncGrid) return;
+
+    const filtered = getFilteredSyncProviders();
+    if (filtered.length === 0) {
+      dom.syncGrid.innerHTML = `
+        <div class="empty-state">
+          <div class="empty-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="11" cy="11" r="8"></circle>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+            </svg>
+          </div>
+          <h3 class="empty-title">No matching providers</h3>
+          <p class="empty-desc">No AI coding agent matches the current category filter or search query.</p>
+          <button type="button" class="btn btn-secondary" data-empty-action="clear-sync-filters">Reset Filters</button>
+        </div>
+      `;
+      return;
+    }
+
+    dom.syncGrid.innerHTML = filtered.map(renderSyncCard).join("");
+  }
+
+  function toggleSyncSelection(targetId) {
+    if (state.syncBatchRunning) return;
+    if (state.syncSelected.has(targetId)) {
+      state.syncSelected.delete(targetId);
+    } else {
+      state.syncSelected.add(targetId);
+    }
+    renderSyncView();
+  }
+
+  function setSyncFilter(category) {
+    state.syncCategory = category;
+    if (dom.syncFilters) {
+      dom.syncFilters.querySelectorAll(".filter-pill").forEach((pill) => {
+        const active = pill.dataset.syncCategory === category;
+        pill.classList.toggle("is-active", active);
+        pill.setAttribute("aria-selected", active ? "true" : "false");
+      });
+    }
+    renderSyncView();
+  }
+
+  async function runSyncTarget(target, options = {}) {
     if (state.syncRunning.has(target)) return false;
     state.syncRunning.add(target);
+    renderSyncView();
 
-    const btn = document.querySelector(`.btn-sync-target[data-sync-target="${target}"]`);
-    const metaEl = document.querySelector(`[data-sync-meta="${target}"]`);
-    setButtonLoading(btn, true, "Syncing...");
+    const provider = SYNC_PROVIDERS.find((p) => p.id === target);
+    const displayName = provider ? provider.name : target;
 
     try {
       const data = await apiRequest("/api/sync", {
@@ -1491,6 +1832,12 @@
         `${data.mcp_servers_synced || 0} mcps`,
       ];
 
+      state.syncStatus[target] = {
+        state: "synced",
+        time: timeStr,
+        filesCount: files.length,
+      };
+
       state.syncLog.unshift({
         time: timeStr,
         target: data.target || target,
@@ -1499,22 +1846,25 @@
         files,
       });
 
-      if (metaEl) {
-        metaEl.textContent = `Synced ${timeStr}`;
-      }
-
       renderSyncLog();
-      showToast({
-        title: `Synced ${target}`,
-        detail: `Wrote ${files.length} file${files.length === 1 ? "" : "s"} (${summaryParts.join(
-          ", "
-        )})`,
-        type: "success",
-      });
+      if (!options.silentToast) {
+        showToast({
+          title: `Synced ${displayName}`,
+          detail: `Wrote ${files.length} file${files.length === 1 ? "" : "s"} (${summaryParts.join(
+            ", "
+          )})`,
+          type: "success",
+        });
+      }
       return true;
     } catch (err) {
       const timeStr = formatTime();
       const msg = err.rawMessage || err.message;
+      state.syncStatus[target] = {
+        state: "error",
+        time: timeStr,
+        error: msg,
+      };
       state.syncLog.unshift({
         time: timeStr,
         target,
@@ -1522,31 +1872,59 @@
         error: msg,
         files: [],
       });
-      if (metaEl) {
-        metaEl.textContent = "Failed";
-      }
       renderSyncLog();
-      showToast({
-        title: `Sync failed for ${target}`,
-        detail: msg,
-        type: "error",
-        duration: 5500,
-      });
+      if (!options.silentToast) {
+        showToast({
+          title: `Sync failed for ${displayName}`,
+          detail: msg,
+          type: "error",
+          duration: 5500,
+        });
+      }
       return false;
     } finally {
       state.syncRunning.delete(target);
-      setButtonLoading(btn, false, "Sync Now");
+      renderSyncView();
     }
   }
 
   async function runSyncAllTargets() {
-    setButtonLoading(dom.btnSyncAll, true, "Syncing All...");
+    if (state.syncBatchRunning) return;
+    const targets =
+      state.syncSelected.size > 0
+        ? SYNC_PROVIDERS.filter((p) => state.syncSelected.has(p.id)).map((p) => p.id)
+        : SYNC_PROVIDERS.map((p) => p.id);
+
+    if (targets.length === 0) return;
+
+    state.syncBatchRunning = true;
+    let succeeded = 0;
+    let failed = 0;
+    renderSyncView();
+
     try {
-      for (const target of ["opencode", "codex", "claude"]) {
-        await runSyncTarget(target);
+      for (let i = 0; i < targets.length; i += 1) {
+        setButtonLoading(dom.btnSyncAll, true, `Syncing ${i + 1}/${targets.length}...`);
+        const ok = await runSyncTarget(targets[i], { silentToast: targets.length > 1 });
+        if (ok) succeeded += 1;
+        else failed += 1;
+      }
+
+      if (targets.length > 1) {
+        showToast({
+          title:
+            failed === 0
+              ? `Synced ${succeeded} provider${succeeded === 1 ? "" : "s"}`
+              : `Batch sync finished (${succeeded} ok, ${failed} failed)`,
+          detail: "Check Sync Activity Log below for written file paths.",
+          type: failed === 0 ? "success" : "error",
+          duration: 4500,
+        });
       }
     } finally {
-      setButtonLoading(dom.btnSyncAll, false, "Sync All Targets");
+      state.syncBatchRunning = false;
+      setButtonLoading(dom.btnSyncAll, false);
+      renderSyncView();
     }
   }
 
@@ -2051,18 +2429,47 @@
           state.mcpsQuery = "";
           dom.mcpsSearch.value = "";
           setMcpsFilter("all");
+        } else if (act === "clear-sync-filters") {
+          state.syncQuery = "";
+          dom.syncSearch.value = "";
+          setSyncFilter("all");
         } else if (act === "update-registry") {
           handleUpdateRegistry();
         }
       }
     });
 
-    // Sync Panel actions
-    dom.syncButtons.forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const target = btn.dataset.syncTarget;
+    // Sync Panel filters, search & delegated card actions
+    dom.syncFilters.addEventListener("click", (e) => {
+      const pill = e.target.closest(".filter-pill");
+      if (!pill) return;
+      setSyncFilter(pill.dataset.syncCategory || "all");
+    });
+
+    dom.syncSearch.addEventListener("input", (e) => {
+      state.syncQuery = e.target.value;
+      renderSyncView();
+    });
+
+    dom.syncGrid.addEventListener("click", (e) => {
+      const syncBtn = e.target.closest("[data-sync-target]");
+      if (syncBtn) {
+        const target = syncBtn.dataset.syncTarget;
         if (target) runSyncTarget(target);
-      });
+        return;
+      }
+
+      const selectBtn = e.target.closest("[data-sync-select]");
+      if (selectBtn) {
+        const target = selectBtn.dataset.syncSelect;
+        if (target) toggleSyncSelection(target);
+      }
+    });
+
+    dom.btnSyncClearSelection.addEventListener("click", () => {
+      if (state.syncBatchRunning) return;
+      state.syncSelected.clear();
+      renderSyncView();
     });
 
     dom.btnSyncAll.addEventListener("click", runSyncAllTargets);
@@ -2165,6 +2572,9 @@
         } else if (state.view === "mcps") {
           dom.mcpsSearch.focus();
           dom.mcpsSearch.select();
+        } else if (state.view === "sync") {
+          dom.syncSearch.focus();
+          dom.syncSearch.select();
         } else {
           switchView("installed", { focusInput: "installed-search" });
         }
@@ -2185,6 +2595,7 @@
   // ------------------------------------------------------------------------
   async function init() {
     bindEvents();
+    renderSyncView();
 
     const initialHash = window.location.hash.replace(/^#/, "");
     if (dom.views[initialHash]) {

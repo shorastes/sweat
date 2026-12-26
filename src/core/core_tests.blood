@@ -23,11 +23,28 @@ test "cli parsing commands and global flags" {
     let p_sync = parse_cli(["sync", "OpenCode"])?
     assert p_sync.cmd == .Sync { target: "opencode" }
 
-    let p_sync_codex = parse_cli(["sync", "codex"])?
-    assert p_sync_codex.cmd == .Sync { target: "codex" }
+    let sync_cases: Vec<str> = [
+        "opencode",
+        "codex",
+        "claude",
+        "antigravity",
+        "hermes",
+        "cursor",
+        "grok",
+        "zcode",
+        "windsurf",
+        "copilot",
+        "gemini",
+        "cline",
+    ]
+    for target in sync_cases {
+        let parsed_t = parse_cli(["sync", target.clone()])?
+        assert parsed_t.cmd == .Sync { target: target.clone() }
+        assert help_text().contains(target)
+    }
 
-    let p_sync_claude = parse_cli(["sync", "claude"])?
-    assert p_sync_claude.cmd == .Sync { target: "claude" }
+    let p_sync_mixed = parse_cli(["sync", "AntiGravity"])?
+    assert p_sync_mixed.cmd == .Sync { target: "antigravity" }
 
     let bad_sync = try parse_cli(["sync", "unknown-agent"])
     assert bad_sync.is_err()
@@ -90,7 +107,7 @@ test "source parsing github variants and registry ids" {
 test "manifest yaml parse and deterministic round-trip" {
     let original = sweat.types.Manifest {
         version: 1,
-        registry_url: "https://raw.githubusercontent.com/sweat-hub/registry/main/registry.json",
+        registry_url: DEFAULT_REGISTRY_URL,
         instructions: [
             sweat.types.PackageItem {
                 id: "core-engineering",
@@ -172,6 +189,8 @@ test "manifest parses examples/sweat.yaml cleanly" {
         if std.sys.Fs.exists("examples/sweat.yaml")? {
             let m = read_manifest_file("examples/sweat.yaml")?
             assert m.version == 1
+            assert m.registry_url == "https://raw.githubusercontent.com/shorastes/sweat-registry/main/registry.json"
+            assert m.registry_url == DEFAULT_REGISTRY_URL
             assert m.instructions.len() == 2
             assert m.instructions[0].id == "core-engineering"
             assert m.instructions[0].enabled
@@ -389,10 +408,20 @@ test "cli end-to-end init update search list and sync workflow" {
         assert std.sys.Fs.exists(std.path.join(project_dir, ".claude/skills/blood/SKILL.md"))?
         assert std.sys.Fs.exists(std.path.join(project_dir, ".mcp.json"))?
 
+        assert run_cli(["--home", home_dir.clone(), "--manifest", manifest_path.clone(), "sync", "cursor"]) == 0
+        assert std.sys.Fs.exists(std.path.join(project_dir, ".cursor/skills/blood/SKILL.md"))?
+        assert std.sys.Fs.exists(std.path.join(project_dir, ".cursor/mcp.json"))?
+
+        assert run_cli(["--home", home_dir.clone(), "--manifest", manifest_path.clone(), "sync", "hermes"]) == 0
+        assert std.sys.Fs.exists(std.path.join(project_dir, ".hermes/skills/blood/SKILL.md"))?
+        assert std.sys.Fs.exists(std.path.join(project_dir, ".hermes/config.yaml"))?
+
         let hist = list_sync_history(std.path.join(home_dir, "index.db"), 10)?
-        assert hist.len() == 3
-        assert hist[0].target == "claude"
-        assert hist[1].target == "codex"
-        assert hist[2].target == "opencode"
+        assert hist.len() == 5
+        assert hist[0].target == "hermes"
+        assert hist[1].target == "cursor"
+        assert hist[2].target == "claude"
+        assert hist[3].target == "codex"
+        assert hist[4].target == "opencode"
     }
 }

@@ -1,7 +1,7 @@
 namespace sweat.core
 
 /// Default community registry URL written into new `sweat.yaml` manifests.
-pub const DEFAULT_REGISTRY_URL: str = "https://raw.githubusercontent.com/sweat-hub/registry/main/registry.json"
+pub const DEFAULT_REGISTRY_URL: str = "https://raw.githubusercontent.com/shorastes/sweat-registry/main/registry.json"
 
 /// Returns a clean default v1 manifest for `sweat init`.
 pub fn default_manifest() -> sweat.types.Manifest {

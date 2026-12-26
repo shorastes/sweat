@@ -439,6 +439,33 @@ test "ui api status items content toggle search update sync and errors" {
             assert std.sys.Fs.exists(std.path.join(proj_dir, ".opencode/skills/blood/SKILL.md"))?
             assert std.sys.Fs.exists(std.path.join(proj_dir, "opencode.json"))?
 
+            // Verify new providers work through POST /api/sync as well
+            let r_sync_cursor = http.call(
+                .Post,
+                "/api/sync",
+                "Content-Type: application/json",
+                "{\"target\":\"cursor\"}",
+            )
+            assert r_sync_cursor.status == 200u16
+            let cursor_resp = std.json.decode<SyncResp>(response_body_text(r_sync_cursor)?)?
+            assert cursor_resp.ok
+            assert cursor_resp.data.target == "cursor"
+            assert std.sys.Fs.exists(std.path.join(proj_dir, ".cursor/rules/sweat.mdc"))?
+            assert std.sys.Fs.exists(std.path.join(proj_dir, ".cursor/mcp.json"))?
+
+            let r_sync_copilot = http.call(
+                .Post,
+                "/api/sync",
+                "Content-Type: application/json",
+                "{\"target\":\"copilot\"}",
+            )
+            assert r_sync_copilot.status == 200u16
+            let copilot_resp = std.json.decode<SyncResp>(response_body_text(r_sync_copilot)?)?
+            assert copilot_resp.ok
+            assert copilot_resp.data.target == "copilot"
+            assert std.sys.Fs.exists(std.path.join(proj_dir, ".github/copilot-instructions.md"))?
+            assert std.sys.Fs.exists(std.path.join(proj_dir, ".vscode/mcp.json"))?
+
             // 8. Error envelopes (400 / 404 / 405)
             let r_405 = http.call(.Post, "/api/status")
             assert r_405.status == 405u16

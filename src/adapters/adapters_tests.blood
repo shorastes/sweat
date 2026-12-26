@@ -3,7 +3,7 @@ namespace sweat.adapters
 priv fn sample_manifest() -> sweat.types.Manifest {
     sweat.types.Manifest {
         version: 1,
-        registry_url: "https://raw.githubusercontent.com/sweat-hub/registry/main/registry.json",
+        registry_url: "https://raw.githubusercontent.com/shorastes/sweat-registry/main/registry.json",
         instructions: [
             sweat.types.PackageItem {
                 id: "core-engineering",
@@ -462,5 +462,482 @@ test "adapters support current working directory '.' as project_dir" {
         assert std.sys.Fs.exists("AGENTS.md")?
         assert std.sys.Fs.exists(".opencode/skills/blood/SKILL.md")?
         assert std.sys.Fs.exists("opencode.json")?
+    }
+}
+
+test "antigravity sync exports dual instructions, .agents/skills, .agents/plugins, and .gemini/antigravity/mcp_config.json" {
+    provide { std.sys.MemFs } {
+        let pkgs = "/home/user/.sweat/packages"
+        let proj = "/work/ag-demo"
+        seed_packages(pkgs)?
+        std.sys.Fs.make_dir_all("$proj/.gemini/antigravity")?
+        std.sys.write_text("$proj/AGENTS.md", "# Existing Agents Notes\n")?
+        std.sys.write_text("$proj/.gemini/antigravity/mcp_config.json", "{\n  \"existingKey\": \"keep\"\n}\n")?
+
+        let summary = sync_antigravity(sample_manifest(), pkgs, proj)?
+        assert summary.target == "antigravity"
+        assert summary.instructions_synced == 1u64
+        assert summary.skills_synced == 1u64
+        assert summary.plugins_synced == 1u64
+        assert summary.mcp_servers_synced == 3u64
+        assert summary.files_written.contains(".agents/rules/sweat.md")
+        assert summary.files_written.contains("AGENTS.md")
+        assert summary.files_written.contains(".agents/skills/blood/SKILL.md")
+        assert summary.files_written.contains(".agents/skills/blood/references/language.md")
+        assert summary.files_written.contains(".agents/plugins/git-guard/hook.sh")
+        assert summary.files_written.contains(".gemini/antigravity/mcp_config.json")
+
+        let rules_md = std.sys.Fs.read_text("$proj/.agents/rules/sweat.md")?
+        assert rules_md.contains("<!-- sweat:start -->")
+        assert rules_md.contains("## core-engineering")
+        assert !rules_md.contains("DISABLED_SECRET_INSTRUCTION")
+
+        let agents_md = std.sys.Fs.read_text("$proj/AGENTS.md")?
+        assert agents_md.starts_with("# Existing Agents Notes\n")
+        assert agents_md.contains("<!-- sweat:start -->")
+        assert agents_md.contains("## core-engineering")
+        assert !agents_md.contains("DISABLED_SECRET_INSTRUCTION")
+
+        assert !std.sys.Fs.exists("$proj/.agents/skills/inactive-skill/SKILL.md")?
+        assert !std.sys.Fs.exists("$proj/.agents/plugins/disabled-plugin/hook.sh")?
+
+        let mcp_first = std.sys.Fs.read_text("$proj/.gemini/antigravity/mcp_config.json")?
+        let mcp_bytes = std.bytes.of_str(mcp_first)
+        let root = std.json.Cursor.new(mcp_bytes.view_of())
+        assert root.field("existingKey")?.as_str()? == "keep"
+        let servers = root.field("mcpServers")?
+        assert servers.field("filesystem")?.field("command")?.as_str()? == "npx"
+        assert servers.field("github")?.field("env")?.field("GITHUB_PERSONAL_ACCESS_TOKEN")?.as_str()? == r"${GITHUB_TOKEN}"
+        assert servers.field("remote-docs")?.field("type")?.as_str()? == "http"
+        assert servers.field("remote-docs")?.field("url")?.as_str()? == "https://mcp.example.com/sse"
+        assert servers.opt_field("disabled-mcp")?.is_none()
+
+        let _ = sync_antigravity(sample_manifest(), pkgs, proj)?
+        assert std.sys.Fs.read_text("$proj/.agents/rules/sweat.md")? == rules_md
+        assert std.sys.Fs.read_text("$proj/AGENTS.md")? == agents_md
+        assert std.sys.Fs.read_text("$proj/.gemini/antigravity/mcp_config.json")? == mcp_first
+    }
+}
+
+test "hermes sync exports AGENTS.md, .hermes/skills, .hermes/plugins, and managed .hermes/config.yaml" {
+    provide { std.sys.MemFs } {
+        let pkgs = "/home/user/.sweat/packages"
+        let proj = "/work/hermes-demo"
+        seed_packages(pkgs)?
+        std.sys.Fs.make_dir_all("$proj/.hermes")?
+        std.sys.write_text("$proj/.hermes/config.yaml", "model: anthropic/claude-sonnet-4-5\n")?
+
+        let summary = sync_hermes(sample_manifest(), pkgs, proj)?
+        assert summary.target == "hermes"
+        assert summary.instructions_synced == 1u64
+        assert summary.skills_synced == 1u64
+        assert summary.plugins_synced == 1u64
+        assert summary.mcp_servers_synced == 3u64
+        assert summary.files_written.contains("AGENTS.md")
+        assert summary.files_written.contains(".hermes/skills/blood/SKILL.md")
+        assert summary.files_written.contains(".hermes/plugins/git-guard/hook.sh")
+        assert summary.files_written.contains(".hermes/config.yaml")
+
+        let cfg_first = std.sys.Fs.read_text("$proj/.hermes/config.yaml")?
+        assert cfg_first.starts_with("model: anthropic/claude-sonnet-4-5\n")
+        assert cfg_first.contains("# sweat:start")
+        assert cfg_first.contains("# sweat:end")
+        assert cfg_first.contains("mcp_servers:")
+        assert cfg_first.contains("command: npx")
+        assert cfg_first.contains(r#"GITHUB_PERSONAL_ACCESS_TOKEN: "${GITHUB_TOKEN}""#)
+        assert cfg_first.contains("url: https://mcp.example.com/sse")
+        assert !cfg_first.contains("disabled-mcp")
+
+        // Verify emitted YAML parses cleanly with Blood's YAML parser
+        let doc = yaml.parse(cfg_first)?
+        let .Some(root_raw) = doc.root_id() else { assert false }
+        let root_node = doc.resolve(root_raw) ?? root_raw
+        let root_map = if doc.kind(root_node) is .Doc {
+            let .Some(ch) = doc.first_child(root_node) else { assert false }
+            doc.resolve(ch) ?? ch
+        } else {
+            root_node
+        }
+        assert doc.get(root_map, "model").is_some()
+        let .Some(mcp_node) = doc.get(root_map, "mcp_servers") else { assert false }
+        let mcp_map = doc.resolve(mcp_node) ?? mcp_node
+        assert doc.get(mcp_map, "filesystem").is_some()
+        assert doc.get(mcp_map, "github").is_some()
+        assert doc.get(mcp_map, "remote-docs").is_some()
+        assert doc.get(mcp_map, "disabled-mcp").is_none()
+
+        // Idempotency
+        let _ = sync_hermes(sample_manifest(), pkgs, proj)?
+        assert std.sys.Fs.read_text("$proj/.hermes/config.yaml")? == cfg_first
+
+        // Clearing removes only the managed block
+        let empty = sweat.types.Manifest {
+            version: 1,
+            registry_url: "",
+            instructions: [],
+            skills: [],
+            plugins: [],
+            mcp_servers: [],
+        }
+        let _ = sync_hermes(empty, pkgs, proj)?
+        assert std.sys.Fs.read_text("$proj/.hermes/config.yaml")? == "model: anthropic/claude-sonnet-4-5\n"
+    }
+}
+
+test "cursor sync exports .cursor/rules/sweat.mdc with frontmatter, skills, plugins, and .cursor/mcp.json" {
+    provide { std.sys.MemFs } {
+        let pkgs = "/home/user/.sweat/packages"
+        let proj = "/work/cursor-demo"
+        seed_packages(pkgs)?
+        std.sys.Fs.make_dir_all(proj)?
+
+        let summary = sync_cursor(sample_manifest(), pkgs, proj)?
+        assert summary.target == "cursor"
+        assert summary.instructions_synced == 1u64
+        assert summary.skills_synced == 1u64
+        assert summary.plugins_synced == 1u64
+        assert summary.mcp_servers_synced == 3u64
+        assert summary.files_written.contains(".cursor/rules/sweat.mdc")
+        assert summary.files_written.contains(".cursor/skills/blood/SKILL.md")
+        assert summary.files_written.contains(".cursor/plugins/git-guard/hook.sh")
+        assert summary.files_written.contains(".cursor/mcp.json")
+
+        let mdc_first = std.sys.Fs.read_text("$proj/.cursor/rules/sweat.mdc")?
+        assert mdc_first.starts_with("---\ndescription: Sweat Hub managed project instructions\nalwaysApply: true\n---\n")
+        assert mdc_first.contains("<!-- sweat:start -->")
+        assert mdc_first.contains("## core-engineering")
+        assert !mdc_first.contains("DISABLED_SECRET_INSTRUCTION")
+
+        let mcp_text = std.sys.Fs.read_text("$proj/.cursor/mcp.json")?
+        let mcp_bytes = std.bytes.of_str(mcp_text)
+        let root = std.json.Cursor.new(mcp_bytes.view_of())
+        let servers = root.field("mcpServers")?
+        assert servers.field("filesystem")?.field("command")?.as_str()? == "npx"
+        assert servers.field("remote-docs")?.field("type")?.as_str()? == "http"
+        assert servers.opt_field("disabled-mcp")?.is_none()
+
+        // Idempotency does not duplicate MDC frontmatter
+        let _ = sync_cursor(sample_manifest(), pkgs, proj)?
+        assert std.sys.Fs.read_text("$proj/.cursor/rules/sweat.mdc")? == mdc_first
+
+        // Custom existing frontmatter is preserved verbatim
+        let proj2 = "/work/cursor-custom"
+        std.sys.Fs.make_dir_all("$proj2/.cursor/rules")?
+        std.sys.write_text(
+            "$proj2/.cursor/rules/sweat.mdc",
+            "---\ndescription: Custom Cursor Rule\nalwaysApply: false\n---\n\n# Local Note\n",
+        )?
+        let _ = sync_cursor(sample_manifest(), pkgs, proj2)?
+        let custom_mdc = std.sys.Fs.read_text("$proj2/.cursor/rules/sweat.mdc")?
+        assert custom_mdc.starts_with("---\ndescription: Custom Cursor Rule\nalwaysApply: false\n---\n\n# Local Note\n")
+        assert custom_mdc.contains("<!-- sweat:start -->")
+    }
+}
+
+test "grok sync exports AGENTS.md, .grok/skills, .grok/plugins, and .grok/config.toml" {
+    provide { std.sys.MemFs } {
+        let pkgs = "/home/user/.sweat/packages"
+        let proj = "/work/grok-demo"
+        seed_packages(pkgs)?
+        std.sys.Fs.make_dir_all("$proj/.grok")?
+        std.sys.write_text("$proj/.grok/config.toml", "model = \"grok-4\"\n")?
+
+        let summary = sync_grok(sample_manifest(), pkgs, proj)?
+        assert summary.target == "grok"
+        assert summary.instructions_synced == 1u64
+        assert summary.skills_synced == 1u64
+        assert summary.plugins_synced == 1u64
+        assert summary.mcp_servers_synced == 3u64
+        assert summary.files_written.contains("AGENTS.md")
+        assert summary.files_written.contains(".grok/skills/blood/SKILL.md")
+        assert summary.files_written.contains(".grok/plugins/git-guard/hook.sh")
+        assert summary.files_written.contains(".grok/config.toml")
+
+        let toml_first = std.sys.Fs.read_text("$proj/.grok/config.toml")?
+        assert toml_first.contains("model = \"grok-4\"")
+        assert toml_first.contains("# sweat:start")
+        assert toml_first.contains("sweat sync grok")
+        assert toml_first.contains("[mcp_servers.filesystem]")
+        assert toml_first.contains("command = \"npx\"")
+        assert toml_first.contains("[mcp_servers.github.env]")
+        assert toml_first.contains("[mcp_servers.remote-docs]")
+        assert toml_first.contains("url = \"https://mcp.example.com/sse\"")
+        assert !toml_first.contains("disabled-mcp")
+
+        let _ = sync_grok(sample_manifest(), pkgs, proj)?
+        assert std.sys.Fs.read_text("$proj/.grok/config.toml")? == toml_first
+    }
+}
+
+test "zcode sync exports AGENTS.md, .zcode/skills, .zcode/plugins, and nested mcp.servers in .zcode/config.json" {
+    provide { std.sys.MemFs } {
+        let pkgs = "/home/user/.sweat/packages"
+        let proj = "/work/zcode-demo"
+        seed_packages(pkgs)?
+        std.sys.Fs.make_dir_all("$proj/.zcode")?
+        std.sys.write_text(
+            "$proj/.zcode/config.json",
+            "{\n  \"theme\": \"dark\",\n  \"mcp\": {\n    \"timeoutMs\": 30000,\n    \"servers\": {\n      \"stale\": { \"type\": \"stdio\", \"command\": \"old\", \"args\": [], \"enabled\": true }\n    }\n  }\n}\n",
+        )?
+
+        let summary = sync_zcode(sample_manifest(), pkgs, proj)?
+        assert summary.target == "zcode"
+        assert summary.instructions_synced == 1u64
+        assert summary.skills_synced == 1u64
+        assert summary.plugins_synced == 1u64
+        assert summary.mcp_servers_synced == 3u64
+        assert summary.files_written.contains("AGENTS.md")
+        assert summary.files_written.contains(".zcode/skills/blood/SKILL.md")
+        assert summary.files_written.contains(".zcode/plugins/git-guard/hook.sh")
+        assert summary.files_written.contains(".zcode/config.json")
+
+        let cfg_first = std.sys.Fs.read_text("$proj/.zcode/config.json")?
+        let cfg_bytes = std.bytes.of_str(cfg_first)
+        let root = std.json.Cursor.new(cfg_bytes.view_of())
+        assert root.field("theme")?.as_str()? == "dark"
+        let mcp = root.field("mcp")?
+        assert mcp.field("timeoutMs")?.as_i64()? == 30000
+        let servers = mcp.field("servers")?
+        assert servers.opt_field("stale")?.is_none()
+        assert servers.opt_field("disabled-mcp")?.is_none()
+
+        let fs_srv = servers.field("filesystem")?
+        assert fs_srv.field("type")?.as_str()? == "stdio"
+        assert fs_srv.field("command")?.as_str()? == "npx"
+        assert fs_srv.field("args")?.index(0u64)?.as_str()? == "-y"
+        assert fs_srv.field("enabled")?.as_bool()? == true
+
+        let gh_srv = servers.field("github")?
+        assert gh_srv.field("type")?.as_str()? == "stdio"
+        assert gh_srv.field("env")?.field("GITHUB_PERSONAL_ACCESS_TOKEN")?.as_str()? == r"${GITHUB_TOKEN}"
+        assert gh_srv.field("enabled")?.as_bool()? == true
+
+        let rem_srv = servers.field("remote-docs")?
+        assert rem_srv.field("type")?.as_str()? == "http"
+        assert rem_srv.field("url")?.as_str()? == "https://mcp.example.com/sse"
+        assert rem_srv.field("enabled")?.as_bool()? == true
+
+        let _ = sync_zcode(sample_manifest(), pkgs, proj)?
+        assert std.sys.Fs.read_text("$proj/.zcode/config.json")? == cfg_first
+    }
+}
+
+test "windsurf sync exports .windsurf/rules/sweat.md, skills, plugins, and .windsurf/mcp_config.json" {
+    provide { std.sys.MemFs } {
+        let pkgs = "/home/user/.sweat/packages"
+        let proj = "/work/windsurf-demo"
+        seed_packages(pkgs)?
+        std.sys.Fs.make_dir_all(proj)?
+
+        let summary = sync_windsurf(sample_manifest(), pkgs, proj)?
+        assert summary.target == "windsurf"
+        assert summary.instructions_synced == 1u64
+        assert summary.skills_synced == 1u64
+        assert summary.plugins_synced == 1u64
+        assert summary.mcp_servers_synced == 3u64
+        assert summary.files_written.contains(".windsurf/rules/sweat.md")
+        assert summary.files_written.contains(".windsurf/skills/blood/SKILL.md")
+        assert summary.files_written.contains(".windsurf/plugins/git-guard/hook.sh")
+        assert summary.files_written.contains(".windsurf/mcp_config.json")
+
+        let rules = std.sys.Fs.read_text("$proj/.windsurf/rules/sweat.md")?
+        assert rules.contains("## core-engineering")
+        assert !rules.contains("DISABLED_SECRET_INSTRUCTION")
+
+        let mcp_text = std.sys.Fs.read_text("$proj/.windsurf/mcp_config.json")?
+        let mcp_bytes = std.bytes.of_str(mcp_text)
+        let root = std.json.Cursor.new(mcp_bytes.view_of())
+        let servers = root.field("mcpServers")?
+        assert servers.field("filesystem")?.field("command")?.as_str()? == "npx"
+        assert servers.field("remote-docs")?.field("url")?.as_str()? == "https://mcp.example.com/sse"
+        assert servers.opt_field("disabled-mcp")?.is_none()
+    }
+}
+
+test "copilot sync exports .github/copilot-instructions.md, skills, plugins, and .vscode/mcp.json servers" {
+    provide { std.sys.MemFs } {
+        let pkgs = "/home/user/.sweat/packages"
+        let proj = "/work/copilot-demo"
+        seed_packages(pkgs)?
+        std.sys.Fs.make_dir_all("$proj/.vscode")?
+        std.sys.write_text("$proj/.vscode/mcp.json", "{\n  \"inputs\": [{ \"id\": \"gh_token\", \"type\": \"promptString\" }]\n}\n")?
+
+        let summary = sync_copilot(sample_manifest(), pkgs, proj)?
+        assert summary.target == "copilot"
+        assert summary.instructions_synced == 1u64
+        assert summary.skills_synced == 1u64
+        assert summary.plugins_synced == 1u64
+        assert summary.mcp_servers_synced == 3u64
+        assert summary.files_written.contains(".github/copilot-instructions.md")
+        assert summary.files_written.contains(".github/skills/blood/SKILL.md")
+        assert summary.files_written.contains(".github/plugins/git-guard/hook.sh")
+        assert summary.files_written.contains(".vscode/mcp.json")
+
+        let instr = std.sys.Fs.read_text("$proj/.github/copilot-instructions.md")?
+        assert instr.contains("<!-- sweat:start -->")
+        assert instr.contains("## core-engineering")
+        assert !instr.contains("DISABLED_SECRET_INSTRUCTION")
+
+        let mcp_first = std.sys.Fs.read_text("$proj/.vscode/mcp.json")?
+        let mcp_bytes = std.bytes.of_str(mcp_first)
+        let root = std.json.Cursor.new(mcp_bytes.view_of())
+        assert root.field("inputs")?.index(0u64)?.field("id")?.as_str()? == "gh_token"
+        let servers = root.field("servers")?
+        let fs_srv = servers.field("filesystem")?
+        assert fs_srv.field("type")?.as_str()? == "stdio"
+        assert fs_srv.field("command")?.as_str()? == "npx"
+        assert fs_srv.field("args")?.index(0u64)?.as_str()? == "-y"
+        let gh_srv = servers.field("github")?
+        assert gh_srv.field("type")?.as_str()? == "stdio"
+        assert gh_srv.field("env")?.field("GITHUB_PERSONAL_ACCESS_TOKEN")?.as_str()? == r"${GITHUB_TOKEN}"
+        let rem_srv = servers.field("remote-docs")?
+        assert rem_srv.field("type")?.as_str()? == "http"
+        assert rem_srv.field("url")?.as_str()? == "https://mcp.example.com/sse"
+        assert servers.opt_field("disabled-mcp")?.is_none()
+
+        let _ = sync_copilot(sample_manifest(), pkgs, proj)?
+        assert std.sys.Fs.read_text("$proj/.vscode/mcp.json")? == mcp_first
+    }
+}
+
+test "gemini sync exports GEMINI.md, .gemini/skills, .gemini/plugins, and preserves .gemini/settings.json" {
+    provide { std.sys.MemFs } {
+        let pkgs = "/home/user/.sweat/packages"
+        let proj = "/work/gemini-demo"
+        seed_packages(pkgs)?
+        std.sys.Fs.make_dir_all("$proj/.gemini")?
+        std.sys.write_text("$proj/.gemini/settings.json", "{\n  \"theme\": \"Default\",\n  \"selectedAuthType\": \"oauth-personal\"\n}\n")?
+
+        let summary = sync_gemini(sample_manifest(), pkgs, proj)?
+        assert summary.target == "gemini"
+        assert summary.instructions_synced == 1u64
+        assert summary.skills_synced == 1u64
+        assert summary.plugins_synced == 1u64
+        assert summary.mcp_servers_synced == 3u64
+        assert summary.files_written.contains("GEMINI.md")
+        assert summary.files_written.contains(".gemini/skills/blood/SKILL.md")
+        assert summary.files_written.contains(".gemini/plugins/git-guard/hook.sh")
+        assert summary.files_written.contains(".gemini/settings.json")
+
+        let gemini_md = std.sys.Fs.read_text("$proj/GEMINI.md")?
+        assert gemini_md.contains("## core-engineering")
+        assert !gemini_md.contains("DISABLED_SECRET_INSTRUCTION")
+
+        let cfg_first = std.sys.Fs.read_text("$proj/.gemini/settings.json")?
+        let cfg_bytes = std.bytes.of_str(cfg_first)
+        let root = std.json.Cursor.new(cfg_bytes.view_of())
+        assert root.field("theme")?.as_str()? == "Default"
+        assert root.field("selectedAuthType")?.as_str()? == "oauth-personal"
+        let servers = root.field("mcpServers")?
+        assert servers.field("filesystem")?.field("command")?.as_str()? == "npx"
+        assert servers.field("remote-docs")?.field("type")?.as_str()? == "http"
+        assert servers.opt_field("disabled-mcp")?.is_none()
+
+        let _ = sync_gemini(sample_manifest(), pkgs, proj)?
+        assert std.sys.Fs.read_text("$proj/.gemini/settings.json")? == cfg_first
+    }
+}
+
+test "cline sync exports .clinerules/sweat.md, .cline/skills, .cline/plugins, and .cline/mcp.json" {
+    provide { std.sys.MemFs } {
+        let pkgs = "/home/user/.sweat/packages"
+        let proj = "/work/cline-demo"
+        seed_packages(pkgs)?
+        std.sys.Fs.make_dir_all(proj)?
+
+        let summary = sync_cline(sample_manifest(), pkgs, proj)?
+        assert summary.target == "cline"
+        assert summary.instructions_synced == 1u64
+        assert summary.skills_synced == 1u64
+        assert summary.plugins_synced == 1u64
+        assert summary.mcp_servers_synced == 3u64
+        assert summary.files_written.contains(".clinerules/sweat.md")
+        assert summary.files_written.contains(".cline/skills/blood/SKILL.md")
+        assert summary.files_written.contains(".cline/plugins/git-guard/hook.sh")
+        assert summary.files_written.contains(".cline/mcp.json")
+
+        let rules = std.sys.Fs.read_text("$proj/.clinerules/sweat.md")?
+        assert rules.contains("<!-- sweat:start -->")
+        assert rules.contains("## core-engineering")
+        assert !rules.contains("DISABLED_SECRET_INSTRUCTION")
+
+        let mcp_text = std.sys.Fs.read_text("$proj/.cline/mcp.json")?
+        let mcp_bytes = std.bytes.of_str(mcp_text)
+        let root = std.json.Cursor.new(mcp_bytes.view_of())
+        let servers = root.field("mcpServers")?
+        assert servers.field("filesystem")?.field("command")?.as_str()? == "npx"
+        assert servers.field("github")?.field("env")?.field("GITHUB_PERSONAL_ACCESS_TOKEN")?.as_str()? == r"${GITHUB_TOKEN}"
+        assert servers.field("remote-docs")?.field("url")?.as_str()? == "https://mcp.example.com/sse"
+        assert servers.opt_field("disabled-mcp")?.is_none()
+    }
+}
+
+test "sync_target supports all 12 providers and guards traversal ids" {
+    provide { std.sys.MemFs } {
+        let all_targets: Vec<str> = [
+            "opencode",
+            "codex",
+            "claude",
+            "antigravity",
+            "hermes",
+            "cursor",
+            "grok",
+            "zcode",
+            "windsurf",
+            "copilot",
+            "gemini",
+            "cline",
+        ]
+        for t in all_targets {
+            assert is_supported_target(t)
+        }
+        assert !is_supported_target("unknown")
+
+        let pkgs = "/home/user/.sweat/packages"
+        let proj = "/work/dispatch-demo"
+        seed_packages(pkgs)?
+        std.sys.Fs.make_dir_all(proj)?
+
+        let s_zcode = sync_target("zcode", sample_manifest(), pkgs, proj)?
+        assert s_zcode.target == "zcode"
+        assert std.sys.Fs.exists("$proj/.zcode/config.json")?
+
+        let bad_mcp = sweat.types.Manifest {
+            version: 1,
+            registry_url: "",
+            instructions: [],
+            skills: [],
+            plugins: [],
+            mcp_servers: [
+                sweat.types.McpServer {
+                    id: "../evil",
+                    command: "npx",
+                    args: [],
+                    env: [],
+                    url: "",
+                    enabled: true,
+                    description: "bad",
+                },
+            ],
+        }
+        let hermes_rejected = try {
+            let _ = sync_hermes(bad_mcp, pkgs, proj)?
+            false
+        } catch {
+            std.sys.IoError { kind: .Invalid, .. } => true,
+            std.sys.IoError { .. } => false,
+            std.Malformed { .. } => false,
+        }
+        assert hermes_rejected
+
+        let copilot_rejected = try {
+            let _ = sync_copilot(bad_mcp, pkgs, proj)?
+            false
+        } catch {
+            std.sys.IoError { kind: .Invalid, .. } => true,
+            std.sys.IoError { .. } => false,
+            std.Malformed { .. } => false,
+        }
+        assert copilot_rejected
     }
 }

@@ -13,6 +13,24 @@ priv struct ManagedMarkers {
 priv struct InstructionTarget {
     target: str
     filename: str
+    frontmatter: str = ""
+}
+
+@derive(Copy, Eq)
+priv enum McpJsonEntryKind {
+    StandardMcpServers
+    CopilotServers
+    ZcodeNestedServers
+}
+
+priv struct McpJsonTarget {
+    rel_path: str
+    entry_kind: McpJsonEntryKind
+}
+
+priv struct TomlMcpTarget {
+    target: str
+    rel_path: str
 }
 
 priv struct JsonMergeSpec {
@@ -81,11 +99,39 @@ priv fn path_basename(p: str) -> str {
     p[start..p.len()].clone()
 }
 
+/// Returns the parent directory of a slash- or backslash-delimited path, or `""` if none.
+priv fn path_parent(p: str) -> str {
+    if p.is_empty() {
+        return ""
+    }
+    let last_sep: u64 = 0
+    let found = false
+    for i in 0..p.len() {
+        let b = p.byte(i)
+        if b == '/' || b == '\\' {
+            last_sep = i
+            found = true
+        }
+    }
+    if !found {
+        return ""
+    }
+    if last_sep == 0u64 {
+        return "/"
+    }
+    p[0..last_sep].clone()
+}
+
 /// Creates `dir` (and parents) unless it is empty or `"."`.
 priv fn ensure_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     if !dir.is_empty() && dir != "." {
         std.sys.Fs.make_dir_all(dir)?
     }
+}
+
+/// Ensures the parent directory of `file_path` exists.
+priv fn ensure_parent_dir(file_path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    ensure_dir(path_parent(file_path))?
 }
 
 /// Returns true when `path` exists and is a regular file.
@@ -302,8 +348,18 @@ priv fn sync_instructions_file(
 
     out.push_str(MD_END_MARKER)
     let section = out.to_str()?
-    let merged = merge_managed_section(existing, markers, section)
-    ensure_dir(project_dir)?
+    let base_existing = if !dest.frontmatter.is_empty() && !existing.starts_with("---") {
+        if existing.trim().is_empty() {
+            dest.frontmatter.clone()
+        } else {
+            let clean_ex = trim_leading_newlines(existing)
+            "${dest.frontmatter}\n\n$clean_ex"
+        }
+    } else {
+        existing
+    }
+    let merged = merge_managed_section(base_existing, markers, section)
+    ensure_parent_dir(target_path)?
     std.sys.write_text(target_path, merged)?
     files_written.push(dest.filename.clone())
     count
@@ -606,5 +662,289 @@ priv fn push_toml_key(mut out: std.bytes.Bytes, k: str) {
         out.push_str(k)
     } else {
         push_toml_string(mut out, k)
+    }
+}
+
+/// Extracts the raw JSON text of a nested object field `field_name` from `existing_text`,
+/// returning `""` when the file is empty or the field is absent/non-object.
+priv fn extract_json_object_field(
+    existing_text: str,
+    field_name: str,
+) -> str fails { std.Malformed } {
+    if existing_text.trim().is_empty() {
+        return ""
+    }
+    let bytes = std.bytes.of_str(existing_text)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let kind = cursor.kind() catch { e => fail std.Malformed { at: e.offset() } }
+    if kind != std.json.Kind.Object {
+        fail std.Malformed { at: cursor.offset() }
+    }
+    let found = std.bytes.Bytes.new()
+    try {
+        while cursor.next_field()? is .Some(field) {
+            let key = field.key_str()?
+            if key == field_name {
+                let val_kind = field.value.kind()?
+                if val_kind == std.json.Kind.Object {
+                    let raw = field.value.raw()?
+                    found.push_bytes(raw)
+                } else {
+                    let _ = field.value.raw()?
+                }
+            } else {
+                let _ = field.value.raw()?
+            }
+        }
+    } catch {
+        e => fail std.Malformed { at: e.offset() }
+    }
+    if found.is_empty() {
+        return ""
+    }
+    found.to_str()?
+}
+
+/// Exports enabled MCP servers into a JSON configuration file in `StandardMcpServers`,
+/// `CopilotServers`, or `ZcodeNestedServers` format, preserving all sibling keys verbatim.
+priv fn sync_mcp_json_file(
+    manifest: sweat.types.Manifest,
+    project_dir: str,
+    dest: McpJsonTarget,
+    mut files_written: Vec<str>,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let include_stdio_type = match dest.entry_kind {
+        .StandardMcpServers => false,
+        .CopilotServers => true,
+        .ZcodeNestedServers => true,
+    }
+    let include_enabled = match dest.entry_kind {
+        .ZcodeNestedServers => true,
+        _ => false,
+    }
+
+    let mcp_buf = std.bytes.Bytes.new()
+    mcp_buf.push_str("{")
+    let count: u64 = 0
+
+    for server in manifest.mcp_servers {
+        if !server.enabled {
+            continue
+        }
+        validate_item_id(server.id)?
+        if count > 0u64 {
+            mcp_buf.push_str(",")
+        }
+        std.json.push_str(mut mcp_buf, server.id)
+        mcp_buf.push_str(":{")
+        if !server.url.is_empty() {
+            mcp_buf.push_str("\"type\":\"http\",\"url\":")
+            std.json.push_str(mut mcp_buf, server.url)
+            if !server.env.is_empty() {
+                mcp_buf.push_str(",\"env\":")
+                push_json_env_object(mut mcp_buf, server.env)
+            }
+        } else {
+            if include_stdio_type {
+                mcp_buf.push_str("\"type\":\"stdio\",")
+            }
+            mcp_buf.push_str("\"command\":")
+            std.json.push_str(mut mcp_buf, server.command)
+            mcp_buf.push_str(",\"args\":")
+            push_json_str_array(mut mcp_buf, server.args)
+            if !server.env.is_empty() {
+                mcp_buf.push_str(",\"env\":")
+                push_json_env_object(mut mcp_buf, server.env)
+            }
+        }
+        if include_enabled {
+            mcp_buf.push_str(",\"enabled\":true")
+        }
+        mcp_buf.push_str("}")
+        count += 1u64
+    }
+    mcp_buf.push_str("}")
+
+    let cfg_path = path_join(project_dir, dest.rel_path)
+    let exists = std.sys.Fs.exists(cfg_path)?
+    if count == 0u64 && !exists {
+        return 0u64
+    }
+
+    let existing = if exists { std.sys.Fs.read_text(cfg_path)? } else { "" }
+    let servers_json = mcp_buf.to_str()?
+    let merged = match dest.entry_kind {
+        .StandardMcpServers => merge_json_object_field(
+            existing,
+            JsonMergeSpec {
+                target_key: "mcpServers",
+                default_extra_key: "",
+                default_extra_val_json: "",
+            },
+            servers_json,
+        )?,
+        .CopilotServers => merge_json_object_field(
+            existing,
+            JsonMergeSpec {
+                target_key: "servers",
+                default_extra_key: "",
+                default_extra_val_json: "",
+            },
+            servers_json,
+        )?,
+        .ZcodeNestedServers => {
+            let existing_mcp = extract_json_object_field(existing, "mcp")?
+            let merged_mcp = merge_json_object_field(
+                existing_mcp,
+                JsonMergeSpec {
+                    target_key: "servers",
+                    default_extra_key: "",
+                    default_extra_val_json: "",
+                },
+                servers_json,
+            )?
+            merge_json_object_field(
+                existing,
+                JsonMergeSpec {
+                    target_key: "mcp",
+                    default_extra_key: "",
+                    default_extra_val_json: "",
+                },
+                merged_mcp,
+            )?
+        },
+    }
+
+    ensure_parent_dir(cfg_path)?
+    std.sys.write_text(cfg_path, merged)?
+    files_written.push(dest.rel_path.clone())
+    count
+}
+
+/// Exports enabled MCP servers into a TOML file (`[mcp_servers.<id>]`) inside managed `# sweat:start` / `# sweat:end` markers.
+priv fn sync_toml_mcp_file(
+    manifest: sweat.types.Manifest,
+    project_dir: str,
+    dest: TomlMcpTarget,
+    mut files_written: Vec<str>,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let cfg_path = path_join(project_dir, dest.rel_path)
+    let exists = std.sys.Fs.exists(cfg_path)?
+    let existing = if exists { std.sys.Fs.read_text(cfg_path)? } else { "" }
+
+    let out = std.bytes.Bytes.new()
+    let count: u64 = 0
+
+    for server in manifest.mcp_servers {
+        if !server.enabled {
+            continue
+        }
+        validate_item_id(server.id)?
+        if count == 0u64 {
+            out.push_str(TOML_START_MARKER)
+            out.push_str("\n# Managed by Sweat Hub (sweat sync ")
+            out.push_str(dest.target)
+            out.push_str("). Do not edit inside these markers.\n")
+        }
+        out.push_str("\n[mcp_servers.")
+        push_toml_key(mut out, server.id)
+        out.push_str("]\n")
+
+        if !server.url.is_empty() {
+            out.push_str("url = ")
+            push_toml_string(mut out, server.url)
+            out.push_str("\n")
+        } else {
+            out.push_str("command = ")
+            push_toml_string(mut out, server.command)
+            out.push_str("\nargs = [")
+            let first_arg = true
+            for arg in server.args {
+                if !first_arg {
+                    out.push_str(", ")
+                }
+                first_arg = false
+                push_toml_string(mut out, arg)
+            }
+            out.push_str("]\n")
+        }
+        out.push_str("enabled = true\n")
+
+        if !server.env.is_empty() {
+            out.push_str("\n[mcp_servers.")
+            push_toml_key(mut out, server.id)
+            out.push_str(".env]\n")
+            for pair in server.env {
+                push_toml_key(mut out, pair.key)
+                out.push_str(" = ")
+                push_toml_string(mut out, pair.value)
+                out.push_str("\n")
+            }
+        }
+        count += 1u64
+    }
+
+    let markers = ManagedMarkers { start: TOML_START_MARKER, end: TOML_END_MARKER }
+    if count == 0u64 {
+        if exists && existing.contains(TOML_START_MARKER) && existing.contains(TOML_END_MARKER) {
+            let cleared = merge_managed_section(existing, markers, "")
+            std.sys.write_text(cfg_path, cleared)?
+            files_written.push(dest.rel_path.clone())
+        }
+        return 0u64
+    }
+
+    out.push_str(TOML_END_MARKER)
+    let section = out.to_str()?
+    let merged = merge_managed_section(existing, markers, section)
+    ensure_parent_dir(cfg_path)?
+    std.sys.write_text(cfg_path, merged)?
+    files_written.push(dest.rel_path.clone())
+    count
+}
+
+/// Returns true when a YAML scalar requires double-quoting for safe emission.
+priv fn needs_yaml_quotes(s: str) -> bool {
+    if s.is_empty() {
+        return true
+    }
+    if s == "true" || s == "false" || s == "null" || s == "~" || s == "yes" || s == "no"
+        || s == "TRUE" || s == "FALSE" || s == "NULL" || s == "YES" || s == "NO"
+        || s == "True" || s == "False" || s == "Null" || s == "Yes" || s == "No"
+    {
+        return true
+    }
+    let first = s.byte(0u64)
+    let last = s.byte(s.len() - 1u64)
+    if first == 32u8 || last == 32u8 || first == 9u8 || last == 9u8 {
+        return true
+    }
+    if first == 45u8 || first == 63u8 || first == 58u8 || first == 44u8 || first == 91u8 || first == 93u8
+        || first == 123u8 || first == 125u8 || first == 35u8 || first == 38u8 || first == 42u8 || first == 33u8
+        || first == 124u8 || first == 62u8 || first == 39u8 || first == 34u8 || first == 37u8 || first == 64u8
+        || first == 96u8 || first == 36u8
+    {
+        return true
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 10u8 || b == 13u8 || b == 9u8 || b == 34u8 || b == 39u8 || b == 35u8 || b == 92u8
+            || b == 123u8 || b == 125u8 || b == 91u8 || b == 93u8 || b == 44u8 || b == 36u8
+        {
+            return true
+        }
+        if b == 58u8 && i + 1u64 < s.len() && s.byte(i + 1u64) == 32u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Appends a YAML scalar, double-quoting and escaping when required.
+priv fn push_yaml_scalar(mut out: std.bytes.Bytes, s: str) {
+    if needs_yaml_quotes(s) {
+        push_toml_string(mut out, s)
+    } else {
+        out.push_str(s)
     }
 }

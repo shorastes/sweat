@@ -8,9 +8,9 @@
   <strong>Written in Blood and Sweat</strong>
 </p>
 
-**Sweat Hub** is an open-source, local-first, zero-server **Agent Hub** for managing and syncing coding-agent instructions, skills, plugins, and MCP servers across **OpenCode**, **Codex**, and **Claude Code** from a single declarative `sweat.yaml` manifest.
+**Sweat Hub** is an open-source, local-first, zero-server **Agent Hub** for managing and syncing coding-agent instructions, skills, plugins, and MCP servers across **12 AI coding agents** — **OpenCode**, **OpenAI Codex**, **Claude Code**, **Antigravity**, **Hermes Agent**, **Cursor**, **Grok CLI**, **ZCode**, **Windsurf**, **GitHub Copilot**, **Gemini CLI**, and **Cline** — from a single declarative `sweat.yaml` manifest.
 
-No hosted backend. No vendor lock-in. No duplicated configs scattered across `.opencode/`, `.agents/`, `.codex/`, `.claude/`, `AGENTS.md`, `CLAUDE.md`, `opencode.json`, and `.mcp.json`.
+No hosted backend. No vendor lock-in. No duplicated configs scattered across `.opencode/`, `.agents/`, `.codex/`, `.claude/`, `.hermes/`, `.cursor/`, `.grok/`, `.zcode/`, `.windsurf/`, `.github/`, `.gemini/`, `.cline/`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, and per-tool MCP files.
 
 ---
 
@@ -18,11 +18,20 @@ No hosted backend. No vendor lock-in. No duplicated configs scattered across `.o
 
 Modern coding agents each expect their own directory layout and configuration format:
 
-| Target | Instructions | Skills | MCP Servers |
-| :--- | :--- | :--- | :--- |
-| **OpenCode** | `AGENTS.md` (managed section) | `.opencode/skills/<id>/SKILL.md` | `opencode.json` (`mcp`) |
-| **Codex** | `AGENTS.md` (managed section) | `.agents/skills/<id>/SKILL.md` | `.codex/config.toml` (`[mcp_servers.<id>]`) |
-| **Claude Code** | `CLAUDE.md` (managed section) | `.claude/skills/<id>/SKILL.md` | `.mcp.json` (`mcpServers`) |
+| Target | CLI ID | Instructions | Skills | MCP Servers |
+| :--- | :--- | :--- | :--- | :--- |
+| **OpenCode** | `opencode` | `AGENTS.md` (managed section) | `.opencode/skills/<id>/SKILL.md` | `opencode.json` (`mcp`) |
+| **OpenAI Codex** | `codex` | `AGENTS.md` (managed section) | `.agents/skills/<id>/SKILL.md` | `.codex/config.toml` (`[mcp_servers.<id>]`) |
+| **Claude Code** | `claude` | `CLAUDE.md` (managed section) | `.claude/skills/<id>/SKILL.md` | `.mcp.json` (`mcpServers`) |
+| **Antigravity** | `antigravity` | `.agents/rules/sweat.md` (+ `AGENTS.md`) | `.agents/skills/<id>/SKILL.md` | `.gemini/antigravity/mcp_config.json` (`mcpServers`) |
+| **Hermes Agent** | `hermes` | `AGENTS.md` (managed section) | `.hermes/skills/<id>/SKILL.md` | `.hermes/config.yaml` (managed `mcp_servers:`) |
+| **Cursor** | `cursor` | `.cursor/rules/sweat.mdc` (MDC frontmatter) | `.cursor/skills/<id>/SKILL.md` | `.cursor/mcp.json` (`mcpServers`) |
+| **Grok CLI** | `grok` | `AGENTS.md` (managed section) | `.grok/skills/<id>/SKILL.md` | `.grok/config.toml` (`[mcp_servers.<id>]`) |
+| **ZCode** | `zcode` | `AGENTS.md` (managed section) | `.zcode/skills/<id>/SKILL.md` | `.zcode/config.json` (`mcp.servers`) |
+| **Windsurf** | `windsurf` | `.windsurf/rules/sweat.md` (managed section) | `.windsurf/skills/<id>/SKILL.md` | `.windsurf/mcp_config.json` (`mcpServers`) |
+| **GitHub Copilot** | `copilot` | `.github/copilot-instructions.md` (managed section) | `.github/skills/<id>/SKILL.md` | `.vscode/mcp.json` (`servers`) |
+| **Gemini CLI** | `gemini` | `GEMINI.md` (managed section) | `.gemini/skills/<id>/SKILL.md` | `.gemini/settings.json` (`mcpServers`) |
+| **Cline** | `cline` | `.clinerules/sweat.md` (managed section) | `.cline/skills/<id>/SKILL.md` | `.cline/mcp.json` (`mcpServers`) |
 
 Sweat Hub keeps **one source of truth** (`sweat.yaml`) in your repository, caches packages locally in `~/.sweat/`, indexes registries in a local SQLite database for instant offline search, and cleanly renders only `enabled: true` items for whichever agent you target.
 
@@ -38,8 +47,8 @@ Sweat Hub uses a lean hybrid architecture pairing **[Blood](https://github.com/a
 |  - CLI & argument parsing        (src/main.blood, src/core/)      |
 |  - sweat.yaml manifest engine    (src/core/manifest.blood)        |
 |  - Local SQLite index (bsqlite)  (~/.sweat/index.db)              |
-|  - Agent sync adapters           (src/adapters/{opencode,codex,   |
-|                                   claude}.blood)                  |
+|  - Agent sync adapters (12)      (src/adapters/{opencode,codex,   |
+|                                   claude,providers}.blood)        |
 |  - Local HTTP server & Web UI    (src/ui/, ui/)                   |
 +-------------------------------+-----------------------------------+
                                 |
@@ -109,14 +118,14 @@ All commands support global flags:
 - `--fetcher <path>` — explicit path to `sweat-fetcher` binary
 
 ### `sweat init`
-Initialize a new `sweat.yaml` manifest in the current directory and set up `~/.sweat/` (`index.db`, `packages/`, `cache/`).
+Initialize a new `sweat.yaml` manifest in the current directory (configured with the default community registry `https://raw.githubusercontent.com/shorastes/sweat-registry/main/registry.json`) and set up `~/.sweat/` (`index.db`, `packages/`, `cache/`).
 
 ```bash
 sweat init
 ```
 
 ### `sweat update`
-Fetch the configured community registry into `~/.sweat/index.db` using ETag caching.
+Fetch the configured community registry (default: `https://raw.githubusercontent.com/shorastes/sweat-registry/main/registry.json`) into `~/.sweat/index.db` using ETag caching.
 
 ```bash
 sweat update
@@ -151,16 +160,27 @@ Display all instructions, skills, plugins, and MCP servers declared in `sweat.ya
 sweat list
 ```
 
-### `sweat sync <opencode|codex|claude>`
-Export all **enabled** (`enabled: true`) instructions, skills, and MCP server configurations into the target agent's native project files. Disabled items (`enabled: false`) are skipped without removing them from `sweat.yaml`.
+### `sweat sync <target>`
+Export all **enabled** (`enabled: true`) instructions, skills, plugins, and MCP server configurations into the target agent's native project files. Disabled items (`enabled: false`) are skipped without removing them from `sweat.yaml`.
+
+Supported `<target>` values (12 providers): `opencode`, `codex`, `claude`, `antigravity`, `hermes`, `cursor`, `grok`, `zcode`, `windsurf`, `copilot`, `gemini`, `cline`.
 
 ```bash
 sweat sync opencode
 sweat sync codex
 sweat sync claude
+sweat sync antigravity
+sweat sync hermes
+sweat sync cursor
+sweat sync grok
+sweat sync zcode
+sweat sync windsurf
+sweat sync copilot
+sweat sync gemini
+sweat sync cline
 ```
 
-> **Non-destructive instructions**: When updating `AGENTS.md` or `CLAUDE.md`, Sweat Hub writes strictly inside `<!-- sweat:start -->` / `<!-- sweat:end -->` managed markers, preserving any hand-written repository notes outside those markers.
+> **Non-destructive instructions & configs**: When updating Markdown instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursor/rules/sweat.mdc`, `.github/copilot-instructions.md`, etc.), Sweat Hub writes strictly inside `<!-- sweat:start -->` / `<!-- sweat:end -->` managed markers (and `# sweat:start` / `# sweat:end` for `.hermes/config.yaml`), preserving any hand-written repository notes outside those markers.
 
 ### `sweat ui [--port 3333]`
 Launch the built-in local dark-mode web dashboard directly from the native Blood HTTP server (`http://localhost:3333`) — zero cloud backend, zero Node.js runtime, and zero frontend build step.
@@ -191,7 +211,7 @@ Phase 3 ships an embedded developer-first dark-mode interface served straight fr
 - **Installed** — Compact overview of all instructions, skills, plugins, and MCP servers with category filter pills, live search, crimson enable/disable toggles (persisted immediately to `sweat.yaml`), and a slide-over **Inspector Drawer** to read `SKILL.md` / instruction Markdown or formatted MCP JSON configs.
 - **Explore** — Instant search across the local SQLite registry cache alongside a **Direct GitHub Install** bar (`github:owner/repo[@ref][/path]`) and 1-click **Update Registry** refresh.
 - **MCPs** — Dedicated view for configured MCP servers showing stdio commands / remote URLs, inline toggles, and quick JSON inspection.
-- **Sync** — 1-click sync cards for **OpenCode**, **Codex**, and **Claude Code** paired with a monospace activity log listing every written or updated project file.
+- **Sync** — 1-click sync cards for all **12 AI coding agents** (**OpenCode**, **OpenAI Codex**, **Claude Code**, **Antigravity**, **Hermes Agent**, **Cursor**, **Grok CLI**, **ZCode**, **Windsurf**, **GitHub Copilot**, **Gemini CLI**, and **Cline**) with category filters (CLI / IDE / Agent), live search, batch **Sync All / Sync Selected**, and a monospace activity log listing every written or updated project file.
 
 ### Local REST API
 
@@ -205,8 +225,8 @@ All endpoints return JSON envelopes (`{ "ok": true, "data": ... }` or `{ "ok": f
 | `POST /api/toggle` | Toggle an item (`{ "kind", "id", "enabled" }`) and persist immediately to `sweat.yaml` |
 | `GET /api/search?q=<term>` | Search cached SQLite `registry_entries` (empty `q` lists all cached entries) |
 | `POST /api/add` | Install a registry ID or direct GitHub source (`{ "source" }`) via `sweat-fetcher` |
-| `POST /api/sync` | Run the target adapter (`{ "target": "opencode" \| "codex" \| "claude" }`) and return written files |
-| `POST /api/update` | Refresh `registry.json` via ETag or local `file://` path and update SQLite `registry_entries` |
+| `POST /api/sync` | Run the target adapter (`{ "target": "opencode" \| "codex" \| "claude" \| "antigravity" \| "hermes" \| "cursor" \| "grok" \| "zcode" \| "windsurf" \| "copilot" \| "gemini" \| "cline" }`) and return written files |
+| `POST /api/update` | Refresh `registry.json` via ETag (default: `https://raw.githubusercontent.com/shorastes/sweat-registry/main/registry.json`) or local `file://` path and update SQLite `registry_entries` |
 
 ---
 
@@ -244,11 +264,12 @@ Sweat/
     ├── ui/                   # Native Blood HTTP server & REST API (`sweat ui`)
     │   ├── server.blood      # HTTP router, static assets & /api/* handlers
     │   └── server_tests.blood
-    └── adapters/             # Target agent exporters
+    └── adapters/             # Target agent exporters (12 providers)
         ├── common.blood      # Shared path, managed-section, JSON/TOML helpers
         ├── opencode.blood    # OpenCode adapter (AGENTS.md, .opencode/skills, opencode.json)
-        ├── codex.blood       # Codex adapter (AGENTS.md, .agents/skills, .codex/config.toml)
+        ├── codex.blood       # OpenAI Codex adapter (AGENTS.md, .agents/skills, .codex/config.toml)
         ├── claude.blood      # Claude Code adapter (CLAUDE.md, .claude/skills, .mcp.json)
+        ├── providers.blood   # Antigravity, Hermes, Cursor, Grok, ZCode, Windsurf, Copilot, Gemini, Cline
         └── adapters_tests.blood
 ```
 
@@ -261,7 +282,7 @@ Local state lives under `~/.sweat/`:
 
 ## Roadmap
 
-- **v0.1 (Current)** — Core CLI (`init`, `update`, `search`, `add`, `list`, `sync`), native SQLite index, zero-rate-limit Rust fetcher, adapters for OpenCode, Codex, and Claude Code, and the **Local Web UI (`sweat ui`)** served natively by Blood with zero build step (Phase 3).
+- **v0.1 (Current)** — Core CLI (`init`, `update`, `search`, `add`, `list`, `sync`), native SQLite index, zero-rate-limit Rust fetcher, adapters for all 12 AI coding agents (OpenCode, OpenAI Codex, Claude Code, Antigravity, Hermes Agent, Cursor, Grok CLI, ZCode, Windsurf, GitHub Copilot, Gemini CLI, and Cline), and the **Local Web UI (`sweat ui`)** served natively by Blood with zero build step (Phase 3).
 - **v0.2 — Local MCP Gateway (`sweat serve`)** — Expose all enabled `mcp_servers` from `sweat.yaml` through a unified local MCP multiplexer with centralized environment injection, health checks, and tool routing.
 
 ---

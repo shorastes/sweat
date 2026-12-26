@@ -997,15 +997,15 @@ priv fn handle_sync(cfg: UiConfig, req: http.Request) -> http.Response needs { s
     }
     let payload = std.json.decode<SyncRequest>(body_str) catch {
         std.json.Bad { .. } => {
-            return err_response(400u16, "INVALID_JSON", "expected JSON body {\"target\": \"opencode|codex|claude\"}")
+            return err_response(400u16, "INVALID_JSON", "expected JSON body {\"target\": \"<agent>\"}")
         }
     }
     let target = sweat.core.to_ascii_lower(payload.target.trim())
-    if target != "opencode" && target != "codex" && target != "claude" {
+    if !sweat.adapters.is_supported_target(target) {
         return err_response(
             400u16,
             "INVALID_TARGET",
-            "unsupported sync target '${payload.target}' (expected opencode, codex, or claude)",
+            "unsupported sync target '${payload.target}' (expected one of: ${sweat.adapters.SUPPORTED_TARGETS_LIST})",
         )
     }
 

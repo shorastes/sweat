@@ -56,7 +56,7 @@ pub struct InstalledPkg {
     pub installed_at: str
 }
 
-/// Result returned by agent adapters (opencode, codex, claude) after syncing.
+/// Result returned by agent adapters after syncing to a target provider.
 @derive(std.Json, Eq, Show)
 pub struct SyncSummary {
     pub target: str

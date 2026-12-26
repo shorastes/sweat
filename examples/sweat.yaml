@@ -2,7 +2,7 @@
 version: 1
 
 registry:
-  url: https://raw.githubusercontent.com/sweat-hub/registry/main/registry.json
+  url: https://raw.githubusercontent.com/shorastes/sweat-registry/main/registry.json
 
 instructions:
   - id: core-engineering
@@ -18,7 +18,7 @@ instructions:
     path: security-baseline.md
     entrypoint: security-baseline.md
     description: "Security rules for secret hygiene, input validation, and path traversal protection"
-    enabled: true
+    enabled: false
 
 skills:
   - id: blood

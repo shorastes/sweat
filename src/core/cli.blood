@@ -60,7 +60,7 @@ pub struct ParsedCli {
 pub fn help_text() -> str {
     let body = """
 Sweat Hub ($SWEAT_VERSION) — Written in Blood and Sweat
-Local-first, zero-server Agent Hub for OpenCode, Codex, and Claude Code.
+Local-first, zero-server Agent Hub for 12 AI coding agents.
 
 USAGE:
   sweat [OPTIONS] <COMMAND> [ARGS]
@@ -71,8 +71,9 @@ COMMANDS:
   search <term>              Search cached registry entries instantaneously offline
   add <source>               Install a registry ID or github:owner/repo[@ref][/path]
   list                       List all items in sweat.yaml with active/inactive status
-  sync <opencode|codex|claude>
-                             Export enabled items to the target agent's native config
+  sync <target>              Export enabled items to a target agent's native config
+                             Targets: opencode, codex, claude, antigravity, hermes, cursor,
+                             grok, zcode, windsurf, copilot, gemini, cline
   ui [UI_OPTIONS]            Launch the local Sweat Hub dark-mode Web UI (default :3333)
   help                       Show this help message
 
@@ -261,12 +262,14 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
     }
     if sub == "sync" {
         if positionals.len() != 2 {
-            fail .InvalidArgs { message: "usage: sweat sync <opencode|codex|claude>" }
+            fail .InvalidArgs {
+                message: "usage: sweat sync <target> (supported: ${sweat.adapters.SUPPORTED_TARGETS_LIST})",
+            }
         }
         let target = to_ascii_lower(positionals[1].trim())
-        if target != "opencode" && target != "codex" && target != "claude" {
+        if !sweat.adapters.is_supported_target(target) {
             fail .InvalidArgs {
-                message: "unsupported sync target '${positionals[1]}' (expected opencode, codex, or claude)",
+                message: "unsupported sync target '${positionals[1]}' (expected one of: ${sweat.adapters.SUPPORTED_TARGETS_LIST})",
             }
         }
         return ParsedCli { opts, cmd: .Sync { target } }
@@ -725,15 +728,15 @@ priv fn cmd_list(opts: GlobalOpts) needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
     }
 }
 
-/// Executes the core `sync` pipeline for `opencode`, `codex`, or `claude` and records `sync_history`.
+/// Executes the core `sync` pipeline for any of the 12 supported agent targets and records `sync_history`.
 pub fn run_sync(
     opts: GlobalOpts,
     raw_target: str,
 ) -> sweat.types.SyncSummary needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { CoreError } {
     let target = to_ascii_lower(raw_target.trim())
-    if target != "opencode" && target != "codex" && target != "claude" {
+    if !sweat.adapters.is_supported_target(target) {
         fail .InvalidArgs {
-            message: "unsupported sync target '$raw_target' (expected opencode, codex, or claude)",
+            message: "unsupported sync target '$raw_target' (expected one of: ${sweat.adapters.SUPPORTED_TARGETS_LIST})",
         }
     }
     let home = resolve_home_dir(opts)?
@@ -742,32 +745,12 @@ pub fn run_sync(
     let manifest = read_manifest_file(opts.manifest_path)?
     let project_dir = project_dir_for_manifest(opts.manifest_path)
 
-    let summary = if target == "opencode" {
-        sweat.adapters.sync_opencode(manifest, packages_dir, project_dir) catch {
-            std.sys.IoError { .. } => {
-                fail .Io { message: "opencode sync failed due to I/O error" }
-            }
-            std.Malformed { .. } => {
-                fail .ManifestError { message: "opencode sync failed due to malformed UTF-8 content" }
-            }
+    let summary = sweat.adapters.sync_target(target, manifest, packages_dir, project_dir) catch {
+        std.sys.IoError { .. } => {
+            fail .Io { message: "$target sync failed due to I/O error" }
         }
-    } else if target == "codex" {
-        sweat.adapters.sync_codex(manifest, packages_dir, project_dir) catch {
-            std.sys.IoError { .. } => {
-                fail .Io { message: "codex sync failed due to I/O error" }
-            }
-            std.Malformed { .. } => {
-                fail .ManifestError { message: "codex sync failed due to malformed UTF-8 content" }
-            }
-        }
-    } else {
-        sweat.adapters.sync_claude(manifest, packages_dir, project_dir) catch {
-            std.sys.IoError { .. } => {
-                fail .Io { message: "claude sync failed due to I/O error" }
-            }
-            std.Malformed { .. } => {
-                fail .ManifestError { message: "claude sync failed due to malformed UTF-8 content" }
-            }
+        std.Malformed { .. } => {
+            fail .ManifestError { message: "$target sync failed due to malformed UTF-8 or JSON content" }
         }
     }
 
