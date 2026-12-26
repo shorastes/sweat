@@ -1,0 +1,987 @@
+namespace sweat.harness
+
+priv const MAX_HANDOFF_DIFF_BYTES: u64 = 32768u64
+
+/// Input options for `sweat harness probe`.
+@derive(Eq, Show)
+pub struct ProbeOpts {
+    pub router_id: str = ""
+    pub url: str = ""
+    pub api_key_env: str = ""
+}
+
+/// Probing result for a single router cached into SQLite `router_models`.
+@derive(std.Json, Eq, Show)
+pub struct RouterProbeResult {
+    pub router_id: str
+    pub base_url: str
+    pub endpoint_used: str
+    pub provider_format: str
+    pub model_count: u64
+    pub models: Vec<str>
+    pub probed_at: str
+}
+
+/// Combined output for `sweat harness probe`.
+@derive(std.Json, Eq, Show)
+pub struct ProbeOutput {
+    pub probed_count: u64
+    pub results: Vec<RouterProbeResult>
+}
+
+/// Input options for `sweat harness run` and `sweat run`.
+@derive(Eq, Show)
+pub struct HarnessRunOpts {
+    pub prompt: str
+    pub worker_id: str = ""
+    pub profile: str = ""
+}
+
+/// One worker execution attempt recorded in a Harness run failover timeline.
+@derive(std.Json, Eq, Show)
+pub struct WorkerAttempt {
+    pub attempt_index: u64
+    pub worker_id: str
+    pub worker_type: str
+    pub status: str
+    pub exit_code: i64 = 0
+    pub http_status: u64 = 0
+    pub failover_triggered: bool = false
+    @std.Json(omit_empty)
+    pub error_code: str = ""
+    @std.Json(omit_empty)
+    pub error_message: str = ""
+    @std.Json(omit_empty)
+    pub partial_output: str = ""
+    @std.Json(omit_empty)
+    pub stderr_output: str = ""
+    pub elapsed_ms: u64 = 0
+    pub prompt_tokens: u64 = 0
+    pub completion_tokens: u64 = 0
+    pub total_tokens: u64 = 0
+}
+
+/// Full execution result returned by `run_harness` and persisted to SQLite `harness_runs`.
+@derive(std.Json, Eq, Show)
+pub struct HarnessRunResult {
+    pub run_id: str
+    pub prompt: str
+    @std.Json(omit_empty)
+    pub profile: str = ""
+    pub status: str
+    pub winner_worker: str
+    pub chain: Vec<str>
+    pub attempts: Vec<WorkerAttempt>
+    pub timeline: str
+    @std.Json(omit_empty)
+    pub git_diff: str = ""
+    pub output: str
+    pub created_at: str
+}
+
+/// Decoded view of a stored Harness run returned by `sweat harness runs`.
+@derive(std.Json, Eq, Show)
+pub struct HarnessRunView {
+    pub id: str
+    pub prompt: str
+    pub status: str
+    pub winner_worker: str
+    pub attempts: Vec<WorkerAttempt>
+    pub timeline: str
+    pub has_git_diff: bool
+    pub output: str
+    pub created_at: str
+}
+
+/// Output payload for `sweat harness runs`.
+@derive(std.Json, Eq, Show)
+pub struct HarnessRunsOutput {
+    pub count: u64
+    pub runs: Vec<HarnessRunView>
+}
+
+/// Context passed to `build_handoff_prompt` when failing over between workers.
+@derive(Eq, Show)
+pub struct HandoffContext {
+    pub original_prompt: str
+    pub failed_worker_id: str
+    pub failure_status: str
+    pub error_message: str
+    pub partial_output: str
+    pub git_diff: str
+}
+
+priv struct ProbeTarget {
+    id: str
+    base_url: str
+    api_key_env: str
+}
+
+priv struct CliFailureClass {
+    status: str
+    code: str
+    http_status: u64
+}
+
+priv struct WorkerOutcome {
+    succeeded: bool
+    status: str
+    exit_code: i64
+    http_status: u64
+    error_code: str
+    error_message: str
+    output: str
+    stderr_output: str
+    elapsed_ms: u64
+    prompt_tokens: u64
+    completion_tokens: u64
+    total_tokens: u64
+}
+
+priv struct ApiExecRequest {
+    worker: sweat.types.WorkerConfig
+    routers: Vec<sweat.types.RouterConfig>
+    fetcher_path: str
+    system_prompt: str
+    prompt: str
+}
+
+/// Returns formatted help text for `sweat harness`.
+pub fn harness_help_text() -> str {
+    let body = """
+Sweat Harness — Hybrid Workers, Smart Probing, Auto-Failover & Instruction Forge
+
+USAGE:
+  sweat harness <COMMAND> [ARGS]
+  sweat run <prompt> [--worker <id>] [--profile <name>]
+
+COMMANDS:
+  probe [router_id] [--url <url>] [--api-key-env <ENV>]
+                             Discover models from configured routers or an ad-hoc URL at zero token cost
+                             and cache them in SQLite (router_models)
+  run <prompt> [--worker <id>] [--profile <name>]
+                             Execute prompt across hybrid workers (cli-bridge / api) with Auto-Failover
+                             handoff (partial output + git diff) persisted in SQLite (harness_runs)
+  profiles                   List built-in open-source templates and saved ~/.sweat/profiles/*.md profiles
+  forge <name> [--area <area>] [--description <desc>]
+                             Render a structured Instruction Forge profile to ~/.sweat/profiles/<name>.md
+  runs [--limit N]           Show recent Harness runs and failover timelines from SQLite
+  help                       Show this Sweat Harness help message
+
+GLOBAL FLAGS:
+  --manifest <path>          Path to sweat.yaml (default: ./sweat.yaml)
+  --home <dir>               Sweat data directory (default: ~/.sweat)
+  --fetcher <path>           Path to sweat-fetcher executable (auto-discovered by default)
+  --json                     Emit machine-readable JSON output
+  --yes, -y                  Non-interactive mode
+  --no-tty                   Disable terminal prompts/ANSI output
+"""
+    "$body\n"
+}
+
+/// Formats a compact human-readable failover timeline, e.g. `claude-sub [rate_limited] -> codex-sub [completed]`.
+pub fn format_failover_timeline(attempts: Vec<WorkerAttempt>) -> str {
+    let parts: Vec<str> = []
+    for a in attempts {
+        parts.push("${a.worker_id} [${a.status}]")
+    }
+    std.text.join(parts, " -> ")
+}
+
+/// Builds a structured handoff prompt carrying partial output and `git diff` to the next worker.
+pub fn build_handoff_prompt(ctx: HandoffContext) -> str {
+    let out = std.bytes.Bytes.with_capacity(ctx.original_prompt.len() + ctx.partial_output.len() + ctx.git_diff.len() + 256)
+    out.push_str("[SWEAT HARNESS HANDOFF]\n")
+    out.push_str("Previous worker '${ctx.failed_worker_id}' stopped (${ctx.failure_status}")
+    if !ctx.error_message.trim().is_empty() {
+        out.push_str(": ${ctx.error_message.trim()}")
+    }
+    out.push_str(").\n")
+    out.push_str("Continue from its partial progress without repeating completed work.\n\n")
+    out.push_str("=== ORIGINAL TASK ===\n")
+    out.push_str(ctx.original_prompt.trim())
+    out.push_str("\n")
+
+    if !ctx.partial_output.trim().is_empty() {
+        out.push_str("\n=== PREVIOUS ATTEMPT PARTIAL OUTPUT (${ctx.failed_worker_id}) ===\n")
+        out.push_str(ctx.partial_output.trim())
+        out.push_str("\n")
+    }
+
+    if !ctx.git_diff.trim().is_empty() {
+        out.push_str("\n=== WORKSPACE GIT DIFF ===\n")
+        out.push_str(ctx.git_diff.trim())
+        out.push_str("\n")
+    }
+
+    out.to_str() catch { std.Malformed { .. } => ctx.original_prompt.clone() }
+}
+
+/// Captures `git diff` inside `project_dir` when available (returns `""` outside git repos or on error).
+pub fn capture_git_diff(project_dir: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.args.push("diff")
+    if !project_dir.trim().is_empty() && project_dir.trim() != "." {
+        cmd.cwd = project_dir.trim()
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => { return "" }
+    }
+    if !(out.status is .Code { code: 0u8 }) {
+        return ""
+    }
+    let raw = out.stdout
+    if raw.trim().is_empty() {
+        return ""
+    }
+    if raw.len() > MAX_HANDOFF_DIFF_BYTES {
+        let cut = raw[0..MAX_HANDOFF_DIFF_BYTES].clone()
+        return "$cut\n... [git diff truncated] ..."
+    }
+    raw
+}
+
+priv fn find_worker_by_id(
+    workers: Vec<sweat.types.WorkerConfig>,
+    id: str,
+) -> Option<sweat.types.WorkerConfig> {
+    for w in workers {
+        if w.id == id {
+            return .Some(w.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_router_by_id(
+    routers: Vec<sweat.types.RouterConfig>,
+    id: str,
+) -> Option<sweat.types.RouterConfig> {
+    for r in routers {
+        if r.id == id {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+/// Resolves the ordered worker chain for `sweat harness run`:
+/// 1. Explicit `--worker <id>` if provided
+/// 2. `manifest.routing.default_chain` if configured and non-empty
+/// 3. All configured `manifest.workers` in declaration order
+pub fn resolve_worker_chain(
+    manifest: sweat.types.Manifest,
+    explicit_worker: str,
+) -> Vec<sweat.types.WorkerConfig> fails { sweat.core.CoreError } {
+    let target = explicit_worker.trim()
+    if !target.is_empty() {
+        let .Some(w) = find_worker_by_id(manifest.workers, target) else {
+            fail .NotFound {
+                message: "worker '$target' not found in sweat.yaml 'workers:' section",
+            }
+        }
+        return [w]
+    }
+
+    if manifest.routing is .Some(rt) {
+        if !rt.default_chain.is_empty() {
+            let chain: Vec<sweat.types.WorkerConfig> = []
+            for wid in rt.default_chain {
+                let .Some(w) = find_worker_by_id(manifest.workers, wid) else {
+                    fail .ManifestError {
+                        message: "routing.default_chain references unknown worker '$wid'",
+                    }
+                }
+                chain.push(move w)
+            }
+            return chain
+        }
+    }
+
+    if !manifest.workers.is_empty() {
+        return manifest.workers.clone()
+    }
+
+    fail .ManifestError {
+        message: "no workers configured in sweat.yaml (add a 'workers:' section to run Sweat Harness)",
+    }
+}
+
+priv fn resolve_probe_targets(
+    opts: sweat.core.GlobalOpts,
+    probe_opts: ProbeOpts,
+) -> Vec<ProbeTarget> needs { std.sys.Fs } fails { sweat.core.CoreError } {
+    let explicit_url = probe_opts.url.trim()
+    let explicit_id = probe_opts.router_id.trim()
+    let explicit_env = probe_opts.api_key_env.trim()
+
+    if !explicit_url.is_empty() {
+        let rid = if !explicit_id.is_empty() { explicit_id } else { "ad-hoc" }
+        return [
+            ProbeTarget {
+                id: rid,
+                base_url: explicit_url,
+                api_key_env: explicit_env,
+            },
+        ]
+    }
+
+    let manifest = sweat.core.read_manifest_file(opts.manifest_path)?
+    if !explicit_id.is_empty() {
+        if find_router_by_id(manifest.routers, explicit_id) is .Some(r) {
+            let key_env = if !explicit_env.is_empty() { explicit_env.clone() } else { r.api_key_env.clone() }
+            return [
+                ProbeTarget {
+                    id: r.id.clone(),
+                    base_url: r.base_url.clone(),
+                    api_key_env: key_env,
+                },
+            ]
+        }
+        if find_worker_by_id(manifest.workers, explicit_id) is .Some(w) {
+            if !w.base_url.trim().is_empty() {
+                let key_env = if !explicit_env.is_empty() { explicit_env.clone() } else { w.api_key_env.clone() }
+                return [
+                    ProbeTarget {
+                        id: w.id.clone(),
+                        base_url: w.base_url.clone(),
+                        api_key_env: key_env,
+                    },
+                ]
+            }
+        }
+        fail .NotFound {
+            message: "router '$explicit_id' not found in ${opts.manifest_path} (pass --url <url> for ad-hoc probing)",
+        }
+    }
+
+    if manifest.routers.is_empty() {
+        fail .ManifestError {
+            message: "no routers configured in ${opts.manifest_path} (add a 'routers:' section or pass --url <url>)",
+        }
+    }
+
+    let targets: Vec<ProbeTarget> = []
+    for r in manifest.routers {
+        let key_env = if !explicit_env.is_empty() { explicit_env.clone() } else { r.api_key_env.clone() }
+        targets.push(ProbeTarget {
+            id: r.id.clone(),
+            base_url: r.base_url.clone(),
+            api_key_env: key_env,
+        })
+    }
+    targets
+}
+
+/// Executes Smart Probing (`sweat harness probe`) via `sweat-fetcher` at zero token cost
+/// and persists discovered models into SQLite `router_models`.
+pub fn run_probe(
+    opts: sweat.core.GlobalOpts,
+    probe_opts: ProbeOpts,
+) -> ProbeOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { sweat.core.CoreError } {
+    let home = sweat.core.resolve_home_dir(opts)?
+    let db_path = sweat.core.ensure_home_layout(home)?
+    let targets = resolve_probe_targets(opts, probe_opts)?
+    let fetcher = sweat.core.resolve_fetcher_path(opts.fetcher_path)?
+
+    let results: Vec<RouterProbeResult> = []
+    for t in targets {
+        let probed = sweat.core.probe_router(fetcher, t.base_url, t.api_key_env)?
+        let now = sweat.core.now_rfc3339()
+
+        let cached: Vec<sweat.core.CachedRouterModel> = []
+        for mid in probed.models {
+            cached.push(sweat.core.CachedRouterModel {
+                router_id: t.id.clone(),
+                model_id: mid.clone(),
+                provider_format: probed.provider_format.clone(),
+                endpoint_used: probed.endpoint_used.clone(),
+                probed_at: now.clone(),
+            })
+        }
+        sweat.core.replace_router_models(db_path, t.id, cached)?
+
+        let count = probed.models.len()
+        results.push(RouterProbeResult {
+            router_id: t.id.clone(),
+            base_url: probed.base_url.clone(),
+            endpoint_used: probed.endpoint_used.clone(),
+            provider_format: probed.provider_format.clone(),
+            model_count: count,
+            models: probed.models.clone(),
+            probed_at: now,
+        })
+    }
+
+    let probed_count = results.len()
+    ProbeOutput {
+        probed_count,
+        results,
+    }
+}
+
+priv fn classify_cli_failure(stdout: str, stderr: str) -> CliFailureClass {
+    let combined = sweat.core.to_ascii_lower("$stderr\n$stdout")
+    if combined.contains("429")
+        || combined.contains("rate limit")
+        || combined.contains("rate_limit")
+        || combined.contains("ratelimit")
+        || combined.contains("too many requests")
+        || combined.contains("quota exceeded")
+        || combined.contains("limit reached")
+    {
+        return CliFailureClass {
+            status: "rate_limited",
+            code: "RATE_LIMITED",
+            http_status: 429u64,
+        }
+    }
+    if combined.contains("402")
+        || combined.contains("payment required")
+        || combined.contains("insufficient_quota")
+        || combined.contains("billing")
+    {
+        return CliFailureClass {
+            status: "payment_required",
+            code: "PAYMENT_REQUIRED",
+            http_status: 402u64,
+        }
+    }
+    if combined.contains("529")
+        || combined.contains("503")
+        || combined.contains("overloaded")
+        || combined.contains("service unavailable")
+    {
+        return CliFailureClass {
+            status: "overloaded",
+            code: "OVERLOADED",
+            http_status: 529u64,
+        }
+    }
+    CliFailureClass {
+        status: "failed",
+        code: "NON_ZERO_EXIT",
+        http_status: 0u64,
+    }
+}
+
+priv fn run_cli_bridge_worker(
+    worker: sweat.types.WorkerConfig,
+    effective_prompt: str,
+    project_dir: str,
+) -> WorkerOutcome needs { std.sys.Process } {
+    let program = worker.command.trim()
+    if program.is_empty() {
+        return WorkerOutcome {
+            succeeded: false,
+            status: "failed",
+            exit_code: -1,
+            http_status: 0u64,
+            error_code: "INVALID_WORKER",
+            error_message: "cli-bridge worker '${worker.id}' has empty 'command'",
+            output: "",
+            stderr_output: "",
+            elapsed_ms: 0u64,
+            prompt_tokens: 0u64,
+            completion_tokens: 0u64,
+            total_tokens: 0u64,
+        }
+    }
+
+    let cmd = std.sys.command(program)
+    if !project_dir.trim().is_empty() && project_dir.trim() != "." {
+        cmd.cwd = project_dir.trim()
+    }
+    let substituted = false
+    for raw_arg in worker.args {
+        if raw_arg.contains("{prompt}") {
+            cmd.args.push(raw_arg.replace("{prompt}", effective_prompt))
+            substituted = true
+        } else {
+            cmd.args.push(raw_arg.clone())
+        }
+    }
+    if !substituted {
+        cmd.args.push(effective_prompt.clone())
+    }
+
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => {
+            return WorkerOutcome {
+                succeeded: false,
+                status: "failed",
+                exit_code: -1,
+                http_status: 0u64,
+                error_code: "SPAWN_FAILED",
+                error_message: "failed to spawn cli-bridge command '$program' for worker '${worker.id}'",
+                output: "",
+                stderr_output: "",
+                elapsed_ms: 0u64,
+                prompt_tokens: 0u64,
+                completion_tokens: 0u64,
+                total_tokens: 0u64,
+            }
+        }
+    }
+
+    let exit_code: i64 = match out.status {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => 0 - number.to_i64(),
+        .Unknown => -1,
+    }
+
+    if exit_code == 0 && !out.timed_out {
+        return WorkerOutcome {
+            succeeded: true,
+            status: "completed",
+            exit_code: 0,
+            http_status: 0u64,
+            error_code: "",
+            error_message: "",
+            output: out.stdout,
+            stderr_output: out.stderr,
+            elapsed_ms: out.elapsed_ms,
+            prompt_tokens: 0u64,
+            completion_tokens: 0u64,
+            total_tokens: 0u64,
+        }
+    }
+
+    let cls = classify_cli_failure(out.stdout, out.stderr)
+    let err_detail = if out.timed_out {
+        "worker '${worker.id}' timed out"
+    } else if !out.stderr.trim().is_empty() {
+        out.stderr.trim()
+    } else {
+        "command '$program' exited with code $exit_code"
+    }
+
+    WorkerOutcome {
+        succeeded: false,
+        status: cls.status,
+        exit_code,
+        http_status: cls.http_status,
+        error_code: cls.code,
+        error_message: err_detail,
+        output: out.stdout,
+        stderr_output: out.stderr,
+        elapsed_ms: out.elapsed_ms,
+        prompt_tokens: 0u64,
+        completion_tokens: 0u64,
+        total_tokens: 0u64,
+    }
+}
+
+priv fn run_api_worker(
+    req: ApiExecRequest,
+) -> WorkerOutcome needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let base_url = req.worker.base_url.trim()
+    let api_key_env = req.worker.api_key_env.trim()
+
+    if !req.worker.router.trim().is_empty() {
+        let .Some(router) = find_router_by_id(req.routers, req.worker.router.trim()) else {
+            return WorkerOutcome {
+                succeeded: false,
+                status: "failed",
+                exit_code: 1,
+                http_status: 0u64,
+                error_code: "UNKNOWN_ROUTER",
+                error_message: "worker '${req.worker.id}' references unknown router '${req.worker.router}'",
+                output: "",
+                stderr_output: "",
+                elapsed_ms: 0u64,
+                prompt_tokens: 0u64,
+                completion_tokens: 0u64,
+                total_tokens: 0u64,
+            }
+        }
+        if base_url.is_empty() {
+            base_url = router.base_url.trim()
+        }
+        if api_key_env.is_empty() {
+            api_key_env = router.api_key_env.trim()
+        }
+    }
+
+    if base_url.is_empty() {
+        return WorkerOutcome {
+            succeeded: false,
+            status: "failed",
+            exit_code: 1,
+            http_status: 0u64,
+            error_code: "INVALID_WORKER",
+            error_message: "api worker '${req.worker.id}' is missing 'base_url' (and has no resolved router)",
+            output: "",
+            stderr_output: "",
+            elapsed_ms: 0u64,
+            prompt_tokens: 0u64,
+            completion_tokens: 0u64,
+            total_tokens: 0u64,
+        }
+    }
+    if req.worker.model.trim().is_empty() {
+        return WorkerOutcome {
+            succeeded: false,
+            status: "failed",
+            exit_code: 1,
+            http_status: 0u64,
+            error_code: "INVALID_WORKER",
+            error_message: "api worker '${req.worker.id}' is missing required 'model'",
+            output: "",
+            stderr_output: "",
+            elapsed_ms: 0u64,
+            prompt_tokens: 0u64,
+            completion_tokens: 0u64,
+            total_tokens: 0u64,
+        }
+    }
+
+    let fetcher_res = try sweat.core.resolve_fetcher_path(req.fetcher_path)
+    let .Ok(fetcher) = fetcher_res else {
+        return WorkerOutcome {
+            succeeded: false,
+            status: "failed",
+            exit_code: 1,
+            http_status: 0u64,
+            error_code: "FETCHER_NOT_FOUND",
+            error_message: "sweat-fetcher binary not found for api worker '${req.worker.id}'",
+            output: "",
+            stderr_output: "",
+            elapsed_ms: 0u64,
+            prompt_tokens: 0u64,
+            completion_tokens: 0u64,
+            total_tokens: 0u64,
+        }
+    }
+
+    let start_ns = std.sys.Clock.now()
+    let call_res = try sweat.core.chat_completion(
+        fetcher,
+        sweat.core.ChatCompletionParams {
+            base_url,
+            api_key_env,
+            model: req.worker.model.trim(),
+            system_prompt: req.system_prompt.clone(),
+            prompt: req.prompt.clone(),
+            max_tokens: .None,
+            temperature: .None,
+        },
+    )
+    let end_ns = std.sys.Clock.now()
+    let elapsed_ms = if end_ns >= start_ns { (end_ns - start_ns) / 1_000_000u64 } else { 0u64 }
+
+    match call_res {
+        .Ok(data) => WorkerOutcome {
+            succeeded: true,
+            status: "completed",
+            exit_code: 0,
+            http_status: 200u64,
+            error_code: "",
+            error_message: "",
+            output: data.content,
+            stderr_output: "",
+            elapsed_ms,
+            prompt_tokens: data.prompt_tokens,
+            completion_tokens: data.completion_tokens,
+            total_tokens: data.total_tokens,
+        },
+        .Err(err) => match err {
+            .FetcherError { code, message, http_status, .. } => {
+                let lower = sweat.core.to_ascii_lower(code)
+                let status = if http_status == 429u64 || lower == "rate_limited" || lower.contains("rate_limit") {
+                    "rate_limited"
+                } else if http_status == 402u64 || lower == "payment_required" {
+                    "payment_required"
+                } else if http_status == 529u64 || http_status == 503u64 || lower == "overloaded" {
+                    "overloaded"
+                } else {
+                    "failed"
+                }
+                WorkerOutcome {
+                    succeeded: false,
+                    status,
+                    exit_code: 1,
+                    http_status,
+                    error_code: code.clone(),
+                    error_message: message.clone(),
+                    output: "",
+                    stderr_output: "",
+                    elapsed_ms,
+                    prompt_tokens: 0u64,
+                    completion_tokens: 0u64,
+                    total_tokens: 0u64,
+                }
+            },
+            _ => WorkerOutcome {
+                succeeded: false,
+                status: "failed",
+                exit_code: 1,
+                http_status: 0u64,
+                error_code: sweat.core.error_kind(err),
+                error_message: sweat.core.format_error(err),
+                output: "",
+                stderr_output: "",
+                elapsed_ms,
+                prompt_tokens: 0u64,
+                completion_tokens: 0u64,
+                total_tokens: 0u64,
+            },
+        },
+    }
+}
+
+priv fn make_run_id() -> str needs { std.sys.Clock, std.sys.Process } {
+    let wall_ns = std.sys.Clock.wall().ns
+    let mono_ns = std.sys.Clock.now()
+    let pid = std.sys.Process.pid()
+    "run-${wall_ns}-${mono_ns}-${pid}"
+}
+
+priv fn prepend_profile_for_cli(system_prompt: str, prompt: str) -> str {
+    if system_prompt.trim().is_empty() {
+        return prompt.clone()
+    }
+    "[HARNESS PROFILE INSTRUCTIONS]\n${system_prompt.trim()}\n\n[USER TASK]\n${prompt.trim()}"
+}
+
+/// Runs a task through the configured Sweat Harness worker chain with Auto-Failover handoff
+/// and persists the run + failover timeline into SQLite `harness_runs`.
+pub fn run_harness(
+    opts: sweat.core.GlobalOpts,
+    run_opts: HarnessRunOpts,
+) -> HarnessRunResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { sweat.core.CoreError } {
+    let prompt = run_opts.prompt.trim()
+    if prompt.is_empty() {
+        fail .InvalidArgs {
+            message: "usage: sweat harness run <prompt> [--worker <id>] [--profile <name>]",
+        }
+    }
+
+    let home = sweat.core.resolve_home_dir(opts)?
+    let db_path = sweat.core.ensure_home_layout(home)?
+    let manifest = sweat.core.read_manifest_file(opts.manifest_path)?
+    let project_dir = sweat.core.project_dir_for_manifest(opts.manifest_path)
+
+    let system_prompt = ""
+    let active_profile = ""
+    if !run_opts.profile.trim().is_empty() {
+        let .Some(prof) = load_profile(home, run_opts.profile) else {
+            fail .NotFound {
+                message: "harness profile '${run_opts.profile}' not found (run 'sweat harness profiles')",
+            }
+        }
+        system_prompt = prof.content
+        active_profile = prof.name
+    }
+
+    let workers = resolve_worker_chain(manifest, run_opts.worker_id)?
+    let chain_ids: Vec<str> = []
+    for w in workers {
+        chain_ids.push(w.id.clone())
+    }
+
+    let include_git_diff = if manifest.routing is .Some(rt) { rt.include_git_diff } else { true }
+
+    let run_id = make_run_id()
+    let created_at = sweat.core.now_rfc3339()
+    let attempts: Vec<WorkerAttempt> = []
+    let current_prompt = prompt.clone()
+    let last_diff = ""
+    let winner_worker = ""
+    let final_output = ""
+    let succeeded = false
+    let saw_rate_limit = false
+    let last_err_msg = ""
+
+    let total_workers = workers.len()
+    for idx in 0u64..total_workers {
+        let w = workers[idx]
+        let wtype = sweat.core.to_ascii_lower(w.worker_type.trim())
+        let outcome = if wtype == "cli-bridge" {
+            let cli_prompt = prepend_profile_for_cli(system_prompt, current_prompt)
+            run_cli_bridge_worker(w, cli_prompt, project_dir)
+        } else if wtype == "api" || wtype == "local" {
+            run_api_worker(ApiExecRequest {
+                worker: w.clone(),
+                routers: manifest.routers.clone(),
+                fetcher_path: opts.fetcher_path.clone(),
+                system_prompt: system_prompt.clone(),
+                prompt: current_prompt.clone(),
+            })
+        } else {
+            WorkerOutcome {
+                succeeded: false,
+                status: "failed",
+                exit_code: 1,
+                http_status: 0u64,
+                error_code: "UNSUPPORTED_WORKER_TYPE",
+                error_message: "unsupported worker type '${w.worker_type}' on worker '${w.id}' (expected 'api' or 'cli-bridge')",
+                output: "",
+                stderr_output: "",
+                elapsed_ms: 0u64,
+                prompt_tokens: 0u64,
+                completion_tokens: 0u64,
+                total_tokens: 0u64,
+            }
+        }
+
+        let has_next = idx + 1u64 < total_workers
+        let failover_triggered = !outcome.succeeded && has_next
+
+        attempts.push(WorkerAttempt {
+            attempt_index: idx + 1u64,
+            worker_id: w.id.clone(),
+            worker_type: w.worker_type.clone(),
+            status: outcome.status.clone(),
+            exit_code: outcome.exit_code,
+            http_status: outcome.http_status,
+            failover_triggered,
+            error_code: outcome.error_code.clone(),
+            error_message: outcome.error_message.clone(),
+            partial_output: if outcome.succeeded { "" } else { outcome.output.clone() },
+            stderr_output: outcome.stderr_output.clone(),
+            elapsed_ms: outcome.elapsed_ms,
+            prompt_tokens: outcome.prompt_tokens,
+            completion_tokens: outcome.completion_tokens,
+            total_tokens: outcome.total_tokens,
+        })
+
+        if outcome.succeeded {
+            succeeded = true
+            winner_worker = w.id.clone()
+            final_output = outcome.output.clone()
+            break
+        }
+
+        if outcome.status == "rate_limited" || outcome.http_status == 429u64 {
+            saw_rate_limit = true
+        }
+        last_err_msg = outcome.error_message.clone()
+
+        if failover_triggered {
+            if include_git_diff {
+                last_diff = capture_git_diff(project_dir)
+            }
+            current_prompt = build_handoff_prompt(HandoffContext {
+                original_prompt: prompt.clone(),
+                failed_worker_id: w.id.clone(),
+                failure_status: outcome.status.clone(),
+                error_message: outcome.error_message.clone(),
+                partial_output: outcome.output.clone(),
+                git_diff: last_diff.clone(),
+            })
+        }
+    }
+
+    let final_status = if succeeded { "completed" } else { "failed" }
+    let attempts_json = std.json.encode(attempts)
+    let timeline = format_failover_timeline(attempts)
+
+    sweat.core.record_harness_run(
+        db_path,
+        sweat.core.HarnessRunRecord {
+            id: run_id.clone(),
+            prompt: prompt.clone(),
+            status: final_status.clone(),
+            winner_worker: winner_worker.clone(),
+            attempts_json,
+            git_diff: last_diff.clone(),
+            output: final_output.clone(),
+            created_at: created_at.clone(),
+        },
+    )?
+
+    if !succeeded {
+        let summary = "all ${total_workers} worker(s) failed ($timeline): $last_err_msg"
+        if saw_rate_limit {
+            fail .FetcherError {
+                code: "RATE_LIMITED",
+                message: summary,
+                http_status: 429u64,
+                retryable: true,
+            }
+        }
+        fail .FetcherError {
+            code: "HARNESS_FAILED",
+            message: summary,
+            http_status: 0u64,
+            retryable: false,
+        }
+    }
+
+    HarnessRunResult {
+        run_id,
+        prompt,
+        profile: active_profile,
+        status: final_status,
+        winner_worker,
+        chain: chain_ids,
+        attempts,
+        timeline,
+        git_diff: last_diff,
+        output: final_output,
+        created_at,
+    }
+}
+
+/// Lists recent Harness runs & decoded failover timelines from SQLite `harness_runs`.
+pub fn list_recent_runs(
+    opts: sweat.core.GlobalOpts,
+    limit: i64 = 20,
+) -> HarnessRunsOutput needs { std.sys.Fs, std.sys.Env } fails { sweat.core.CoreError } {
+    let home = sweat.core.resolve_home_dir(opts)?
+    let db_path = sweat.core.ensure_home_layout(home)?
+    let records = sweat.core.list_harness_runs(db_path, limit)?
+
+    let views: Vec<HarnessRunView> = []
+    for rec in records {
+        let decoded_attempts: Vec<WorkerAttempt> = std.json.decode<Vec<WorkerAttempt>>(rec.attempts_json) catch {
+            std.json.Bad { .. } => []
+        }
+        let timeline = format_failover_timeline(decoded_attempts)
+        views.push(HarnessRunView {
+            id: rec.id.clone(),
+            prompt: rec.prompt.clone(),
+            status: rec.status.clone(),
+            winner_worker: rec.winner_worker.clone(),
+            attempts: decoded_attempts,
+            timeline,
+            has_git_diff: !rec.git_diff.trim().is_empty(),
+            output: rec.output.clone(),
+            created_at: rec.created_at.clone(),
+        })
+    }
+
+    let count = views.len()
+    HarnessRunsOutput {
+        count,
+        runs: views,
+    }
+}
+
+/// Fetches a single Harness run and decoded failover timeline by exact `run_id`.
+pub fn get_run_view(
+    opts: sweat.core.GlobalOpts,
+    run_id: str,
+) -> HarnessRunView needs { std.sys.Fs, std.sys.Env } fails { sweat.core.CoreError } {
+    let home = sweat.core.resolve_home_dir(opts)?
+    let db_path = sweat.core.ensure_home_layout(home)?
+    let .Some(rec) = sweat.core.get_harness_run(db_path, run_id.trim())? else {
+        fail .NotFound { message: "harness run '$run_id' not found in SQLite store" }
+    }
+    let decoded_attempts: Vec<WorkerAttempt> = std.json.decode<Vec<WorkerAttempt>>(rec.attempts_json) catch {
+        std.json.Bad { .. } => []
+    }
+    let timeline = format_failover_timeline(decoded_attempts)
+    HarnessRunView {
+        id: rec.id,
+        prompt: rec.prompt,
+        status: rec.status,
+        winner_worker: rec.winner_worker,
+        attempts: decoded_attempts,
+        timeline,
+        has_git_diff: !rec.git_diff.trim().is_empty(),
+        output: rec.output,
+        created_at: rec.created_at,
+    }
+}

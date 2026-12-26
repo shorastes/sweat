@@ -62,6 +62,29 @@ pub struct CachedMcpTool {
     pub updated_at: str = ""
 }
 
+/// A discovered LLM model cached in `router_models` via zero-token Smart Probing.
+@derive(std.Json, Eq, Show)
+pub struct CachedRouterModel {
+    pub router_id: str
+    pub model_id: str
+    pub provider_format: str
+    pub endpoint_used: str
+    pub probed_at: str
+}
+
+/// A persisted Sweat Harness run and failover timeline stored in `harness_runs`.
+@derive(std.Json, Eq, Show)
+pub struct HarnessRunRecord {
+    pub id: str
+    pub prompt: str
+    pub status: str
+    pub winner_worker: str
+    pub attempts_json: str
+    pub git_diff: str
+    pub output: str
+    pub created_at: str
+}
+
 priv fn json_opt_str(obj: view std.json.Value, key: str) -> Option<str> fails { CoreError } {
     let .Some(v) = obj.get_view(key) else { return .None }
     if v.is_null() {
@@ -317,6 +340,24 @@ CREATE TABLE IF NOT EXISTS mcp_tools_cache (
     input_schema TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (server_id, tool_name)
+);
+CREATE TABLE IF NOT EXISTS router_models (
+    router_id TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    provider_format TEXT NOT NULL,
+    endpoint_used TEXT NOT NULL,
+    probed_at TEXT NOT NULL,
+    PRIMARY KEY (router_id, model_id)
+);
+CREATE TABLE IF NOT EXISTS harness_runs (
+    id TEXT PRIMARY KEY,
+    prompt TEXT NOT NULL,
+    status TEXT NOT NULL,
+    winner_worker TEXT NOT NULL,
+    attempts_json TEXT NOT NULL,
+    git_diff TEXT NOT NULL,
+    output TEXT NOT NULL,
+    created_at TEXT NOT NULL
 );
 """
     let _ = db.exec(ddl) catch {
@@ -783,4 +824,191 @@ pub fn search_cached_mcp_tools(
         }
     }
     matches
+}
+
+priv fn decode_row_to_router_model(rows: bsqlite.RowSet, i: u64) -> CachedRouterModel {
+    CachedRouterModel {
+        router_id: cell_str(rows, i, 0),
+        model_id: cell_str(rows, i, 1),
+        provider_format: cell_str(rows, i, 2),
+        endpoint_used: cell_str(rows, i, 3),
+        probed_at: cell_str(rows, i, 4),
+    }
+}
+
+/// Atomically replaces all cached models for `router_id` in `router_models`.
+pub fn replace_router_models(
+    db_path: str,
+    router_id: str,
+    models: Vec<CachedRouterModel>,
+) needs { std.sys.Fs } fails { CoreError } {
+    let db = open_db(db_path)?
+    defer bsqlite.Database.close(move db)
+    exec_schema(mut db)?
+
+    let _ = db.exec("BEGIN") catch {
+        e => {
+            fail .StoreError { message: "failed to begin router_models update transaction" }
+        }
+    }
+    let del_params: Vec<bsqlite.OwnedVal> = [db_text(router_id)]
+    let del_res = try db.exec_params(
+        "DELETE FROM router_models WHERE router_id = ?1",
+        del_params.view_of(),
+    )
+    if del_res is .Err(err) {
+        rollback_or_fail(mut db, "failed to clear router_models for '$router_id': $err")?
+    }
+
+    for item in models {
+        let params: Vec<bsqlite.OwnedVal> = [
+            db_text(router_id),
+            db_text(item.model_id),
+            db_text(item.provider_format),
+            db_text(item.endpoint_used),
+            db_text(item.probed_at),
+        ]
+        let ins_res = try db.exec_params(
+            "INSERT OR REPLACE INTO router_models (router_id, model_id, provider_format, endpoint_used, probed_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params.view_of(),
+        )
+        if ins_res is .Err(err) {
+            rollback_or_fail(mut db, "failed to insert router model '${item.model_id}': $err")?
+        }
+    }
+
+    let commit_res = try db.exec("COMMIT")
+    if commit_res is .Err(err) {
+        rollback_or_fail(mut db, "failed to commit router_models update: $err")?
+    }
+}
+
+/// Lists cached models from `router_models` (all routers when `router_id` is empty).
+pub fn list_router_models(
+    db_path: str,
+    router_id: str = "",
+) -> Vec<CachedRouterModel> needs { std.sys.Fs } fails { CoreError } {
+    let db = open_db(db_path)?
+    defer bsqlite.Database.close(move db)
+    exec_schema(mut db)?
+
+    let rows = if router_id.trim().is_empty() {
+        let empty_params: Vec<bsqlite.OwnedVal> = []
+        db.query_params(
+            "SELECT router_id, model_id, provider_format, endpoint_used, probed_at FROM router_models ORDER BY router_id ASC, model_id ASC",
+            empty_params.view_of(),
+        ) catch {
+            e => {
+                fail .StoreError { message: "failed to list router_models" }
+            }
+        }
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [db_text(router_id.trim())]
+        db.query_params(
+            "SELECT router_id, model_id, provider_format, endpoint_used, probed_at FROM router_models WHERE router_id = ?1 ORDER BY model_id ASC",
+            params.view_of(),
+        ) catch {
+            e => {
+                fail .StoreError { message: "failed to list router_models for '$router_id'" }
+            }
+        }
+    }
+
+    let out: Vec<CachedRouterModel> = []
+    for i in 0..rows.len() {
+        out.push(decode_row_to_router_model(rows, i))
+    }
+    out
+}
+
+priv fn decode_row_to_harness_run(rows: bsqlite.RowSet, i: u64) -> HarnessRunRecord {
+    HarnessRunRecord {
+        id: cell_str(rows, i, 0),
+        prompt: cell_str(rows, i, 1),
+        status: cell_str(rows, i, 2),
+        winner_worker: cell_str(rows, i, 3),
+        attempts_json: cell_str(rows, i, 4),
+        git_diff: cell_str(rows, i, 5),
+        output: cell_str(rows, i, 6),
+        created_at: cell_str(rows, i, 7),
+    }
+}
+
+/// Inserts or replaces a Sweat Harness execution record in `harness_runs`.
+pub fn record_harness_run(
+    db_path: str,
+    run: HarnessRunRecord,
+) needs { std.sys.Fs } fails { CoreError } {
+    let db = open_db(db_path)?
+    defer bsqlite.Database.close(move db)
+    exec_schema(mut db)?
+
+    let params: Vec<bsqlite.OwnedVal> = [
+        db_text(run.id),
+        db_text(run.prompt),
+        db_text(run.status),
+        db_text(run.winner_worker),
+        db_text(run.attempts_json),
+        db_text(run.git_diff),
+        db_text(run.output),
+        db_text(run.created_at),
+    ]
+    let _ = db.exec_params(
+        "INSERT OR REPLACE INTO harness_runs (id, prompt, status, winner_worker, attempts_json, git_diff, output, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params.view_of(),
+    ) catch {
+        e => {
+            fail .StoreError { message: "failed to record harness_runs entry '${run.id}'" }
+        }
+    }
+}
+
+/// Lists recent Sweat Harness runs, newest first.
+pub fn list_harness_runs(
+    db_path: str,
+    limit: i64 = 20,
+) -> Vec<HarnessRunRecord> needs { std.sys.Fs } fails { CoreError } {
+    let db = open_db(db_path)?
+    defer bsqlite.Database.close(move db)
+    exec_schema(mut db)?
+
+    let safe_limit = if limit <= 0 { 20 } else { limit }
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(safe_limit)]
+    let rows = db.query_params(
+        "SELECT id, prompt, status, winner_worker, attempts_json, git_diff, output, created_at FROM harness_runs ORDER BY created_at DESC, rowid DESC LIMIT ?1",
+        params.view_of(),
+    ) catch {
+        e => {
+            fail .StoreError { message: "failed to query harness_runs" }
+        }
+    }
+    let out: Vec<HarnessRunRecord> = []
+    for i in 0..rows.len() {
+        out.push(decode_row_to_harness_run(rows, i))
+    }
+    out
+}
+
+/// Looks up one Sweat Harness execution record by exact `id`.
+pub fn get_harness_run(
+    db_path: str,
+    id: str,
+) -> Option<HarnessRunRecord> needs { std.sys.Fs } fails { CoreError } {
+    let db = open_db(db_path)?
+    defer bsqlite.Database.close(move db)
+    exec_schema(mut db)?
+
+    let params: Vec<bsqlite.OwnedVal> = [db_text(id)]
+    let rows = db.query_params(
+        "SELECT id, prompt, status, winner_worker, attempts_json, git_diff, output, created_at FROM harness_runs WHERE id = ?1",
+        params.view_of(),
+    ) catch {
+        e => {
+            fail .StoreError { message: "failed to query harness_runs entry '$id'" }
+        }
+    }
+    if rows.len() == 0 {
+        return .None
+    }
+    .Some(decode_row_to_harness_run(rows, 0))
 }

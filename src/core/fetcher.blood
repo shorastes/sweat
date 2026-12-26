@@ -48,6 +48,72 @@ pub struct ArtifactFetchData {
     pub files: Vec<str> = []
 }
 
+/// Payload for `probe_router` op (zero-token-cost metadata probing).
+@derive(std.Json, Eq, Show)
+pub struct ProbeRouterData {
+    pub base_url: str
+    pub endpoint_used: str
+    pub provider_format: str
+    pub model_count: u64 = 0
+    @std.Json(omit_empty)
+    pub models: Vec<str> = []
+}
+
+/// Payload for `chat_completion` op (OpenAI-compatible / Ollama single-turn completion).
+@derive(std.Json, Eq, Show)
+pub struct ChatCompletionData {
+    pub model: str
+    pub content: str
+    @std.Json(omit_empty)
+    pub finish_reason: str = ""
+    pub prompt_tokens: u64 = 0
+    pub completion_tokens: u64 = 0
+    pub total_tokens: u64 = 0
+}
+
+@derive(std.Json)
+priv struct ProbeRouterRequest {
+    pub protocol: u64
+    pub op: str
+    pub base_url: str
+    pub api_key_env: Option<str>
+}
+
+@derive(std.Json)
+priv struct ChatCompletionRequest {
+    pub protocol: u64
+    pub op: str
+    pub base_url: str
+    pub api_key_env: Option<str>
+    pub model: str
+    pub system_prompt: Option<str>
+    pub prompt: str
+    pub max_tokens: Option<u64>
+    pub temperature: Option<f64>
+}
+
+@derive(std.Json)
+priv struct ProbeRouterEnvelope {
+    pub protocol: u64
+    pub ok: bool
+    pub op: str
+    @std.Json(omit_empty)
+    pub data: Option<ProbeRouterData> = .None
+    @std.Json(omit_empty)
+    pub error: Option<FetcherErrorPayload> = .None
+}
+
+@derive(std.Json)
+priv struct ChatCompletionEnvelope {
+    pub protocol: u64
+    pub ok: bool
+    pub op: str
+    @std.Json(omit_empty)
+    pub data: Option<ChatCompletionData> = .None
+    @std.Json(omit_empty)
+    pub error: Option<FetcherErrorPayload> = .None
+}
+
 @derive(std.Json)
 priv struct PingRequest {
     pub protocol: u64
@@ -444,4 +510,115 @@ pub fn fetcher_fetch_repo(
     })
     let resp = invoke_fetcher_raw(fetcher_path, req)?
     decode_artifact_response(resp)?
+}
+
+/// Decodes a `probe_router` JSON response line (exported for unit testing).
+pub fn decode_probe_router_response(response_json: str) -> ProbeRouterData fails { CoreError } {
+    let env = std.json.decode<ProbeRouterEnvelope>(response_json) catch {
+        std.json.Bad { .. } => {
+            fail .FetcherError {
+                code: "PROTOCOL_ERROR",
+                message: "invalid JSON response from fetcher for 'probe_router'",
+                http_status: 0,
+                retryable: false,
+            }
+        }
+    }
+    if !env.ok {
+        fail raise_payload_error(env.error, "probe_router")
+    }
+    let .Some(data) = env.data else {
+        fail .FetcherError {
+            code: "PROTOCOL_ERROR",
+            message: "missing 'data' field in probe_router response",
+            http_status: 0,
+            retryable: false,
+        }
+    }
+    data
+}
+
+/// Decodes a `chat_completion` JSON response line (exported for unit testing).
+pub fn decode_chat_completion_response(response_json: str) -> ChatCompletionData fails { CoreError } {
+    let env = std.json.decode<ChatCompletionEnvelope>(response_json) catch {
+        std.json.Bad { .. } => {
+            fail .FetcherError {
+                code: "PROTOCOL_ERROR",
+                message: "invalid JSON response from fetcher for 'chat_completion'",
+                http_status: 0,
+                retryable: false,
+            }
+        }
+    }
+    if !env.ok {
+        fail raise_payload_error(env.error, "chat_completion")
+    }
+    let .Some(data) = env.data else {
+        fail .FetcherError {
+            code: "PROTOCOL_ERROR",
+            message: "missing 'data' field in chat_completion response",
+            http_status: 0,
+            retryable: false,
+        }
+    }
+    data
+}
+
+/// Named parameters for `chat_completion`.
+@derive(Show)
+pub struct ChatCompletionParams {
+    pub base_url: str
+    pub api_key_env: str = ""
+    pub model: str
+    pub system_prompt: str = ""
+    pub prompt: str
+    pub max_tokens: Option<u64> = .None
+    pub temperature: Option<f64> = .None
+}
+
+/// Calls `probe_router` on `sweat-fetcher` to discover available models at zero token cost.
+pub fn probe_router(
+    fetcher_path: str,
+    base_url: str,
+    api_key_env: str = "",
+) -> ProbeRouterData needs { std.sys.Process } fails { CoreError } {
+    let env_opt: Option<str> = if api_key_env.trim().is_empty() { .None } else { .Some(api_key_env.trim()) }
+    let req = std.json.encode(ProbeRouterRequest {
+        protocol: 1,
+        op: "probe_router",
+        base_url: base_url.trim(),
+        api_key_env: env_opt,
+    })
+    let resp = invoke_fetcher_raw(fetcher_path, req)?
+    decode_probe_router_response(resp)?
+}
+
+/// Calls `chat_completion` on `sweat-fetcher` against an OpenAI-compatible or Ollama endpoint.
+pub fn chat_completion(
+    fetcher_path: str,
+    params: ChatCompletionParams,
+) -> ChatCompletionData needs { std.sys.Process } fails { CoreError } {
+    let env_opt: Option<str> = if params.api_key_env.trim().is_empty() {
+        .None
+    } else {
+        .Some(params.api_key_env.trim())
+    }
+    let sys_opt: Option<str> = if params.system_prompt.trim().is_empty() {
+        .None
+    } else {
+        .Some(params.system_prompt.clone())
+    }
+    let req = std.json.encode(ChatCompletionRequest {
+        protocol: 1,
+        op: "chat_completion",
+        base_url: params.base_url.trim(),
+        api_key_env: env_opt,
+        model: params.model.trim(),
+        system_prompt: sys_opt,
+        prompt: params.prompt.clone(),
+        max_tokens: params.max_tokens,
+        temperature: params.temperature,
+    })
+    let resp = invoke_fetcher_raw(fetcher_path, req)?
+    decode_chat_completion_response(resp)?
 }

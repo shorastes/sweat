@@ -32,6 +32,80 @@ pub struct McpServer {
     pub description: str
 }
 
+/// A custom LLM router endpoint declared under `routers:` in sweat.yaml.
+@derive(std.Json, Eq, Show)
+pub struct RouterConfig {
+    pub id: str
+    pub base_url: str
+    @std.Json(omit_empty)
+    pub api_key_env: str = ""
+    pub auto_discover_models: bool = true
+}
+
+/// A Sweat Harness worker (`api` or `cli-bridge`) declared under `workers:` in sweat.yaml.
+@derive(std.Json, Eq, Show)
+pub struct WorkerConfig {
+    pub id: str
+    pub worker_type: str
+    @std.Json(omit_empty)
+    pub router: str = ""
+    @std.Json(omit_empty)
+    pub base_url: str = ""
+    @std.Json(omit_empty)
+    pub api_key_env: str = ""
+    @std.Json(omit_empty)
+    pub model: str = ""
+    @std.Json(omit_empty)
+    pub command: str = ""
+    @std.Json(omit_empty)
+    pub args: Vec<str> = []
+}
+
+/// Multi-agent Swarm configuration declared under `swarm:` in sweat.yaml.
+@derive(std.Json, Eq, Show)
+pub struct SwarmConfig {
+    @std.Json(omit_empty)
+    pub orchestrator: str = ""
+    @std.Json(omit_empty)
+    pub isolation: str = ""
+    @std.Json(omit_empty)
+    pub workers: Vec<str> = []
+}
+
+/// Auto-failover routing chain configuration declared under `routing:` in sweat.yaml.
+@derive(std.Json, Eq, Show)
+pub struct RoutingConfig {
+    @std.Json(omit_empty)
+    pub default_chain: Vec<str> = []
+    pub include_git_diff: bool = true
+    pub max_retries: u64 = 1u64
+}
+
+/// Pluggable MCP Gateway settings declared under `mcp_gateway:` in sweat.yaml.
+@derive(std.Json, Eq, Show)
+pub struct McpGatewayConfig {
+    @std.Json(omit_empty)
+    pub backend: str = "native"
+    @std.Json(omit_empty)
+    pub mount_dir: str = ""
+    pub enable_image_tool: bool = false
+}
+
+/// Multimodal image generation worker declared under `image_workers:` in sweat.yaml.
+@derive(std.Json, Eq, Show)
+pub struct ImageWorkerConfig {
+    pub id: str
+    pub worker_type: str
+    @std.Json(omit_empty)
+    pub provider: str = ""
+    @std.Json(omit_empty)
+    pub model: str = ""
+    @std.Json(omit_empty)
+    pub api_key_env: str = ""
+    @std.Json(omit_empty)
+    pub output_dir: str = ""
+}
+
 /// Root manifest parsed from / written to sweat.yaml.
 @derive(std.Json, Eq, Show)
 pub struct Manifest {
@@ -41,6 +115,20 @@ pub struct Manifest {
     pub skills: Vec<PackageItem>
     pub plugins: Vec<PackageItem>
     pub mcp_servers: Vec<McpServer>
+    @std.Json(omit_empty)
+    pub routers: Vec<RouterConfig> = []
+    @std.Json(omit_empty)
+    pub workers: Vec<WorkerConfig> = []
+    @std.Json(omit_empty)
+    pub swarm: Option<SwarmConfig> = .None
+    @std.Json(omit_empty)
+    pub routing: Option<RoutingConfig> = .None
+    @std.Json(omit_empty)
+    pub mcp_gateway: Option<McpGatewayConfig> = .None
+    @std.Json(omit_empty)
+    pub image_workers_default: str = ""
+    @std.Json(omit_empty)
+    pub image_workers: Vec<ImageWorkerConfig> = []
 }
 
 /// Metadata for a locally installed package stored in ~/.sweat/index.db.

@@ -1,0 +1,463 @@
+namespace sweat.harness
+
+/// Metadata and content for a Sweat Harness instruction profile (built-in or forged).
+@derive(std.Json, Eq, Show)
+pub struct HarnessProfile {
+    pub name: str
+    pub area: str
+    pub source: str
+    pub description: str
+    @std.Json(omit_empty)
+    pub path: str = ""
+    @std.Json(omit_empty)
+    pub recommended_skills: Vec<str> = []
+    @std.Json(omit_empty)
+    pub recommended_mcps: Vec<str> = []
+    @std.Json(omit_empty)
+    pub content: str = ""
+}
+
+/// Output payload for `sweat harness profiles`.
+@derive(std.Json, Eq, Show)
+pub struct ProfilesOutput {
+    pub profiles_dir: str
+    pub builtin_count: u64
+    pub user_count: u64
+    pub total: u64
+    pub profiles: Vec<HarnessProfile>
+}
+
+/// Input parameters for `sweat harness forge`.
+@derive(Eq, Show)
+pub struct ForgeParams {
+    pub name: str
+    pub area: str = ""
+    pub description: str = ""
+}
+
+/// Output payload for `sweat harness forge`.
+@derive(std.Json, Eq, Show)
+pub struct ForgeResult {
+    pub name: str
+    pub area: str
+    pub path: str
+    pub description: str
+    pub recommended_skills: Vec<str>
+    pub recommended_mcps: Vec<str>
+    pub bytes_written: u64
+}
+
+/// Returns the user profiles directory (`<home>/profiles`).
+pub fn profiles_dir(home_dir: str) -> str {
+    std.path.join(home_dir, "profiles")
+}
+
+/// Returns the 5 built-in open-source Instruction Forge templates inspired by OpenCode (MIT).
+pub fn builtin_profiles() -> Vec<HarnessProfile> {
+    [
+        HarnessProfile {
+            name: "backend",
+            area: "backend",
+            source: "builtin",
+            description: "Backend systems & API engineering: defensive validation, explicit errors, small diffs, and test-verified changes",
+            path: "",
+            recommended_skills: ["core-engineering", "code-review", "rust-systems"],
+            recommended_mcps: ["filesystem", "github", "sqlite-local"],
+            content: """
+# Sweat Harness Profile: backend
+# Inspired by OpenCode (MIT License) open-source system prompt best practices.
+
+## System Prompt
+You are a senior backend systems engineer operating under Sweat Harness.
+Prioritize correctness, deterministic behavior, strict input validation, and clean architectural boundaries.
+
+## Tool & Editing Rules
+1. Read files before modifying them; verify existing types, contracts, and callers first.
+2. Keep edits minimal, atomic, and strictly scoped to the assigned module boundary.
+3. Never swallow errors silently; return structured errors with actionable messages.
+4. Never hardcode or log secrets, tokens, or credentials — reference environment variables only (`api_key_env`).
+5. Respect `sweat.yaml` declarations and keep persistence operations transactional.
+6. Run the project's build, lint, and automated test suite after every meaningful change.
+""",
+        },
+        HarnessProfile {
+            name: "frontend",
+            area: "frontend",
+            source: "builtin",
+            description: "Frontend & UI architecture: semantic accessible markup, responsive layout discipline, and visual consistency",
+            path: "",
+            recommended_skills: ["core-engineering", "code-review"],
+            recommended_mcps: ["filesystem", "github"],
+            content: """
+# Sweat Harness Profile: frontend
+# Inspired by OpenCode (MIT License) open-source system prompt best practices.
+
+## System Prompt
+You are a senior frontend and design-systems engineer operating under Sweat Harness.
+Deliver responsive, accessible, visually coherent interfaces without unnecessary runtime bloat.
+
+## Tool & Editing Rules
+1. Inspect existing styles, tokens, and component contracts before editing.
+2. Preserve keyboard accessibility, semantic HTML structure, and predictable state updates.
+3. Keep CSS scoped, readable, and aligned with the project's design palette.
+4. Handle loading, empty, and error states explicitly on every interactive view.
+5. Verify builds, linting, and UI behavior before finishing.
+""",
+        },
+        HarnessProfile {
+            name: "devops",
+            area: "devops",
+            source: "builtin",
+            description: "DevOps, CI/CD & release automation: reproducible pipelines, least-privilege secrets, and rollback safety",
+            path: "",
+            recommended_skills: ["core-engineering", "git-guard"],
+            recommended_mcps: ["filesystem", "github"],
+            content: """
+# Sweat Harness Profile: devops
+# Inspired by OpenCode (MIT License) open-source system prompt best practices.
+
+## System Prompt
+You are a staff DevOps and release-engineering specialist operating under Sweat Harness.
+Optimize for reproducible builds, idempotent automation, fast diagnostics, and safe rollbacks.
+
+## Tool & Editing Rules
+1. Never print, commit, or inline secret values; pass credentials via environment variables or secret stores.
+2. Pin tool versions and make scripts idempotent across repeated invocations.
+3. Prefer deterministic exit codes (`0` success, `1` config/error, `2` rate limit) and `--json`/`--yes`/`--no-tty` automation flags.
+4. Validate pipeline manifests and run dry-run/smoke checks before completing.
+""",
+        },
+        HarnessProfile {
+            name: "security",
+            area: "security",
+            source: "builtin",
+            description: "Security engineering & differential review: threat modeling, path traversal guards, and secret hygiene",
+            path: "",
+            recommended_skills: ["security-baseline", "code-review", "git-guard"],
+            recommended_mcps: ["filesystem", "github"],
+            content: """
+# Sweat Harness Profile: security
+# Inspired by OpenCode (MIT License) open-source system prompt best practices.
+
+## System Prompt
+You are an application security engineer conducting defensive implementation and differential code review under Sweat Harness.
+Identify and prevent injection, path traversal, privilege escalation, SSRF, and secret exposure.
+
+## Tool & Editing Rules
+1. Validate and canonicalize all untrusted file paths, URLs, JSON inputs, and subprocess arguments.
+2. Ensure API keys and tokens are read strictly from environment variables (`api_key_env`), never serialized to IPC JSON or logs.
+3. Review diffs for blast radius, error-handling bypasses, and missing negative security tests.
+4. Add regression tests for every boundary condition and security invariant.
+""",
+        },
+        HarnessProfile {
+            name: "blood-sqlite",
+            area: "blood-sqlite",
+            source: "builtin",
+            description: "Blood language & SQLite systems: blood show signature checks, explicit capabilities, bsqlite transactions, and zero-lint gates",
+            path: "",
+            recommended_skills: ["blood", "core-engineering", "code-review"],
+            recommended_mcps: ["filesystem", "sqlite-local", "github"],
+            content: """
+# Sweat Harness Profile: blood-sqlite
+# Inspired by OpenCode (MIT License) open-source system prompt best practices.
+
+## System Prompt
+You are a Blood programming language and SQLite systems specialist operating under Sweat Harness.
+Write idiomatic, capability-explicit Blood code backed by transactional `bsqlite` persistence.
+
+## Tool & Editing Rules
+1. Always verify Blood stdlib and dependency signatures with `blood show <SYM>` before writing code.
+2. Declare explicit capabilities (`needs { std.sys.Fs, ... }`) and structured error domains (`fails { CoreError }`).
+3. Use parameterized `bsqlite` queries (`?1`, `?2`) and explicit `BEGIN`/`COMMIT`/`ROLLBACK` transactions for multi-row writes.
+4. Keep structs flat with `@derive(std.Json, Eq, Show)` for zero-boilerplate JSON serialization.
+5. Pass `blood check`, `blood lint` (0 lint findings), `blood test`, and `blood build` before concluding.
+""",
+        },
+    ]
+}
+
+priv fn extract_prefixed_meta(content: str, prefix: str) -> str {
+    let lower_prefix = sweat.core.to_ascii_lower(prefix)
+    for line in content.split("\n") {
+        let trimmed = line.trim()
+        let lower_line = sweat.core.to_ascii_lower(trimmed)
+        if lower_line.starts_with(lower_prefix) {
+            return trimmed[prefix.len()..trimmed.len()].trim()
+        }
+    }
+    ""
+}
+
+priv fn first_summary_line(content: str) -> str {
+    for line in content.split("\n") {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") || t.starts_with("-") {
+            continue
+        }
+        return t
+    }
+    "Custom Harness profile"
+}
+
+priv fn load_user_profile_file(path: str, file_name: str) -> Option<HarnessProfile> needs { std.sys.Fs } {
+    let lower = sweat.core.to_ascii_lower(file_name)
+    if !lower.ends_with(".md") || file_name.len() <= 3u64 {
+        return .None
+    }
+    let name = file_name[0..(file_name.len() - 3u64)].clone()
+    let content = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => { return .None }
+        std.Malformed { .. } => { return .None }
+    }
+    let area = extract_prefixed_meta(content, "- Area:")
+    let desc = extract_prefixed_meta(content, "- Description:")
+    .Some(HarnessProfile {
+        name,
+        area: if area.is_empty() { "custom" } else { area },
+        source: "user",
+        description: if desc.is_empty() { first_summary_line(content) } else { desc },
+        path: path.clone(),
+        recommended_skills: [],
+        recommended_mcps: [],
+        content,
+    })
+}
+
+/// Lists all built-in open-source templates plus saved profiles under `<home>/profiles/`.
+pub fn list_profiles(home_dir: str) -> ProfilesOutput needs { std.sys.Fs } fails { sweat.core.CoreError } {
+    let dir = profiles_dir(home_dir)
+    let builtins = builtin_profiles()
+    let builtin_count = builtins.len()
+    let all: Vec<HarnessProfile> = []
+    for bp in builtins {
+        all.push(bp.clone())
+    }
+
+    let user_count: u64 = 0u64
+    let dir_exists = sweat.core.fs_exists(dir)
+    if dir_exists {
+        let entries = std.sys.Fs.list(dir) catch {
+            std.sys.IoError { .. } => {
+                fail .Io { message: "failed to list profiles directory '$dir'" }
+            }
+        }
+        for e in entries {
+            if e.kind is .File {
+                let fpath = std.path.join(dir, e.name)
+                if load_user_profile_file(fpath, e.name) is .Some(prof) {
+                    all.push(move prof)
+                    user_count += 1u64
+                }
+            }
+        }
+    }
+
+    let total = all.len()
+    ProfilesOutput {
+        profiles_dir: dir,
+        builtin_count,
+        user_count,
+        total,
+        profiles: all,
+    }
+}
+
+/// Loads a Harness profile by name, preferring saved user profiles in `<home>/profiles/` over built-ins.
+pub fn load_profile(
+    home_dir: str,
+    raw_name: str,
+) -> Option<HarnessProfile> needs { std.sys.Fs } {
+    let trimmed = raw_name.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let dir = profiles_dir(home_dir)
+    let slug = sweat.core.sanitize_slug(trimmed)
+
+    let candidate_names: Vec<str> = [trimmed.clone()]
+    if slug != trimmed {
+        candidate_names.push(slug.clone())
+    }
+    for cand in candidate_names {
+        let file_name = if sweat.core.to_ascii_lower(cand).ends_with(".md") {
+            cand.clone()
+        } else {
+            "$cand.md"
+        }
+        let fpath = std.path.join(dir, file_name)
+        if sweat.core.fs_exists(fpath) {
+            if load_user_profile_file(fpath, file_name) is .Some(prof) {
+                return .Some(prof)
+            }
+        }
+    }
+
+    let needle = sweat.core.to_ascii_lower(trimmed)
+    let slug_needle = sweat.core.to_ascii_lower(slug)
+    for bp in builtin_profiles() {
+        let bname = sweat.core.to_ascii_lower(bp.name)
+        if bname == needle || bname == slug_needle {
+            return .Some(bp.clone())
+        }
+    }
+    .None
+}
+
+priv fn push_unique_str(mut list: Vec<str>, val: str) {
+    let trimmed = val.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    for existing in list {
+        if existing == trimmed {
+            return
+        }
+    }
+    list.push(trimmed)
+}
+
+priv fn find_template_for_area(area: str) -> Option<HarnessProfile> {
+    let needle = sweat.core.to_ascii_lower(area.trim())
+    for bp in builtin_profiles() {
+        if sweat.core.to_ascii_lower(bp.name) == needle || sweat.core.to_ascii_lower(bp.area) == needle {
+            return .Some(bp.clone())
+        }
+    }
+    .None
+}
+
+/// Renders a structured Instruction Forge profile (`.md`) and saves it to `<home>/profiles/<name>.md`.
+pub fn forge_profile(
+    opts: sweat.core.GlobalOpts,
+    params: ForgeParams,
+) -> ForgeResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { sweat.core.CoreError } {
+    let raw_name = params.name.trim()
+    if raw_name.is_empty() {
+        fail .InvalidArgs { message: "usage: sweat harness forge <name> [--area <area>] [--description <desc>]" }
+    }
+    let slug = sweat.core.sanitize_slug(raw_name)
+    let home = sweat.core.resolve_home_dir(opts)?
+    let db_path = sweat.core.ensure_home_layout(home)?
+
+    let area_in = params.area.trim()
+    let area = if !area_in.is_empty() {
+        sweat.core.to_ascii_lower(area_in)
+    } else if find_template_for_area(slug) is .Some(tp) {
+        tp.area
+    } else {
+        "backend"
+    }
+
+    let template_opt = find_template_for_area(area)
+    let description = if !params.description.trim().is_empty() {
+        params.description.trim()
+    } else if template_opt is .Some(tp) {
+        tp.description.clone()
+    } else {
+        "Specialized $area engineering profile forged by Sweat Harness"
+    }
+
+    let rec_skills: Vec<str> = []
+    let rec_mcps: Vec<str> = []
+    if template_opt is .Some(tp) {
+        for s in tp.recommended_skills {
+            push_unique_str(mut rec_skills, s)
+        }
+        for m in tp.recommended_mcps {
+            push_unique_str(mut rec_mcps, m)
+        }
+    } else {
+        push_unique_str(mut rec_skills, "core-engineering")
+        push_unique_str(mut rec_mcps, "filesystem")
+    }
+
+    // Enrich recommendations from local SQLite registry cache when populated.
+    let reg_hits = sweat.core.search_registry(db_path, area)?
+    for entry in reg_hits {
+        if entry.kind == "mcp" {
+            push_unique_str(mut rec_mcps, entry.id)
+        } else {
+            push_unique_str(mut rec_skills, entry.id)
+        }
+    }
+    if slug != area {
+        let slug_hits = sweat.core.search_registry(db_path, slug)?
+        for entry in slug_hits {
+            if entry.kind == "mcp" {
+                push_unique_str(mut rec_mcps, entry.id)
+            } else {
+                push_unique_str(mut rec_skills, entry.id)
+            }
+        }
+    }
+
+    let now = sweat.core.now_rfc3339()
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("# Sweat Harness Profile: $slug\n\n")
+    out.push_str("- Area: $area\n")
+    out.push_str("- Description: $description\n")
+    out.push_str("- Generated: $now\n")
+    out.push_str("- Foundation: Sweat Instruction Forge (inspired by OpenCode MIT best practices)\n\n")
+
+    out.push_str("## System Prompt\n\n")
+    out.push_str("You are a specialized **$area** engineering agent running inside Sweat Harness.\n")
+    out.push_str("Primary focus: $description.\n")
+    out.push_str("Work methodically: inspect existing code and contracts first, make small verifiable edits, and validate with automated checks before finishing.\n\n")
+
+    out.push_str("## Tool & Editing Rules\n\n")
+    out.push_str("1. Read target files and signatures before editing; never guess APIs or file layouts.\n")
+    out.push_str("2. Keep diffs focused, minimal, and reversible; respect workspace boundaries and `sweat.yaml`.\n")
+    out.push_str("3. Handle errors explicitly and never expose secrets or API keys in code, logs, or IPC payloads.\n")
+    out.push_str("4. Prefer local MCP discovery (`sweat mcp search` / `sweat mcp inspect`) to keep prompt token usage low.\n")
+    out.push_str("5. Verify every change with the project's compiler, linter, and tests before reporting completion.\n\n")
+
+    out.push_str("## Recommended Skills & MCPs\n\n")
+    out.push_str("### Skills & Instructions\n")
+    for sk in rec_skills {
+        out.push_str("- `$sk` (`sweat add $sk`)\n")
+    }
+    out.push_str("\n### MCP Servers\n")
+    for mc in rec_mcps {
+        out.push_str("- `$mc`\n")
+    }
+
+    out.push_str("\n## Swarm & Failover Handoff Protocol\n\n")
+    out.push_str("- Keep working tree diffs clean so Sweat Harness Auto-Failover can hand off `git diff` cleanly if a provider hits rate limits.\n")
+    out.push_str("- When resuming from a `[SWEAT HARNESS HANDOFF]` block, continue from the partial output and git diff instead of repeating completed work.\n")
+
+    if template_opt is .Some(tp) {
+        out.push_str("\n## Area Template Reference ($area)\n\n")
+        out.push_str(tp.content.trim())
+        out.push_str("\n")
+    }
+
+    let rendered = out.to_str() catch {
+        std.Malformed { .. } => {
+            fail .Io { message: "failed to encode forged profile markdown" }
+        }
+    }
+
+    let dir = profiles_dir(home)
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => {
+            fail .Io { message: "failed to create profiles directory '$dir'" }
+        }
+    }
+    let dest_path = std.path.join(dir, "$slug.md")
+    std.sys.write_text(dest_path, rendered) catch {
+        std.sys.IoError { .. } => {
+            fail .Io { message: "failed to write forged profile '$dest_path'" }
+        }
+    }
+
+    ForgeResult {
+        name: slug,
+        area,
+        path: dest_path,
+        description,
+        recommended_skills: rec_skills,
+        recommended_mcps: rec_mcps,
+        bytes_written: rendered.len(),
+    }
+}

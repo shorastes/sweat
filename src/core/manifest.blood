@@ -90,6 +90,12 @@ pub fn parse_manifest(yaml_text: str) -> sweat.types.Manifest fails { CoreError 
     let skills = parse_package_list(doc, root, "skills", "skill")?
     let plugins = parse_package_list(doc, root, "plugins", "plugin")?
     let mcp_servers = parse_mcp_list(doc, root)?
+    let routers = parse_routers_section(doc, root)?
+    let workers = parse_workers_section(doc, root)?
+    let swarm = parse_swarm_section(doc, root)?
+    let routing = parse_routing_section(doc, root)?
+    let mcp_gateway = parse_mcp_gateway_section(doc, root)?
+    let img_parsed = parse_image_workers_section(doc, root)?
 
     sweat.types.Manifest {
         version,
@@ -98,6 +104,13 @@ pub fn parse_manifest(yaml_text: str) -> sweat.types.Manifest fails { CoreError 
         skills,
         plugins,
         mcp_servers,
+        routers,
+        workers,
+        swarm,
+        routing,
+        mcp_gateway,
+        image_workers_default: img_parsed.default_id,
+        image_workers: img_parsed.workers,
     }
 }
 
@@ -136,6 +149,370 @@ priv fn read_opt_bool(doc: yaml.Doc, map_id: yaml.NodeId, key: str, default_val:
         return false
     }
     fail .ManifestError { message: "invalid boolean for '$key': '$s'" }
+}
+
+priv fn read_opt_u64(doc: yaml.Doc, map_id: yaml.NodeId, key: str, default_val: u64) -> u64 fails { CoreError } {
+    let .Some(node) = doc.get(map_id, key) else { return default_val }
+    let resolved = resolve_node(doc, node)
+    let .Some(s) = doc.as_str(resolved) else {
+        fail .ManifestError { message: "'$key' must be an unsigned integer scalar" }
+    }
+    let trimmed = s.trim()
+    if trimmed.is_empty() || trimmed == "null" || trimmed == "~" {
+        return default_val
+    }
+    std.num.parse_u64(trimmed) catch {
+        std.Malformed { .. } => {
+            fail .ManifestError { message: "invalid integer for '$key': '$s'" }
+        }
+        std.Overflow { .. } => {
+            fail .ManifestError { message: "invalid integer for '$key': '$s'" }
+        }
+    }
+}
+
+priv fn is_empty_scalar(doc: yaml.Doc, node: yaml.NodeId) -> bool {
+    if !(doc.kind(node) is .Scalar) {
+        return false
+    }
+    let txt = (doc.as_str(node) ?? "").trim()
+    txt.is_empty() || txt == "null" || txt == "~"
+}
+
+priv fn read_opt_str_list(
+    doc: yaml.Doc,
+    map_id: yaml.NodeId,
+    key: str,
+    context: str,
+) -> Vec<str> fails { CoreError } {
+    let items: Vec<str> = []
+    let .Some(raw) = doc.get(map_id, key) else { return items }
+    let node = resolve_node(doc, raw)
+    if is_empty_scalar(doc, node) {
+        return items
+    }
+    if !(doc.kind(node) is .Seq) {
+        fail .ManifestError { message: "$context: '$key' must be a YAML sequence" }
+    }
+    let cur = doc.first_child(node)
+    while cur is .Some(el_raw) {
+        let el = resolve_node(doc, el_raw)
+        if doc.as_str(el) is .Some(s) {
+            items.push(s)
+        }
+        cur = doc.next_child(node, el_raw)
+    }
+    items
+}
+
+priv struct ParsedImageWorkers {
+    default_id: str
+    workers: Vec<sweat.types.ImageWorkerConfig>
+}
+
+priv fn parse_router_map_entry(
+    doc: yaml.Doc,
+    id: str,
+    elem: yaml.NodeId,
+) -> sweat.types.RouterConfig fails { CoreError } {
+    if !(doc.kind(elem) is .Map) {
+        fail .ManifestError { message: "router '$id' must be a YAML mapping" }
+    }
+    let base_url = read_opt_str(doc, elem, "base_url")
+    if base_url.is_empty() {
+        fail .ManifestError { message: "router '$id' is missing required field 'base_url'" }
+    }
+    let api_key_env = read_opt_str(doc, elem, "api_key_env")
+    let auto_discover_models = read_opt_bool(doc, elem, "auto_discover_models", true)?
+    sweat.types.RouterConfig {
+        id: id.clone(),
+        base_url,
+        api_key_env,
+        auto_discover_models,
+    }
+}
+
+priv fn parse_routers_section(
+    doc: yaml.Doc,
+    root: yaml.NodeId,
+) -> Vec<sweat.types.RouterConfig> fails { CoreError } {
+    let out: Vec<sweat.types.RouterConfig> = []
+    let .Some(sec_raw) = doc.get(root, "routers") else { return out }
+    let sec_id = resolve_node(doc, sec_raw)
+    if is_empty_scalar(doc, sec_id) {
+        return out
+    }
+    match doc.kind(sec_id) {
+        .Map => {
+            let k_cur = doc.first_child(sec_id)
+            while k_cur is .Some(k_raw) {
+                let .Some(v_raw) = doc.next_child(sec_id, k_raw) else { break }
+                let id = (doc.as_str(resolve_node(doc, k_raw)) ?? "").trim()
+                if id.is_empty() {
+                    fail .ManifestError { message: "entry in 'routers' has empty router id" }
+                }
+                let elem = resolve_node(doc, v_raw)
+                out.push(parse_router_map_entry(doc, id, elem)?)
+                k_cur = doc.next_child(sec_id, v_raw)
+            }
+        },
+        .Seq => {
+            let cur = doc.first_child(sec_id)
+            while cur is .Some(el_raw) {
+                let elem = resolve_node(doc, el_raw)
+                if !(doc.kind(elem) is .Map) {
+                    fail .ManifestError { message: "each entry in 'routers' must be a YAML mapping" }
+                }
+                let id = read_opt_str(doc, elem, "id")
+                if id.is_empty() {
+                    fail .ManifestError { message: "entry in 'routers' is missing required field 'id'" }
+                }
+                out.push(parse_router_map_entry(doc, id, elem)?)
+                cur = doc.next_child(sec_id, el_raw)
+            }
+        },
+        _ => {
+            fail .ManifestError { message: "'routers' must be a YAML mapping or sequence" }
+        },
+    }
+    out
+}
+
+priv fn parse_worker_map_entry(
+    doc: yaml.Doc,
+    id: str,
+    elem: yaml.NodeId,
+) -> sweat.types.WorkerConfig fails { CoreError } {
+    if !(doc.kind(elem) is .Map) {
+        fail .ManifestError { message: "worker '$id' must be a YAML mapping" }
+    }
+    let t_val = read_opt_str(doc, elem, "type")
+    let worker_type = if !t_val.is_empty() { t_val } else { read_opt_str(doc, elem, "worker_type") }
+    if worker_type.is_empty() {
+        fail .ManifestError { message: "worker '$id' is missing required field 'type'" }
+    }
+    let router = read_opt_str(doc, elem, "router")
+    let base_url = read_opt_str(doc, elem, "base_url")
+    let api_key_env = read_opt_str(doc, elem, "api_key_env")
+    let model = read_opt_str(doc, elem, "model")
+    let command = read_opt_str(doc, elem, "command")
+    let args = read_opt_str_list(doc, elem, "args", "worker '$id'")?
+    sweat.types.WorkerConfig {
+        id: id.clone(),
+        worker_type,
+        router,
+        base_url,
+        api_key_env,
+        model,
+        command,
+        args,
+    }
+}
+
+priv fn parse_workers_section(
+    doc: yaml.Doc,
+    root: yaml.NodeId,
+) -> Vec<sweat.types.WorkerConfig> fails { CoreError } {
+    let out: Vec<sweat.types.WorkerConfig> = []
+    let .Some(sec_raw) = doc.get(root, "workers") else { return out }
+    let sec_id = resolve_node(doc, sec_raw)
+    if is_empty_scalar(doc, sec_id) {
+        return out
+    }
+    match doc.kind(sec_id) {
+        .Map => {
+            let k_cur = doc.first_child(sec_id)
+            while k_cur is .Some(k_raw) {
+                let .Some(v_raw) = doc.next_child(sec_id, k_raw) else { break }
+                let id = (doc.as_str(resolve_node(doc, k_raw)) ?? "").trim()
+                if id.is_empty() {
+                    fail .ManifestError { message: "entry in 'workers' has empty worker id" }
+                }
+                let elem = resolve_node(doc, v_raw)
+                out.push(parse_worker_map_entry(doc, id, elem)?)
+                k_cur = doc.next_child(sec_id, v_raw)
+            }
+        },
+        .Seq => {
+            let cur = doc.first_child(sec_id)
+            while cur is .Some(el_raw) {
+                let elem = resolve_node(doc, el_raw)
+                if !(doc.kind(elem) is .Map) {
+                    fail .ManifestError { message: "each entry in 'workers' must be a YAML mapping" }
+                }
+                let id = read_opt_str(doc, elem, "id")
+                if id.is_empty() {
+                    fail .ManifestError { message: "entry in 'workers' is missing required field 'id'" }
+                }
+                out.push(parse_worker_map_entry(doc, id, elem)?)
+                cur = doc.next_child(sec_id, el_raw)
+            }
+        },
+        _ => {
+            fail .ManifestError { message: "'workers' must be a YAML mapping or sequence" }
+        },
+    }
+    out
+}
+
+priv fn parse_swarm_section(
+    doc: yaml.Doc,
+    root: yaml.NodeId,
+) -> Option<sweat.types.SwarmConfig> fails { CoreError } {
+    let .Some(sec_raw) = doc.get(root, "swarm") else { return .None }
+    let sec_id = resolve_node(doc, sec_raw)
+    if is_empty_scalar(doc, sec_id) {
+        return .None
+    }
+    if !(doc.kind(sec_id) is .Map) {
+        fail .ManifestError { message: "'swarm' must be a YAML mapping" }
+    }
+    let orchestrator = read_opt_str(doc, sec_id, "orchestrator")
+    let isolation = read_opt_str(doc, sec_id, "isolation")
+    let workers = read_opt_str_list(doc, sec_id, "workers", "swarm")?
+    .Some(sweat.types.SwarmConfig {
+        orchestrator,
+        isolation,
+        workers,
+    })
+}
+
+priv fn parse_routing_section(
+    doc: yaml.Doc,
+    root: yaml.NodeId,
+) -> Option<sweat.types.RoutingConfig> fails { CoreError } {
+    let .Some(sec_raw) = doc.get(root, "routing") else { return .None }
+    let sec_id = resolve_node(doc, sec_raw)
+    if is_empty_scalar(doc, sec_id) {
+        return .None
+    }
+    if !(doc.kind(sec_id) is .Map) {
+        fail .ManifestError { message: "'routing' must be a YAML mapping" }
+    }
+    let default_chain = read_opt_str_list(doc, sec_id, "default_chain", "routing")?
+    let include_git_diff = true
+    let max_retries = 1u64
+
+    if doc.get(sec_id, "failover") is .Some(fo_raw) {
+        let fo_id = resolve_node(doc, fo_raw)
+        if !is_empty_scalar(doc, fo_id) {
+            if !(doc.kind(fo_id) is .Map) {
+                fail .ManifestError { message: "'routing.failover' must be a YAML mapping" }
+            }
+            include_git_diff = read_opt_bool(doc, fo_id, "include_git_diff", true)?
+            max_retries = read_opt_u64(doc, fo_id, "max_retries", 1u64)?
+        }
+    } else {
+        include_git_diff = read_opt_bool(doc, sec_id, "include_git_diff", true)?
+        max_retries = read_opt_u64(doc, sec_id, "max_retries", 1u64)?
+    }
+
+    .Some(sweat.types.RoutingConfig {
+        default_chain,
+        include_git_diff,
+        max_retries,
+    })
+}
+
+priv fn parse_mcp_gateway_section(
+    doc: yaml.Doc,
+    root: yaml.NodeId,
+) -> Option<sweat.types.McpGatewayConfig> fails { CoreError } {
+    let .Some(sec_raw) = doc.get(root, "mcp_gateway") else { return .None }
+    let sec_id = resolve_node(doc, sec_raw)
+    if is_empty_scalar(doc, sec_id) {
+        return .None
+    }
+    if !(doc.kind(sec_id) is .Map) {
+        fail .ManifestError { message: "'mcp_gateway' must be a YAML mapping" }
+    }
+    let backend_raw = read_opt_str(doc, sec_id, "backend")
+    let backend = if backend_raw.is_empty() { "native" } else { backend_raw }
+    let mount_dir = read_opt_str(doc, sec_id, "mount_dir")
+    let enable_image_tool = read_opt_bool(doc, sec_id, "enable_image_tool", false)?
+    .Some(sweat.types.McpGatewayConfig {
+        backend,
+        mount_dir,
+        enable_image_tool,
+    })
+}
+
+priv fn parse_image_worker_entry(
+    doc: yaml.Doc,
+    id: str,
+    elem: yaml.NodeId,
+) -> sweat.types.ImageWorkerConfig fails { CoreError } {
+    if !(doc.kind(elem) is .Map) {
+        fail .ManifestError { message: "image_worker '$id' must be a YAML mapping" }
+    }
+    let t_val = read_opt_str(doc, elem, "type")
+    let t_alt = if !t_val.is_empty() { t_val } else { read_opt_str(doc, elem, "worker_type") }
+    let worker_type = if t_alt.is_empty() { "api" } else { t_alt }
+    let provider = read_opt_str(doc, elem, "provider")
+    let model = read_opt_str(doc, elem, "model")
+    let api_key_env = read_opt_str(doc, elem, "api_key_env")
+    let output_dir = read_opt_str(doc, elem, "output_dir")
+    sweat.types.ImageWorkerConfig {
+        id: id.clone(),
+        worker_type,
+        provider,
+        model,
+        api_key_env,
+        output_dir,
+    }
+}
+
+priv fn parse_image_workers_section(
+    doc: yaml.Doc,
+    root: yaml.NodeId,
+) -> ParsedImageWorkers fails { CoreError } {
+    let default_id = read_opt_str(doc, root, "image_workers_default")
+    let workers: Vec<sweat.types.ImageWorkerConfig> = []
+    let .Some(sec_raw) = doc.get(root, "image_workers") else {
+        return ParsedImageWorkers { default_id, workers }
+    }
+    let sec_id = resolve_node(doc, sec_raw)
+    if is_empty_scalar(doc, sec_id) {
+        return ParsedImageWorkers { default_id, workers }
+    }
+    match doc.kind(sec_id) {
+        .Map => {
+            let k_cur = doc.first_child(sec_id)
+            while k_cur is .Some(k_raw) {
+                let .Some(v_raw) = doc.next_child(sec_id, k_raw) else { break }
+                let key = (doc.as_str(resolve_node(doc, k_raw)) ?? "").trim()
+                let val = resolve_node(doc, v_raw)
+                if key == "default" && doc.kind(val) is .Scalar {
+                    default_id = (doc.as_str(val) ?? "").trim()
+                } else {
+                    if key.is_empty() {
+                        fail .ManifestError { message: "entry in 'image_workers' has empty id" }
+                    }
+                    workers.push(parse_image_worker_entry(doc, key, val)?)
+                }
+                k_cur = doc.next_child(sec_id, v_raw)
+            }
+        },
+        .Seq => {
+            let cur = doc.first_child(sec_id)
+            while cur is .Some(el_raw) {
+                let elem = resolve_node(doc, el_raw)
+                if !(doc.kind(elem) is .Map) {
+                    fail .ManifestError { message: "each entry in 'image_workers' must be a YAML mapping" }
+                }
+                let id = read_opt_str(doc, elem, "id")
+                if id.is_empty() {
+                    fail .ManifestError { message: "entry in 'image_workers' is missing required field 'id'" }
+                }
+                workers.push(parse_image_worker_entry(doc, id, elem)?)
+                cur = doc.next_child(sec_id, el_raw)
+            }
+        },
+        _ => {
+            fail .ManifestError { message: "'image_workers' must be a YAML mapping or sequence" }
+        },
+    }
+    ParsedImageWorkers { default_id, workers }
 }
 
 priv fn parse_package_list(
@@ -372,6 +749,25 @@ pub fn emit_manifest(m: sweat.types.Manifest) -> str {
     emit_package_section(mut out, "plugins", m.plugins)
     emit_mcp_section(mut out, m.mcp_servers)
 
+    if !m.routers.is_empty() {
+        emit_routers_section(mut out, m.routers)
+    }
+    if !m.workers.is_empty() {
+        emit_workers_section(mut out, m.workers)
+    }
+    if m.swarm is .Some(sw) {
+        emit_swarm_section(mut out, sw)
+    }
+    if m.routing is .Some(rt) {
+        emit_routing_section(mut out, rt)
+    }
+    if m.mcp_gateway is .Some(gw) {
+        emit_mcp_gateway_section(mut out, gw)
+    }
+    if !m.image_workers_default.is_empty() || !m.image_workers.is_empty() {
+        emit_image_workers_section(mut out, m.image_workers_default, m.image_workers)
+    }
+
     out.to_str() catch { std.Malformed { .. } => "version: 1\n" }
 }
 
@@ -466,6 +862,166 @@ priv fn emit_mcp_section(mut out: std.bytes.Bytes, servers: Vec<sweat.types.McpS
         } else {
             out.push_str("false\n")
         }
+    }
+}
+
+priv fn emit_routers_section(mut out: std.bytes.Bytes, routers: Vec<sweat.types.RouterConfig>) {
+    out.push_str("\nrouters:\n")
+    for r in routers {
+        out.push_str("  ")
+        out.push_str(yaml_scalar(r.id))
+        out.push_str(":\n    base_url: ")
+        out.push_str(yaml_scalar(r.base_url))
+        if !r.api_key_env.is_empty() {
+            out.push_str("\n    api_key_env: ")
+            out.push_str(yaml_scalar(r.api_key_env))
+        }
+        out.push_str("\n    auto_discover_models: ")
+        if r.auto_discover_models {
+            out.push_str("true\n")
+        } else {
+            out.push_str("false\n")
+        }
+    }
+}
+
+priv fn emit_workers_section(mut out: std.bytes.Bytes, workers: Vec<sweat.types.WorkerConfig>) {
+    out.push_str("\nworkers:\n")
+    for w in workers {
+        out.push_str("  ")
+        out.push_str(yaml_scalar(w.id))
+        out.push_str(":\n    type: ")
+        out.push_str(yaml_scalar(w.worker_type))
+        if !w.router.is_empty() {
+            out.push_str("\n    router: ")
+            out.push_str(yaml_scalar(w.router))
+        }
+        if !w.base_url.is_empty() {
+            out.push_str("\n    base_url: ")
+            out.push_str(yaml_scalar(w.base_url))
+        }
+        if !w.api_key_env.is_empty() {
+            out.push_str("\n    api_key_env: ")
+            out.push_str(yaml_scalar(w.api_key_env))
+        }
+        if !w.model.is_empty() {
+            out.push_str("\n    model: ")
+            out.push_str(yaml_scalar(w.model))
+        }
+        if !w.command.is_empty() {
+            out.push_str("\n    command: ")
+            out.push_str(yaml_scalar(w.command))
+        }
+        if !w.args.is_empty() {
+            out.push_str("\n    args:\n")
+            for a in w.args {
+                out.push_str("      - ")
+                out.push_str(yaml_scalar(a))
+                out.push_str("\n")
+            }
+        } else {
+            out.push_str("\n")
+        }
+    }
+}
+
+priv fn emit_swarm_section(mut out: std.bytes.Bytes, sw: sweat.types.SwarmConfig) {
+    out.push_str("\nswarm:\n")
+    if !sw.orchestrator.is_empty() {
+        out.push_str("  orchestrator: ")
+        out.push_str(yaml_scalar(sw.orchestrator))
+        out.push_str("\n")
+    }
+    if !sw.isolation.is_empty() {
+        out.push_str("  isolation: ")
+        out.push_str(yaml_scalar(sw.isolation))
+        out.push_str("\n")
+    }
+    if sw.workers.is_empty() {
+        out.push_str("  workers: []\n")
+    } else {
+        out.push_str("  workers:\n")
+        for w in sw.workers {
+            out.push_str("    - ")
+            out.push_str(yaml_scalar(w))
+            out.push_str("\n")
+        }
+    }
+}
+
+priv fn emit_routing_section(mut out: std.bytes.Bytes, rt: sweat.types.RoutingConfig) {
+    out.push_str("\nrouting:\n")
+    if rt.default_chain.is_empty() {
+        out.push_str("  default_chain: []\n")
+    } else {
+        out.push_str("  default_chain:\n")
+        for w in rt.default_chain {
+            out.push_str("    - ")
+            out.push_str(yaml_scalar(w))
+            out.push_str("\n")
+        }
+    }
+    out.push_str("  failover:\n    include_git_diff: ")
+    if rt.include_git_diff {
+        out.push_str("true\n")
+    } else {
+        out.push_str("false\n")
+    }
+    out.push_str("    max_retries: ")
+    out.push_u64(rt.max_retries)
+    out.push_str("\n")
+}
+
+priv fn emit_mcp_gateway_section(mut out: std.bytes.Bytes, gw: sweat.types.McpGatewayConfig) {
+    out.push_str("\nmcp_gateway:\n  backend: ")
+    out.push_str(yaml_scalar(gw.backend))
+    out.push_str("\n")
+    if !gw.mount_dir.is_empty() {
+        out.push_str("  mount_dir: ")
+        out.push_str(yaml_scalar(gw.mount_dir))
+        out.push_str("\n")
+    }
+    out.push_str("  enable_image_tool: ")
+    if gw.enable_image_tool {
+        out.push_str("true\n")
+    } else {
+        out.push_str("false\n")
+    }
+}
+
+priv fn emit_image_workers_section(
+    mut out: std.bytes.Bytes,
+    default_id: str,
+    workers: Vec<sweat.types.ImageWorkerConfig>,
+) {
+    out.push_str("\nimage_workers:\n")
+    if !default_id.is_empty() {
+        out.push_str("  default: ")
+        out.push_str(yaml_scalar(default_id))
+        out.push_str("\n")
+    }
+    for iw in workers {
+        out.push_str("  ")
+        out.push_str(yaml_scalar(iw.id))
+        out.push_str(":\n    type: ")
+        out.push_str(yaml_scalar(iw.worker_type))
+        if !iw.provider.is_empty() {
+            out.push_str("\n    provider: ")
+            out.push_str(yaml_scalar(iw.provider))
+        }
+        if !iw.model.is_empty() {
+            out.push_str("\n    model: ")
+            out.push_str(yaml_scalar(iw.model))
+        }
+        if !iw.api_key_env.is_empty() {
+            out.push_str("\n    api_key_env: ")
+            out.push_str(yaml_scalar(iw.api_key_env))
+        }
+        if !iw.output_dir.is_empty() {
+            out.push_str("\n    output_dir: ")
+            out.push_str(yaml_scalar(iw.output_dir))
+        }
+        out.push_str("\n")
     }
 }
 

@@ -1,0 +1,823 @@
+namespace sweat.harness
+
+priv fn run_cmd_ok(program: str, args: Vec<str>, cwd: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    let out = std.sys.Process.run_status(cmd)?
+    assert out.status is .Code { code: 0u8 }
+}
+
+test "unified sweat.yaml phase 5 schema parse and deterministic round-trip" {
+    let full = sweat.types.Manifest {
+        version: 1,
+        registry_url: sweat.core.DEFAULT_REGISTRY_URL,
+        instructions: [
+            sweat.types.PackageItem {
+                id: "core-rules",
+                kind: "instruction",
+                source: "github:acme/rules@main/AGENTS.md",
+                git_ref: "main",
+                path: "AGENTS.md",
+                entrypoint: "AGENTS.md",
+                enabled: true,
+                description: "Core project rules",
+            },
+        ],
+        skills: [],
+        plugins: [],
+        mcp_servers: [],
+        routers: [
+            sweat.types.RouterConfig {
+                id: "custom-router",
+                base_url: "https://api.router-alternativo.com",
+                api_key_env: "CUSTOM_ROUTER_KEY",
+                auto_discover_models: true,
+            },
+            sweat.types.RouterConfig {
+                id: "local-ollama",
+                base_url: "http://localhost:11434/v1",
+                api_key_env: "",
+                auto_discover_models: false,
+            },
+        ],
+        workers: [
+            sweat.types.WorkerConfig {
+                id: "local-fast",
+                worker_type: "api",
+                router: "",
+                base_url: "http://localhost:11434/v1",
+                api_key_env: "",
+                model: "qwen2.5-coder:14b",
+                command: "",
+                args: [],
+            },
+            sweat.types.WorkerConfig {
+                id: "my-api",
+                worker_type: "api",
+                router: "custom-router",
+                base_url: "",
+                api_key_env: "",
+                model: "deepseek/deepseek-chat",
+                command: "",
+                args: [],
+            },
+            sweat.types.WorkerConfig {
+                id: "claude-sub",
+                worker_type: "cli-bridge",
+                router: "",
+                base_url: "",
+                api_key_env: "",
+                model: "",
+                command: "claude",
+                args: ["-p", "{prompt}", "--output-format", "json"],
+            },
+            sweat.types.WorkerConfig {
+                id: "codex-sub",
+                worker_type: "cli-bridge",
+                router: "",
+                base_url: "",
+                api_key_env: "",
+                model: "",
+                command: "codex",
+                args: ["exec", "{prompt}"],
+            },
+        ],
+        swarm: .Some(sweat.types.SwarmConfig {
+            orchestrator: "claude-sub",
+            isolation: "git-worktree",
+            workers: ["codex-sub", "my-api", "local-fast"],
+        }),
+        routing: .Some(sweat.types.RoutingConfig {
+            default_chain: ["claude-sub", "codex-sub", "my-api", "local-fast"],
+            include_git_diff: true,
+            max_retries: 2u64,
+        }),
+        mcp_gateway: .Some(sweat.types.McpGatewayConfig {
+            backend: "native",
+            mount_dir: "~/.sweat/mnt/mcp",
+            enable_image_tool: true,
+        }),
+        image_workers_default: "gemini-imagen",
+        image_workers: [
+            sweat.types.ImageWorkerConfig {
+                id: "gemini-imagen",
+                worker_type: "api",
+                provider: "gemini",
+                model: "imagen-3.0-generate-002",
+                api_key_env: "GEMINI_API_KEY",
+                output_dir: "./assets/images",
+            },
+            sweat.types.ImageWorkerConfig {
+                id: "dall-e",
+                worker_type: "api",
+                provider: "openai",
+                model: "dall-e-3",
+                api_key_env: "OPENAI_API_KEY",
+                output_dir: "",
+            },
+        ],
+    }
+
+    let emitted1 = sweat.core.emit_manifest(full)
+    let emitted2 = sweat.core.emit_manifest(full)
+    assert emitted1 == emitted2
+    assert emitted1.contains("routers:")
+    assert emitted1.contains("workers:")
+    assert emitted1.contains("swarm:")
+    assert emitted1.contains("routing:")
+    assert emitted1.contains("mcp_gateway:")
+    assert emitted1.contains("image_workers:")
+
+    let reparsed = sweat.core.parse_manifest(emitted1)?
+    assert reparsed == full
+
+    // JSON round-trip of full unified Manifest
+    let json_encoded = std.json.encode(full)
+    let json_decoded = std.json.decode<sweat.types.Manifest>(json_encoded)?
+    assert json_decoded == full
+
+    // Backwards compatibility: default manifest omits Phase 5 sections cleanly
+    let legacy = sweat.core.default_manifest()
+    let legacy_yaml = sweat.core.emit_manifest(legacy)
+    assert !legacy_yaml.contains("routers:")
+    assert !legacy_yaml.contains("workers:")
+    assert !legacy_yaml.contains("swarm:")
+    assert !legacy_yaml.contains("routing:")
+    assert !legacy_yaml.contains("mcp_gateway:")
+    assert !legacy_yaml.contains("image_workers:")
+    assert sweat.core.parse_manifest(legacy_yaml)? == legacy
+
+    // Spec canonical Section 2.9 YAML parses cleanly
+    let spec_yaml = """
+version: 1
+registry:
+  url: https://raw.githubusercontent.com/shorastes/sweat-registry/main/registry.json
+
+routers:
+  custom-router:
+    base_url: "https://api.router-alternativo.com"
+    api_key_env: "CUSTOM_ROUTER_KEY"
+    auto_discover_models: true
+
+workers:
+  local-fast:
+    type: "api"
+    base_url: "http://localhost:11434/v1"
+    model: "qwen2.5-coder:14b"
+  my-api:
+    type: "api"
+    router: "custom-router"
+    model: "deepseek/deepseek-chat"
+  claude-sub:
+    type: "cli-bridge"
+    command: "claude"
+    args: ["-p", "{prompt}", "--output-format", "json"]
+
+swarm:
+  orchestrator: "claude-sub"
+  isolation: "git-worktree"
+  workers: ["my-api", "local-fast"]
+
+routing:
+  default_chain:
+    - "claude-sub"
+    - "my-api"
+    - "local-fast"
+  failover:
+    include_git_diff: true
+    max_retries: 1
+
+mcp_gateway:
+  backend: "native"
+  mount_dir: "~/.sweat/mnt/mcp"
+  enable_image_tool: true
+
+image_workers:
+  default: "gemini-imagen"
+  gemini-imagen:
+    type: "api"
+    provider: "gemini"
+    model: "imagen-3.0-generate-002"
+    api_key_env: "GEMINI_API_KEY"
+    output_dir: "./assets/images"
+"""
+    let parsed_spec = sweat.core.parse_manifest(spec_yaml)?
+    assert parsed_spec.routers.len() == 1u64
+    assert parsed_spec.routers[0].id == "custom-router"
+    assert parsed_spec.workers.len() == 3u64
+    assert parsed_spec.workers[2].worker_type == "cli-bridge"
+    assert parsed_spec.workers[2].args.len() == 4u64
+    assert parsed_spec.swarm is .Some(_)
+    assert parsed_spec.routing is .Some(_)
+    assert parsed_spec.mcp_gateway is .Some(_)
+    assert parsed_spec.image_workers_default == "gemini-imagen"
+    assert parsed_spec.image_workers.len() == 1u64
+    assert parsed_spec.image_workers[0].provider == "gemini"
+}
+
+test "fetcher protocol probe_router and chat_completion response decoding" {
+    let probe_json = """
+{"protocol":1,"ok":true,"op":"probe_router","data":{"base_url":"https://api.example.com","endpoint_used":"https://api.example.com/v1/models","provider_format":"openai","model_count":2,"models":["deepseek/deepseek-chat","qwen2.5-coder:14b"]},"error":null}
+"""
+    let probed = sweat.core.decode_probe_router_response(probe_json)?
+    assert probed.provider_format == "openai"
+    assert probed.model_count == 2u64
+    assert probed.models.len() == 2u64
+    assert probed.models[0] == "deepseek/deepseek-chat"
+
+    let chat_json = """
+{"protocol":1,"ok":true,"op":"chat_completion","data":{"model":"deepseek/deepseek-chat","content":"Done!","finish_reason":"stop","prompt_tokens":42,"completion_tokens":18,"total_tokens":60},"error":null}
+"""
+    let chat = sweat.core.decode_chat_completion_response(chat_json)?
+    assert chat.model == "deepseek/deepseek-chat"
+    assert chat.content == "Done!"
+    assert chat.total_tokens == 60u64
+
+    let rate_err_json = """
+{"protocol":1,"ok":false,"op":"chat_completion","data":null,"error":{"code":"RATE_LIMITED","message":"HTTP 429 Too Many Requests","http_status":429,"retryable":true}}
+"""
+    let rate_res = try sweat.core.decode_chat_completion_response(rate_err_json)
+    assert rate_res is .Err(sweat.core.CoreError.FetcherError { code: "RATE_LIMITED", http_status: 429u64, retryable: true, .. })
+
+    let pay_err_json = """
+{"protocol":1,"ok":false,"op":"chat_completion","data":null,"error":{"code":"PAYMENT_REQUIRED","message":"HTTP 402","http_status":402,"retryable":true}}
+"""
+    let pay_res = try sweat.core.decode_chat_completion_response(pay_err_json)
+    assert pay_res is .Err(sweat.core.CoreError.FetcherError { code: "PAYMENT_REQUIRED", http_status: 402u64, retryable: true, .. })
+
+    let over_err_json = """
+{"protocol":1,"ok":false,"op":"chat_completion","data":null,"error":{"code":"OVERLOADED","message":"HTTP 529","http_status":529,"retryable":true}}
+"""
+    let over_res = try sweat.core.decode_chat_completion_response(over_err_json)
+    assert over_res is .Err(sweat.core.CoreError.FetcherError { code: "OVERLOADED", http_status: 529u64, retryable: true, .. })
+}
+
+test "sqlite router_models and harness_runs persistence" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-harness-store-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = std.path.join(tmp.path(), "index.db")
+
+        sweat.core.init_store(db_path)?
+
+        let r1_models: Vec<sweat.core.CachedRouterModel> = [
+            sweat.core.CachedRouterModel {
+                router_id: "custom-router",
+                model_id: "deepseek/deepseek-chat",
+                provider_format: "openai",
+                endpoint_used: "https://api.example.com/v1/models",
+                probed_at: "2026-12-26T00:00:00Z",
+            },
+            sweat.core.CachedRouterModel {
+                router_id: "custom-router",
+                model_id: "anthropic/claude-sonnet-4",
+                provider_format: "openai",
+                endpoint_used: "https://api.example.com/v1/models",
+                probed_at: "2026-12-26T00:00:00Z",
+            },
+        ]
+        sweat.core.replace_router_models(db_path, "custom-router", r1_models)?
+
+        let ollama_models: Vec<sweat.core.CachedRouterModel> = [
+            sweat.core.CachedRouterModel {
+                router_id: "local-ollama",
+                model_id: "qwen2.5-coder:14b",
+                provider_format: "ollama",
+                endpoint_used: "http://localhost:11434/api/tags",
+                probed_at: "2026-12-26T00:01:00Z",
+            },
+        ]
+        sweat.core.replace_router_models(db_path, "local-ollama", ollama_models)?
+
+        let all_models = sweat.core.list_router_models(db_path, "")?
+        assert all_models.len() == 3u64
+        let custom_only = sweat.core.list_router_models(db_path, "custom-router")?
+        assert custom_only.len() == 2u64
+        assert custom_only[0].model_id == "anthropic/claude-sonnet-4"
+
+        // Re-probing atomically replaces stale models for that router only
+        sweat.core.replace_router_models(
+            db_path,
+            "custom-router",
+            [
+                sweat.core.CachedRouterModel {
+                    router_id: "custom-router",
+                    model_id: "deepseek/deepseek-reasoner",
+                    provider_format: "openai",
+                    endpoint_used: "https://api.example.com/v1/models",
+                    probed_at: "2026-12-26T00:05:00Z",
+                },
+            ],
+        )?
+        assert sweat.core.list_router_models(db_path, "custom-router")?.len() == 1u64
+        assert sweat.core.list_router_models(db_path, "local-ollama")?.len() == 1u64
+
+        // Harness runs persistence
+        sweat.core.record_harness_run(
+            db_path,
+            sweat.core.HarnessRunRecord {
+                id: "run-1",
+                prompt: "Implement feature A",
+                status: "completed",
+                winner_worker: "codex-sub",
+                attempts_json: "[]",
+                git_diff: "diff --git a/a.txt b/a.txt",
+                output: "Feature A done",
+                created_at: "2026-12-26T00:00:00Z",
+            },
+        )?
+        sweat.core.record_harness_run(
+            db_path,
+            sweat.core.HarnessRunRecord {
+                id: "run-2",
+                prompt: "Implement feature B",
+                status: "failed",
+                winner_worker: "",
+                attempts_json: "[]",
+                git_diff: "",
+                output: "",
+                created_at: "2026-12-26T00:05:00Z",
+            },
+        )?
+
+        let recent = sweat.core.list_harness_runs(db_path, 10)?
+        assert recent.len() == 2u64
+        assert recent[0].id == "run-2"
+        assert recent[1].id == "run-1"
+
+        let .Some(found) = sweat.core.get_harness_run(db_path, "run-1")? else { assert false }
+        assert found.winner_worker == "codex-sub"
+        assert found.git_diff.contains("a.txt")
+    }
+}
+
+test "harness builtin templates and instruction forge profile generation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-harness-forge-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let home = std.path.join(root, "home")
+        let manifest_path = std.path.join(root, "sweat.yaml")
+        let db_path = sweat.core.ensure_home_layout(home)?
+
+        // Verify 5 built-in open-source templates
+        let initial = list_profiles(home)?
+        assert initial.builtin_count == 5u64
+        assert initial.user_count == 0u64
+        assert initial.total == 5u64
+        assert load_profile(home, "backend") is .Some(_)
+        assert load_profile(home, "frontend") is .Some(_)
+        assert load_profile(home, "devops") is .Some(_)
+        assert load_profile(home, "security") is .Some(_)
+        assert load_profile(home, "blood-sqlite") is .Some(_)
+
+        // Seed local SQLite registry so forge enriches recommendations
+        sweat.core.replace_registry_entries(
+            db_path,
+            [
+                sweat.core.RegistryEntry {
+                    id: "sql-audit-skill",
+                    kind: "skill",
+                    name: "SQLite Audit Skill",
+                    description: "Strict SQLite schema and security auditing",
+                    source: "github:acme/sql-audit",
+                    tags: ["security", "sqlite"],
+                },
+                sweat.core.RegistryEntry {
+                    id: "sec-scanner-mcp",
+                    kind: "mcp",
+                    name: "Security Scanner MCP",
+                    description: "Static security scanner MCP",
+                    source: "npm:@acme/sec-scanner",
+                    tags: ["security"],
+                },
+            ],
+            "2026-12-26T00:00:00Z",
+        )?
+
+        let opts = sweat.core.GlobalOpts {
+            manifest_path: manifest_path.clone(),
+            home_dir: home.clone(),
+            fetcher_path: "",
+        }
+        let forged = forge_profile(
+            opts,
+            ForgeParams {
+                name: "my-sec-reviewer",
+                area: "security",
+                description: "Strict differential security reviewer for Blood & Rust",
+            },
+        )?
+
+        assert forged.name == "my-sec-reviewer"
+        assert forged.area == "security"
+        assert std.sys.Fs.exists(forged.path)?
+        assert forged.path == std.path.join(std.path.join(home, "profiles"), "my-sec-reviewer.md")
+
+        let content = std.sys.Fs.read_text(forged.path)?
+        assert content.contains("## System Prompt")
+        assert content.contains("## Tool & Editing Rules")
+        assert content.contains("## Recommended Skills & MCPs")
+        assert content.contains("sql-audit-skill")
+        assert content.contains("sec-scanner-mcp")
+        assert content.contains("Strict differential security reviewer")
+
+        let after = list_profiles(home)?
+        assert after.builtin_count == 5u64
+        assert after.user_count == 1u64
+        assert after.total == 6u64
+
+        let .Some(loaded) = load_profile(home, "my-sec-reviewer") else { assert false }
+        assert loaded.source == "user"
+        assert loaded.area == "security"
+
+        // CLI wiring checks for profiles & forge with --json
+        assert sweat.core.run_cli(["--home", home.clone(), "--manifest", manifest_path.clone(), "--json", "harness", "profiles"]) == 0u8
+        assert sweat.core.run_cli([
+            "--home",
+            home.clone(),
+            "--manifest",
+            manifest_path.clone(),
+            "--json",
+            "harness",
+            "forge",
+            "blood-architect",
+            "--area",
+            "blood-sqlite",
+            "--description",
+            "Blood systems architect",
+        ]) == 0u8
+        assert std.sys.Fs.exists(std.path.join(std.path.join(home, "profiles"), "blood-architect.md"))?
+    }
+}
+
+test "harness cli parsing for probe run profiles forge runs and shortcut" {
+    let p_help = sweat.core.parse_cli(["harness"])?
+    assert p_help.cmd == .HarnessHelp
+
+    let p_probe = sweat.core.parse_cli(["harness", "probe", "custom-router", "--url", "http://localhost:11434/v1", "--api-key-env", "MY_KEY"])?
+    assert p_probe.cmd == .HarnessProbe {
+        router_id: "custom-router",
+        url: "http://localhost:11434/v1",
+        api_key_env: "MY_KEY",
+    }
+
+    let p_run = sweat.core.parse_cli(["harness", "run", "fix", "tests", "--worker", "claude-sub", "--profile", "blood-sqlite"])?
+    assert p_run.cmd == .HarnessRun {
+        prompt: "fix tests",
+        worker_id: "claude-sub",
+        profile: "blood-sqlite",
+    }
+
+    let p_shortcut = sweat.core.parse_cli(["--json", "--yes", "--no-tty", "run", "build feature", "--profile", "backend"])?
+    assert p_shortcut.cmd == .HarnessRun {
+        prompt: "build feature",
+        worker_id: "",
+        profile: "backend",
+    }
+    assert p_shortcut.opts.json
+    assert p_shortcut.opts.yes
+    assert p_shortcut.opts.no_tty
+
+    let p_profiles = sweat.core.parse_cli(["harness", "profiles"])?
+    assert p_profiles.cmd == .HarnessProfiles
+
+    let p_forge = sweat.core.parse_cli(["harness", "forge", "rust-pro", "--area", "backend", "--description", "Rust expert"])?
+    assert p_forge.cmd == .HarnessForge {
+        name: "rust-pro",
+        area: "backend",
+        description: "Rust expert",
+    }
+
+    let p_runs = sweat.core.parse_cli(["harness", "runs", "--limit", "5"])?
+    assert p_runs.cmd == .HarnessRuns { run_id: "", limit: 5 }
+
+    let p_runs_id = sweat.core.parse_cli(["harness", "runs", "run-123"])?
+    assert p_runs_id.cmd == .HarnessRuns { run_id: "run-123", limit: 20 }
+
+    assert (try sweat.core.parse_cli(["harness", "unknown"])).is_err()
+    assert (try sweat.core.parse_cli(["run"])).is_err()
+    assert (try sweat.core.parse_cli(["harness", "runs", "--limit", "0"])).is_err()
+    assert (try sweat.core.parse_cli(["list", "--worker", "w1"])).is_err()
+}
+
+test "harness auto-failover e2e with mock cli-bridge workers git diff and sqlite timeline" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-harness-failover-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let home = std.path.join(root, "home")
+        let proj = std.path.join(root, "proj")
+        std.sys.Fs.make_dir_all(proj)?
+
+        // Initialize a real git repo in proj and create an uncommitted diff for handoff capture
+        run_cmd_ok("git", ["init"], proj)?
+        run_cmd_ok("git", ["config", "user.email", "test@sweat.local"], proj)?
+        run_cmd_ok("git", ["config", "user.name", "Sweat Test"], proj)?
+        let tracked = std.path.join(proj, "app.txt")
+        std.sys.write_text(tracked, "version=1\nstatus=initial\n")?
+        run_cmd_ok("git", ["add", "app.txt"], proj)?
+        run_cmd_ok("git", ["commit", "-m", "init"], proj)?
+        std.sys.write_text(tracked, "version=1\nstatus=modified-for-handoff\n")?
+
+        // Worker 1: emits partial progress to stdout, simulated HTTP 429 rate-limit to stderr, exits 1
+        let w1_script = std.path.join(root, "worker1.sh")
+        std.sys.write_text(
+            w1_script,
+            "#!/bin/sh\necho 'PARTIAL_PROGRESS: scaffolded step 1 of 2'\necho 'Error: HTTP 429 Too Many Requests - rate limit reached' >&2\nexit 1\n",
+        )?
+
+        // Worker 2: records received handoff prompt to file and succeeds
+        let handoff_capture = std.path.join(root, "received_handoff.txt")
+        let w2_script = std.path.join(root, "worker2.sh")
+        std.sys.write_text(
+            w2_script,
+            "#!/bin/sh\nprintf '%s' \"$1\" > '$handoff_capture'\necho 'HANDOFF_SUCCESS: completed step 2 cleanly'\nexit 0\n",
+        )?
+
+        let manifest_path = std.path.join(proj, "sweat.yaml")
+        let m = sweat.types.Manifest {
+            version: 1,
+            registry_url: sweat.core.DEFAULT_REGISTRY_URL,
+            instructions: [],
+            skills: [],
+            plugins: [],
+            mcp_servers: [],
+            workers: [
+                sweat.types.WorkerConfig {
+                    id: "primary-cli",
+                    worker_type: "cli-bridge",
+                    command: "sh",
+                    args: [w1_script.clone(), "{prompt}"],
+                },
+                sweat.types.WorkerConfig {
+                    id: "fallback-cli",
+                    worker_type: "cli-bridge",
+                    command: "sh",
+                    args: [w2_script.clone(), "{prompt}"],
+                },
+            ],
+            routing: .Some(sweat.types.RoutingConfig {
+                default_chain: ["primary-cli", "fallback-cli"],
+                include_git_diff: true,
+                max_retries: 1u64,
+            }),
+        }
+        sweat.core.write_manifest_file(manifest_path, m)?
+
+        let opts = sweat.core.GlobalOpts {
+            manifest_path: manifest_path.clone(),
+            home_dir: home.clone(),
+            fetcher_path: "",
+        }
+        let res = run_harness(
+            opts,
+            HarnessRunOpts {
+                prompt: "Finish implementing task X",
+                worker_id: "",
+                profile: "blood-sqlite",
+            },
+        )?
+
+        assert res.status == "completed"
+        assert res.winner_worker == "fallback-cli"
+        assert res.profile == "blood-sqlite"
+        assert res.attempts.len() == 2u64
+        assert res.attempts[0].worker_id == "primary-cli"
+        assert res.attempts[0].status == "rate_limited"
+        assert res.attempts[0].http_status == 429u64
+        assert res.attempts[0].failover_triggered
+        assert res.attempts[0].partial_output.contains("PARTIAL_PROGRESS")
+        assert res.attempts[1].worker_id == "fallback-cli"
+        assert res.attempts[1].status == "completed"
+        assert !res.attempts[1].failover_triggered
+        assert res.timeline == "primary-cli [rate_limited] -> fallback-cli [completed]"
+        assert res.output.contains("HANDOFF_SUCCESS")
+        assert res.git_diff.contains("modified-for-handoff")
+
+        // Verify Worker 2 actually received the handoff context + partial output + real git diff + profile
+        let received = std.sys.Fs.read_text(handoff_capture)?
+        assert received.contains("[SWEAT HARNESS HANDOFF]")
+        assert received.contains("Finish implementing task X")
+        assert received.contains("PARTIAL_PROGRESS: scaffolded step 1 of 2")
+        assert received.contains("modified-for-handoff")
+        assert received.contains("[HARNESS PROFILE INSTRUCTIONS]")
+
+        // Verify SQLite harness_runs persistence and list_recent_runs decoding
+        let db_path = std.path.join(home, "index.db")
+        let .Some(stored) = sweat.core.get_harness_run(db_path, res.run_id)? else { assert false }
+        assert stored.status == "completed"
+        assert stored.winner_worker == "fallback-cli"
+        assert stored.attempts_json.contains("primary-cli")
+        assert stored.attempts_json.contains("fallback-cli")
+        assert stored.git_diff.contains("modified-for-handoff")
+
+        let runs_out = list_recent_runs(opts, 10)?
+        assert runs_out.count == 1u64
+        assert runs_out.runs[0].winner_worker == "fallback-cli"
+        assert runs_out.runs[0].attempts.len() == 2u64
+        assert runs_out.runs[0].timeline == "primary-cli [rate_limited] -> fallback-cli [completed]"
+        assert runs_out.runs[0].has_git_diff
+
+        // Verify CLI shortcut `sweat run` & `sweat harness runs --json`
+        assert sweat.core.run_cli([
+            "--home",
+            home.clone(),
+            "--manifest",
+            manifest_path.clone(),
+            "--json",
+            "run",
+            "CLI shortcut task",
+        ]) == 0u8
+        assert sweat.core.run_cli([
+            "--home",
+            home.clone(),
+            "--manifest",
+            manifest_path.clone(),
+            "--json",
+            "harness",
+            "runs",
+            "--limit",
+            "5",
+        ]) == 0u8
+        assert sweat.core.run_cli([
+            "--home",
+            home.clone(),
+            "--manifest",
+            manifest_path.clone(),
+            "--json",
+            "harness",
+            "runs",
+            res.run_id.clone(),
+        ]) == 0u8
+
+        // If targeted explicitly at only the rate-limited worker, CLI returns standardized exit code 2
+        assert sweat.core.run_cli([
+            "--home",
+            home.clone(),
+            "--manifest",
+            manifest_path.clone(),
+            "--json",
+            "harness",
+            "run",
+            "Should hit rate limit",
+            "--worker",
+            "primary-cli",
+        ]) == 2u8
+    }
+}
+
+test "harness probe and api worker failover e2e with mock fetcher" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-harness-api-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let home = std.path.join(root, "home")
+        let proj = std.path.join(root, "proj")
+        std.sys.Fs.make_dir_all(proj)?
+
+        let mock_fetcher = std.path.join(root, "mock-fetcher.py")
+        let fetcher_code = """
+#!/usr/bin/env python3
+import json, sys
+
+raw = sys.stdin.read().strip()
+req = json.loads(raw)
+op = req.get("op")
+if op == "probe_router":
+    resp = {
+        "protocol": 1,
+        "ok": True,
+        "op": "probe_router",
+        "data": {
+            "base_url": req["base_url"],
+            "endpoint_used": req["base_url"].rstrip("/") + "/v1/models",
+            "provider_format": "openai",
+            "model_count": 2,
+            "models": ["deepseek/deepseek-chat", "qwen2.5-coder:14b"],
+        },
+        "error": None,
+    }
+    print(json.dumps(resp))
+elif op == "chat_completion":
+    if req.get("model") == "rate-limited-model":
+        resp = {
+            "protocol": 1,
+            "ok": False,
+            "op": "chat_completion",
+            "data": None,
+            "error": {
+                "code": "RATE_LIMITED",
+                "message": "HTTP 429 simulated router limit",
+                "http_status": 429,
+                "retryable": True,
+            },
+        }
+        print(json.dumps(resp))
+    else:
+        resp = {
+            "protocol": 1,
+            "ok": True,
+            "op": "chat_completion",
+            "data": {
+                "model": req["model"],
+                "content": "API_FALLBACK_OK: " + req["prompt"][:60],
+                "finish_reason": "stop",
+                "prompt_tokens": 15,
+                "completion_tokens": 12,
+                "total_tokens": 27,
+            },
+            "error": None,
+        }
+        print(json.dumps(resp))
+"""
+        std.sys.write_text(mock_fetcher, fetcher_code)?
+        run_cmd_ok("chmod", ["+x", mock_fetcher.clone()], root)?
+
+        let manifest_path = std.path.join(proj, "sweat.yaml")
+        let m = sweat.types.Manifest {
+            version: 1,
+            registry_url: sweat.core.DEFAULT_REGISTRY_URL,
+            instructions: [],
+            skills: [],
+            plugins: [],
+            mcp_servers: [],
+            routers: [
+                sweat.types.RouterConfig {
+                    id: "custom-router",
+                    base_url: "https://router.test",
+                    api_key_env: "CUSTOM_ROUTER_KEY",
+                    auto_discover_models: true,
+                },
+            ],
+            workers: [
+                sweat.types.WorkerConfig {
+                    id: "cloud-api",
+                    worker_type: "api",
+                    router: "custom-router",
+                    model: "rate-limited-model",
+                },
+                sweat.types.WorkerConfig {
+                    id: "ollama-local",
+                    worker_type: "api",
+                    base_url: "http://localhost:11434/v1",
+                    model: "qwen2.5-coder:14b",
+                },
+            ],
+            routing: .Some(sweat.types.RoutingConfig {
+                default_chain: ["cloud-api", "ollama-local"],
+                include_git_diff: false,
+                max_retries: 1u64,
+            }),
+        }
+        sweat.core.write_manifest_file(manifest_path, m)?
+
+        let opts = sweat.core.GlobalOpts {
+            manifest_path: manifest_path.clone(),
+            home_dir: home.clone(),
+            fetcher_path: mock_fetcher.clone(),
+        }
+
+        // 1. Smart Probing caches models into SQLite router_models
+        let probe_out = run_probe(opts, ProbeOpts { router_id: "custom-router" })?
+        assert probe_out.probed_count == 1u64
+        assert probe_out.results[0].model_count == 2u64
+        assert probe_out.results[0].provider_format == "openai"
+
+        let db_path = std.path.join(home, "index.db")
+        let cached = sweat.core.list_router_models(db_path, "custom-router")?
+        assert cached.len() == 2u64
+
+        // 2. API worker 1 hits 429 -> automatically hands off to API worker 2
+        let run_res = run_harness(opts, HarnessRunOpts { prompt: "Explain zero-cost probing" })?
+        assert run_res.status == "completed"
+        assert run_res.winner_worker == "ollama-local"
+        assert run_res.attempts.len() == 2u64
+        assert run_res.attempts[0].status == "rate_limited"
+        assert run_res.attempts[0].http_status == 429u64
+        assert run_res.attempts[1].status == "completed"
+        assert run_res.attempts[1].total_tokens == 27u64
+        assert run_res.output.contains("API_FALLBACK_OK")
+        assert run_res.output.contains("[SWEAT HARNESS HANDOFF]")
+
+        // 3. CLI `sweat harness probe --json`
+        assert sweat.core.run_cli([
+            "--home",
+            home.clone(),
+            "--manifest",
+            manifest_path.clone(),
+            "--fetcher",
+            mock_fetcher.clone(),
+            "--json",
+            "harness",
+            "probe",
+            "--url",
+            "http://localhost:11434",
+        ]) == 0u8
+        assert sweat.core.list_router_models(db_path, "ad-hoc")?.len() == 2u64
+    }
+}

@@ -48,6 +48,7 @@ Sweat Hub uses a lean hybrid architecture pairing **[Blood](https://github.com/a
 |  - sweat.yaml manifest engine    (src/core/manifest.blood)        |
 |  - Local SQLite index (bsqlite)  (~/.sweat/index.db)              |
 |  - Native MCP Gateway & client   (src/mcp/gateway.blood)          |
+|  - Sweat Harness Core engine     (src/harness/{engine,profiles})  |
 |  - Agent sync adapters (12)      (src/adapters/{opencode,codex,   |
 |                                   claude,providers}.blood)        |
 |  - Local HTTP server & Web UI    (src/ui/, ui/)                   |
@@ -60,7 +61,8 @@ Sweat Hub uses a lean hybrid architecture pairing **[Blood](https://github.com/a
 |  - Single-shot HTTPS/TLS helper  (fetcher/)                       |
 |  - ETag conditional registry fetch                                |
 |  - Raw file & single-request tarball extraction                   |
-|  - Optional GITHUB_TOKEN read directly from environment           |
+|  - Zero-token router probing (`probe_router`) & `chat_completion` |
+|  - Optional GITHUB_TOKEN & `api_key_env` read from environment    |
 +-------------------------------------------------------------------+
 ```
 
@@ -261,8 +263,30 @@ sweat serve --http --port 3334 --host 127.0.0.1
 sweat serve --global
 ```
 
-### `sweat harness <command>`
-Entry point reserved for the Sweat Harness meta-orchestrator commands (`run`, `swarm`, `probe`, `proxy`, `telemetry`) planned for v0.4. Running without arguments prints harness help.
+### `sweat harness` & `sweat run` (v0.4 Core Foundation)
+Orchestrate hybrid workers (`api` OpenAI-compatible/Ollama endpoints and headless `cli-bridge` subscriptions) with zero-token Smart Probing, Auto-Failover with `git diff` handoff, and the Instruction Forge:
+
+- **`sweat harness probe [router_id] [--url <url>] [--api-key-env <ENV>]`** — Discovers models across `/v1/models`, `/models`, `/api/v1/models`, and Ollama `/api/tags` via `sweat-fetcher` at **zero token cost**, caching results into SQLite `router_models`.
+- **`sweat harness run <prompt> [--worker <id>] [--profile <name>]`** (shortcut: **`sweat run <prompt>`**) — Resolves the worker chain (`--worker` > `routing.default_chain` > configured `workers`), runs `cli-bridge` commands (substituting `{prompt}`) or `api` workers (`chat_completion`), and triggers **Auto-Failover with Handoff** on rate-limit (`429`), payment (`402`), overload (`529`/`503`), or non-zero exit — capturing `git diff` (when `include_git_diff: true`) and partial output before handing off to the next worker and persisting the full timeline in SQLite `harness_runs`.
+- **`sweat harness profiles`** — Lists the 5 built-in open-source templates (`backend`, `frontend`, `devops`, `security`, `blood-sqlite`, inspired by OpenCode MIT best practices) plus any forged profiles under `~/.sweat/profiles/`.
+- **`sweat harness forge <name> [--area <area>] [--description <desc>]`** — Renders a structured Markdown profile (system prompt, editing rules, local-registry-enriched skill & MCP recommendations, handoff protocol) to `~/.sweat/profiles/<name>.md`.
+- **`sweat harness runs [--limit N]`** — Displays recent Harness runs and failover timelines (e.g. `claude-sub [rate_limited] -> codex-sub [completed]`) from SQLite.
+
+```bash
+# Probe all routers configured in sweat.yaml (or an ad-hoc Ollama/OpenAI endpoint)
+sweat harness probe
+sweat harness probe custom-router --json
+sweat harness probe --url http://localhost:11434
+
+# Execute a task with Auto-Failover across routing.default_chain
+sweat run "Refactor the SQLite query helper and run tests" --profile blood-sqlite
+sweat harness run "Audit auth boundaries" --worker claude-sub --json
+
+# Inspect templates, forge a custom profile, and review recent failover timelines
+sweat harness profiles
+sweat harness forge rust-reviewer --area security --description "Strict Rust differential reviewer"
+sweat harness runs --limit 10 --json
+```
 
 ### `sweat ui [--port 3333]`
 Launch the built-in local dark-mode web dashboard directly from the native Blood HTTP server (`http://localhost:3333`) — zero cloud backend, zero Node.js runtime, and zero frontend build step.
@@ -323,6 +347,70 @@ See the complete, ready-to-use examples in [`examples/`](examples/):
 - [`examples/sweat.yaml`](examples/sweat.yaml) — Full project manifest with `version: 1`, `registry`, `instructions`, `skills` (including the official Blood skill `github:anomalyco/blood@dev/skills/blood`), `plugins`, `mcp_servers`, and `enabled: true/false` toggles.
 - [`examples/registry.json`](examples/registry.json) — Sample `schema_version: 1` community registry compatible with `sweat update` and `sweat search`.
 
+### Unified `sweat.yaml` (Hub + Sweat Harness v0.4)
+
+All Phase 5 sections (`routers`, `workers`, `swarm`, `routing`, `mcp_gateway`, `image_workers`) are optional and 100% backwards-compatible with existing Hub-only manifests:
+
+```yaml
+version: 1
+
+registry:
+  url: https://raw.githubusercontent.com/shorastes/sweat-registry/main/registry.json
+
+routers:
+  custom-router:
+    base_url: "https://api.router-alternativo.com"
+    api_key_env: "CUSTOM_ROUTER_KEY"
+    auto_discover_models: true
+
+workers:
+  claude-sub:
+    type: "cli-bridge"
+    command: "claude"
+    args: ["-p", "{prompt}", "--output-format", "json"]
+  codex-sub:
+    type: "cli-bridge"
+    command: "codex"
+    args: ["exec", "{prompt}"]
+  my-api:
+    type: "api"
+    router: "custom-router"
+    model: "deepseek/deepseek-chat"
+  local-fast:
+    type: "api"
+    base_url: "http://localhost:11434/v1"
+    model: "qwen2.5-coder:14b"
+
+swarm:
+  orchestrator: "claude-sub"
+  isolation: "git-worktree"
+  workers: ["codex-sub", "my-api", "local-fast"]
+
+routing:
+  default_chain:
+    - "claude-sub"
+    - "codex-sub"
+    - "my-api"
+    - "local-fast"
+  failover:
+    include_git_diff: true
+    max_retries: 1
+
+mcp_gateway:
+  backend: "native"
+  mount_dir: "~/.sweat/mnt/mcp"
+  enable_image_tool: false
+
+image_workers:
+  default: "gemini-imagen"
+  gemini-imagen:
+    type: "api"
+    provider: "gemini"
+    model: "imagen-3.0-generate-002"
+    api_key_env: "GEMINI_API_KEY"
+    output_dir: "./assets/images"
+```
+
 ---
 
 ## Project Layout
@@ -350,6 +438,10 @@ Sweat/
     ├── mcp/                  # Native MCP Gateway (`sweat serve`, `sweat mcp ...`)
     │   ├── gateway.blood     # Stdio/HTTP MCP client, SQLite cache integration & gateway server
     │   └── gateway_tests.blood
+    ├── harness/              # Sweat Harness Core (`sweat harness ...`, `sweat run`)
+    │   ├── engine.blood      # Smart Probing, hybrid workers, Auto-Failover & run history
+    │   ├── profiles.blood    # 5 open-source templates & Instruction Forge (`~/.sweat/profiles/`)
+    │   └── harness_tests.blood
     ├── ui/                   # Native Blood HTTP server & REST API (`sweat ui`)
     │   ├── server.blood      # HTTP router, static assets & /api/* handlers
     │   └── server_tests.blood
@@ -363,8 +455,9 @@ Sweat/
 ```
 
 Local state lives under `~/.sweat/`:
-- `~/.sweat/index.db` — SQLite cache of registry entries, installed packages, ETag metadata, sync history, and MCP tool schemas (`mcp_tools_cache`)
+- `~/.sweat/index.db` — SQLite cache of registry entries, installed packages, ETag metadata, sync history, MCP tool schemas (`mcp_tools_cache`), probed router models (`router_models`), and Harness failover runs (`harness_runs`)
 - `~/.sweat/packages/` — Downloaded package snapshots organized by slug and ref
+- `~/.sweat/profiles/` — Instruction Forge Markdown profiles created by `sweat harness forge`
 - `~/.sweat/cache/` — Downloaded registry cache files
 
 ---
@@ -373,7 +466,7 @@ Local state lives under `~/.sweat/`:
 
 - **v0.1 (Implemented)** — Core CLI (`init`, `update`, `search`, `add`, `list`, `detect`, `import`, `sync`, `sync --global`), native SQLite index, zero-rate-limit Rust fetcher, adapters for all 12 AI coding agents, and the **Local Web UI (`sweat ui`)** with Detected Agents view, 1-click Import, and Sync Global.
 - **v0.3 — Native Pluggable MCP Gateway (Implemented)** — `sweat serve` (stdio + `--http` `POST /mcp` & `GET /health`), `sweat mcp search|inspect|call`, SQLite tool schema cache (`mcp_tools_cache`), real stdio/HTTP+SSE upstream JSON-RPC 2.0 client, token-saving meta-tools (`sweat_mcp_search`, `sweat_mcp_inspect`, `sweat_mcp_call`), and `<server>__<tool>` routing (with optional Linux FUSE `--backend mcpfs` planned).
-- **v0.4 — Sweat Harness (Planned)** — Multi-provider routers, smart probing, hybrid workers, swarm orchestration, and auto-failover (see [`LIMITATIONS.md`](LIMITATIONS.md)).
+- **v0.4 — Sweat Harness Core Foundation (Implemented)** — Unified `sweat.yaml` schema (`routers`, `workers`, `swarm`, `routing`, `mcp_gateway`, `image_workers`), zero-token Smart Probing (`sweat harness probe` -> `router_models`), hybrid `cli-bridge` + `api` execution with Auto-Failover & `git diff` handoff (`sweat harness run` / `sweat run` -> `harness_runs`), 5 built-in open-source templates, Instruction Forge (`sweat harness profiles` / `forge`), and run timeline history (`sweat harness runs`). Remaining v0.4 expansions (local `/v1` proxy, `git worktree` parallel swarm, `sweat-mcp-image`, desktop telemetry) are tracked in [`LIMITATIONS.md`](LIMITATIONS.md).
 
 ---
 

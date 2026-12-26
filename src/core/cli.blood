@@ -49,7 +49,27 @@ pub enum Command {
         backend: str
         global_scope: bool
     }
-    Harness { command: str }
+    HarnessHelp
+    HarnessProbe {
+        router_id: str
+        url: str
+        api_key_env: str
+    }
+    HarnessRun {
+        prompt: str
+        worker_id: str
+        profile: str
+    }
+    HarnessProfiles
+    HarnessForge {
+        name: str
+        area: str
+        description: str
+    }
+    HarnessRuns {
+        run_id: str
+        limit: i64
+    }
     Ui {
         port: u16
         host: str
@@ -142,15 +162,6 @@ pub struct SyncGlobalOutput {
     pub summaries: Vec<sweat.types.SyncSummary>
 }
 
-/// JSON payload for `sweat harness --json`.
-@derive(std.Json, Eq, Show)
-pub struct HarnessOutput {
-    pub command: str
-    pub status: str
-    pub phase: str
-    pub message: str
-}
-
 /// JSON payload for `sweat help --json`.
 @derive(std.Json, Eq, Show)
 pub struct HelpOutput {
@@ -173,6 +184,7 @@ Local-first, zero-server Agent Hub for 12 AI coding agents.
 USAGE:
   sweat [OPTIONS] [hub] <COMMAND> [ARGS]
   sweat harness <COMMAND> [ARGS]
+  sweat run <prompt> [--worker <id>] [--profile <name>]
 
 COMMANDS:
   init                       Create sweat.yaml, ~/.sweat/global.yaml and initialize ~/.sweat/
@@ -191,7 +203,12 @@ COMMANDS:
   mcp call <server>/<tool>   Invoke an upstream MCP tool (pass JSON object via --args '<json>')
   serve [SERVE_OPTIONS]      Start the local multiplexed MCP gateway (stdio default, or --http :3334)
   ui [UI_OPTIONS]            Launch the local Sweat Hub dark-mode Web UI (default :3333)
-  harness <command>          Sweat Harness entry point (v0.4 commands)
+  run <prompt>               Shortcut for 'sweat harness run <prompt>'
+  harness probe [router_id]  Probe router models at zero token cost (cache in SQLite router_models)
+  harness run <prompt>       Run prompt across hybrid workers with Auto-Failover & git diff handoff
+  harness profiles           List built-in templates and ~/.sweat/profiles/*.md profiles
+  harness forge <name>       Generate an Instruction Forge profile in ~/.sweat/profiles/<name>.md
+  harness runs [--limit N]   List recent Harness runs and failover timelines from SQLite
   help                       Show this help message
 
 OPTIONS:
@@ -210,6 +227,13 @@ OPTIONS:
   --host <addr>              Bind address for 'sweat ui' or 'sweat serve --http' (default: 127.0.0.1)
   --ui-dir <dir>             Static UI assets directory for 'sweat ui' (default: auto)
   --no-open                  Do not attempt to auto-open a browser for 'sweat ui'
+  --url <url>                Ad-hoc router base URL for 'harness probe'
+  --api-key-env <ENV>        API key env var name for 'harness probe'
+  --worker <id>              Target a specific worker ID for 'harness run' / 'run'
+  --profile <name>           Apply a Harness profile for 'harness run' / 'run'
+  --area <area>              Target specialization area for 'harness forge'
+  --description <desc>       Custom description for 'harness forge'
+  --limit <N>                Maximum runs to list for 'harness runs' (default: 20)
   -h, --help                 Show help information
   -V, --version              Show version
 
@@ -239,6 +263,20 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
     let mcp_refresh = false
     let mcp_args = "{}"
     let saw_mcp_args = false
+    let harness_url = ""
+    let saw_harness_url = false
+    let harness_api_key_env = ""
+    let saw_harness_api_key_env = false
+    let harness_worker = ""
+    let saw_harness_worker = false
+    let harness_profile = ""
+    let saw_harness_profile = false
+    let harness_area = ""
+    let saw_harness_area = false
+    let harness_description = ""
+    let saw_harness_description = false
+    let harness_limit: i64 = 20
+    let saw_harness_limit = false
     let json_mode = false
     let yes_mode = false
     let no_tty_mode = false
@@ -384,6 +422,81 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
             i += 2
             continue
         }
+        if arg == "--url" {
+            if i + 1 >= args.len() {
+                fail .InvalidArgs { message: "--url requires a base URL" }
+            }
+            harness_url = args[i + 1].trim()
+            saw_harness_url = true
+            i += 2
+            continue
+        }
+        if arg == "--api-key-env" {
+            if i + 1 >= args.len() {
+                fail .InvalidArgs { message: "--api-key-env requires an environment variable name" }
+            }
+            harness_api_key_env = args[i + 1].trim()
+            saw_harness_api_key_env = true
+            i += 2
+            continue
+        }
+        if arg == "--worker" {
+            if i + 1 >= args.len() {
+                fail .InvalidArgs { message: "--worker requires a worker ID" }
+            }
+            harness_worker = args[i + 1].trim()
+            saw_harness_worker = true
+            i += 2
+            continue
+        }
+        if arg == "--profile" {
+            if i + 1 >= args.len() {
+                fail .InvalidArgs { message: "--profile requires a profile name" }
+            }
+            harness_profile = args[i + 1].trim()
+            saw_harness_profile = true
+            i += 2
+            continue
+        }
+        if arg == "--area" {
+            if i + 1 >= args.len() {
+                fail .InvalidArgs { message: "--area requires a specialization area" }
+            }
+            harness_area = args[i + 1].trim()
+            saw_harness_area = true
+            i += 2
+            continue
+        }
+        if arg == "--description" {
+            if i + 1 >= args.len() {
+                fail .InvalidArgs { message: "--description requires a description string" }
+            }
+            harness_description = args[i + 1].trim()
+            saw_harness_description = true
+            i += 2
+            continue
+        }
+        if arg == "--limit" {
+            if i + 1 >= args.len() {
+                fail .InvalidArgs { message: "--limit requires a positive integer" }
+            }
+            let raw_lim = args[i + 1].trim()
+            let parsed_lim = std.num.parse_u64(raw_lim) catch {
+                std.Malformed { .. } => {
+                    fail .InvalidArgs { message: "invalid --limit '$raw_lim' (expected positive integer)" }
+                }
+                std.Overflow { .. } => {
+                    fail .InvalidArgs { message: "invalid --limit '$raw_lim' (expected positive integer)" }
+                }
+            }
+            if parsed_lim == 0u64 || parsed_lim > 10000u64 {
+                fail .InvalidArgs { message: "invalid --limit '$raw_lim' (expected 1-10000)" }
+            }
+            harness_limit = parsed_lim.to_i64()
+            saw_harness_limit = true
+            i += 2
+            continue
+        }
         if arg.starts_with("-") {
             fail .InvalidArgs { message: "unknown option '$arg' (run 'sweat --help')" }
         }
@@ -413,6 +526,10 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
         positionals = positionals.slice(1, positionals.len())
     }
     let saw_net_flag = port_explicit || host_explicit
+    let saw_probe_flag = saw_harness_url || saw_harness_api_key_env
+    let saw_run_flag = saw_harness_worker || saw_harness_profile
+    let saw_forge_flag = saw_harness_area || saw_harness_description
+    let saw_any_harness_flag = saw_probe_flag || saw_run_flag || saw_forge_flag || saw_harness_limit
     if positionals.is_empty() {
         if saw_ui_only_flag || saw_net_flag {
             fail .InvalidArgs { message: "UI/server options (--port/--host/--ui-dir/--no-open) require 'ui' or 'serve'" }
@@ -423,6 +540,9 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
         if mcp_refresh || saw_mcp_args {
             fail .InvalidArgs { message: "MCP options (--refresh/--args) require the 'mcp' subcommand" }
         }
+        if saw_any_harness_flag {
+            fail .InvalidArgs { message: "Harness options require 'sweat harness <subcommand>' or 'sweat run'" }
+        }
         return ParsedCli { opts, cmd: .Help }
     }
 
@@ -431,8 +551,8 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
         if positionals.len() > 1 {
             fail .InvalidArgs { message: "'sweat ui' takes no positional arguments" }
         }
-        if saw_serve_only_flag || mcp_refresh || saw_mcp_args || global_flag {
-            fail .InvalidArgs { message: "'sweat ui' does not accept --http/--backend/--refresh/--args/--global" }
+        if saw_serve_only_flag || mcp_refresh || saw_mcp_args || global_flag || saw_any_harness_flag {
+            fail .InvalidArgs { message: "'sweat ui' does not accept --http/--backend/--refresh/--args/--global or harness flags" }
         }
         return ParsedCli {
             opts,
@@ -448,8 +568,8 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
         if positionals.len() > 1 {
             fail .InvalidArgs { message: "'sweat serve' takes no positional arguments" }
         }
-        if saw_ui_only_flag || mcp_refresh || saw_mcp_args {
-            fail .InvalidArgs { message: "'sweat serve' does not accept --ui-dir/--no-open/--refresh/--args" }
+        if saw_ui_only_flag || mcp_refresh || saw_mcp_args || saw_any_harness_flag {
+            fail .InvalidArgs { message: "'sweat serve' does not accept --ui-dir/--no-open/--refresh/--args or harness flags" }
         }
         let serve_port = if port_explicit { ui_port } else { sweat.mcp.DEFAULT_SERVE_PORT }
         return ParsedCli {
@@ -470,6 +590,9 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
         fail .InvalidArgs { message: "gateway options (--http/--backend) are only valid with 'sweat serve'" }
     }
     if sub == "mcp" {
+        if saw_any_harness_flag {
+            fail .InvalidArgs { message: "Harness options are not valid with 'sweat mcp'" }
+        }
         if positionals.len() < 2 {
             fail .InvalidArgs { message: "usage: sweat mcp <search|inspect|call> [args]" }
         }
@@ -535,9 +658,112 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
     if sub == "version" {
         return ParsedCli { opts, cmd: .Version }
     }
+    if sub == "run" {
+        if global_flag || saw_probe_flag || saw_forge_flag || saw_harness_limit {
+            fail .InvalidArgs { message: "'sweat run' only accepts --worker and --profile options" }
+        }
+        if positionals.len() < 2 {
+            fail .InvalidArgs { message: "usage: sweat run <prompt> [--worker <id>] [--profile <name>]" }
+        }
+        let prompt = std.text.join(positionals.slice(1, positionals.len()), " ")
+        return ParsedCli {
+            opts,
+            cmd: .HarnessRun {
+                prompt,
+                worker_id: harness_worker,
+                profile: harness_profile,
+            },
+        }
+    }
     if sub == "harness" {
-        let hcmd = if positionals.len() >= 2 { positionals[1].clone() } else { "help" }
-        return ParsedCli { opts, cmd: .Harness { command: hcmd } }
+        if global_flag {
+            fail .InvalidArgs { message: "'--global' is not valid with 'sweat harness'" }
+        }
+        if positionals.len() < 2 || positionals[1] == "help" {
+            if saw_any_harness_flag {
+                fail .InvalidArgs { message: "'sweat harness help' does not accept subcommand flags" }
+            }
+            return ParsedCli { opts, cmd: .HarnessHelp }
+        }
+        let hsub = positionals[1].clone()
+        if hsub == "probe" {
+            if saw_run_flag || saw_forge_flag || saw_harness_limit {
+                fail .InvalidArgs { message: "'sweat harness probe' only accepts --url and --api-key-env" }
+            }
+            if positionals.len() > 3 {
+                fail .InvalidArgs { message: "usage: sweat harness probe [router_id] [--url <url>] [--api-key-env <ENV>]" }
+            }
+            let router_id = if positionals.len() == 3 { positionals[2].clone() } else { "" }
+            return ParsedCli {
+                opts,
+                cmd: .HarnessProbe {
+                    router_id,
+                    url: harness_url,
+                    api_key_env: harness_api_key_env,
+                },
+            }
+        }
+        if hsub == "run" {
+            if saw_probe_flag || saw_forge_flag || saw_harness_limit {
+                fail .InvalidArgs { message: "'sweat harness run' only accepts --worker and --profile" }
+            }
+            if positionals.len() < 3 {
+                fail .InvalidArgs { message: "usage: sweat harness run <prompt> [--worker <id>] [--profile <name>]" }
+            }
+            let prompt = std.text.join(positionals.slice(2, positionals.len()), " ")
+            return ParsedCli {
+                opts,
+                cmd: .HarnessRun {
+                    prompt,
+                    worker_id: harness_worker,
+                    profile: harness_profile,
+                },
+            }
+        }
+        if hsub == "profiles" {
+            if saw_any_harness_flag {
+                fail .InvalidArgs { message: "'sweat harness profiles' does not accept subcommand flags" }
+            }
+            if positionals.len() > 2 {
+                fail .InvalidArgs { message: "'sweat harness profiles' takes no positional arguments" }
+            }
+            return ParsedCli { opts, cmd: .HarnessProfiles }
+        }
+        if hsub == "forge" {
+            if saw_probe_flag || saw_run_flag || saw_harness_limit {
+                fail .InvalidArgs { message: "'sweat harness forge' only accepts --area and --description" }
+            }
+            if positionals.len() != 3 {
+                fail .InvalidArgs { message: "usage: sweat harness forge <name> [--area <area>] [--description <desc>]" }
+            }
+            return ParsedCli {
+                opts,
+                cmd: .HarnessForge {
+                    name: positionals[2].clone(),
+                    area: harness_area,
+                    description: harness_description,
+                },
+            }
+        }
+        if hsub == "runs" {
+            if saw_probe_flag || saw_run_flag || saw_forge_flag {
+                fail .InvalidArgs { message: "'sweat harness runs' only accepts --limit <N>" }
+            }
+            if positionals.len() > 3 {
+                fail .InvalidArgs { message: "usage: sweat harness runs [run_id] [--limit <N>]" }
+            }
+            let run_id = if positionals.len() == 3 { positionals[2].clone() } else { "" }
+            return ParsedCli {
+                opts,
+                cmd: .HarnessRuns { run_id, limit: harness_limit },
+            }
+        }
+        fail .InvalidArgs {
+            message: "unknown 'harness' subcommand '$hsub' (expected: probe, run, profiles, forge, runs, help)",
+        }
+    }
+    if saw_any_harness_flag {
+        fail .InvalidArgs { message: "Harness options (--url/--api-key-env/--worker/--profile/--area/--description/--limit) require 'sweat harness' or 'sweat run'" }
     }
     if sub == "sync" {
         if global_flag {
@@ -1123,6 +1349,7 @@ priv fn cmd_list(opts: GlobalOpts) needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
     let m = read_manifest_file(opts.manifest_path)?
 
     let installed_count: u64 = 0
+    let router_models_count: u64 = 0
     let last_target = ""
     let last_at = ""
     let has_store = false
@@ -1133,6 +1360,8 @@ priv fn cmd_list(opts: GlobalOpts) needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
             has_store = true
             let installed = list_installed_packages(db_path)?
             installed_count = installed.len()
+            let probed_models = list_router_models(db_path, "")?
+            router_models_count = probed_models.len()
             let recent = list_sync_history(db_path, 1)?
             if !recent.is_empty() {
                 let last = recent[0]
@@ -1193,10 +1422,15 @@ priv fn cmd_list(opts: GlobalOpts) needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
     }
 
     if has_store {
-        if last_target.is_empty() {
-            write_stdout("\nStore: ${installed_count} cached package(s), no syncs recorded yet.\n")?
+        let models_part = if router_models_count > 0u64 {
+            ", ${router_models_count} cached router model(s)"
         } else {
-            write_stdout("\nStore: ${installed_count} cached package(s), last sync: $last_target ($last_at)\n")?
+            ""
+        }
+        if last_target.is_empty() {
+            write_stdout("\nStore: ${installed_count} cached package(s)$models_part, no syncs recorded yet.\n")?
+        } else {
+            write_stdout("\nStore: ${installed_count} cached package(s)$models_part, last sync: $last_target ($last_at)\n")?
         }
     }
 }
@@ -1426,25 +1660,118 @@ priv fn cmd_mcp_call(
     }
 }
 
-priv fn cmd_harness(opts: GlobalOpts, command: str) needs { std.sys.Stdio } fails { CoreError } {
-    if command == "help" || command == "" || command == "--help" || command == "-h" {
-        let message = "Sweat Harness commands (run, swarm, probe, proxy, telemetry) are planned for v0.4."
-        if opts.json {
-            let out = HarnessOutput {
-                command: command.clone(),
-                status: "stub",
-                phase: "v0.4",
-                message: message.clone(),
-            }
-            write_json_envelope("harness", std.json.encode(out))?
-            return
-        }
-        write_stdout("$message\n")?
-        write_stdout("Harness flags follow the agent-friendly contract: --json, --yes, --no-tty.\n")?
+priv fn cmd_harness_help(opts: GlobalOpts) needs { std.sys.Stdio } fails { CoreError } {
+    let text = sweat.harness.harness_help_text()
+    if opts.json {
+        let out = HelpOutput { text }
+        write_json_envelope("harness", std.json.encode(out))?
         return
     }
-    fail .NotFound {
-        message: "harness command '$command' is not available in this build (planned for v0.4)",
+    write_stdout(text)?
+}
+
+priv fn cmd_harness_probe(
+    opts: GlobalOpts,
+    probe_opts: sweat.harness.ProbeOpts,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { CoreError } {
+    let out = sweat.harness.run_probe(opts, probe_opts)?
+    if opts.json {
+        write_json_envelope("harness probe", std.json.encode(out))?
+        return
+    }
+    for r in out.results {
+        write_stdout("Router '${r.router_id}' [${r.provider_format}] via ${r.endpoint_used} — ${r.model_count} model(s) cached:\n")?
+        for m in r.models {
+            write_stdout("  - $m\n")?
+        }
+    }
+}
+
+priv fn cmd_harness_run(
+    opts: GlobalOpts,
+    run_opts: sweat.harness.HarnessRunOpts,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { CoreError } {
+    let res = sweat.harness.run_harness(opts, run_opts)?
+    if opts.json {
+        write_json_envelope("harness run", std.json.encode(res))?
+        return
+    }
+    write_stdout("Run ${res.run_id} [${res.status}] winner=${res.winner_worker} (${res.timeline})\n")?
+    if !res.output.is_empty() {
+        if res.output.ends_with("\n") {
+            write_stdout(res.output)?
+        } else {
+            write_stdout("${res.output}\n")?
+        }
+    }
+}
+
+priv fn cmd_harness_profiles(opts: GlobalOpts) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { CoreError } {
+    let home = resolve_home_dir(opts)?
+    let out = sweat.harness.list_profiles(home)?
+    if opts.json {
+        write_json_envelope("harness profiles", std.json.encode(out))?
+        return
+    }
+    write_stdout("Sweat Harness Profiles (${out.builtin_count} built-in, ${out.user_count} user in ${out.profiles_dir}):\n")?
+    for p in out.profiles {
+        write_stdout("  [${p.source}] ${p.name} (${p.area}) — ${p.description}\n")?
+    }
+}
+
+priv fn cmd_harness_forge(
+    opts: GlobalOpts,
+    params: sweat.harness.ForgeParams,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { CoreError } {
+    let res = sweat.harness.forge_profile(opts, params)?
+    if opts.json {
+        write_json_envelope("harness forge", std.json.encode(res))?
+        return
+    }
+    write_stdout("Forged profile '${res.name}' (area=${res.area}) -> ${res.path} (${res.bytes_written} bytes)\n")?
+    if !res.recommended_skills.is_empty() {
+        write_stdout("  recommended skills: ${std.text.join(res.recommended_skills, ", ")}\n")?
+    }
+    if !res.recommended_mcps.is_empty() {
+        write_stdout("  recommended MCPs:   ${std.text.join(res.recommended_mcps, ", ")}\n")?
+    }
+}
+
+priv fn cmd_harness_runs(opts: GlobalOpts, run_id: str, limit: i64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { CoreError } {
+    if !run_id.trim().is_empty() {
+        let view = sweat.harness.get_run_view(opts, run_id)?
+        if opts.json {
+            write_json_envelope("harness runs", std.json.encode(view))?
+            return
+        }
+        let winner = if view.winner_worker.is_empty() { "-" } else { view.winner_worker }
+        write_stdout("Run ${view.id} [${view.status}] winner=$winner (${view.created_at})\n")?
+        if !view.timeline.is_empty() {
+            write_stdout("  timeline: ${view.timeline}\n")?
+        }
+        write_stdout("  prompt:   ${view.prompt}\n")?
+        if !view.output.is_empty() {
+            write_stdout("  output:   ${view.output}\n")?
+        }
+        return
+    }
+    let out = sweat.harness.list_recent_runs(opts, limit)?
+    if opts.json {
+        write_json_envelope("harness runs", std.json.encode(out))?
+        return
+    }
+    if out.runs.is_empty() {
+        write_stdout("No Harness runs recorded yet. Run 'sweat harness run <prompt>' to execute a task.\n")?
+        return
+    }
+    write_stdout("Recent Harness runs (${out.count}):\n")?
+    for r in out.runs {
+        let winner = if r.winner_worker.is_empty() { "-" } else { r.winner_worker }
+        write_stdout("  ${r.id}  [${r.status}]  winner=$winner  ${r.created_at}\n")?
+        if !r.timeline.is_empty() {
+            write_stdout("    timeline: ${r.timeline}\n")?
+        }
+        write_stdout("    prompt:   ${r.prompt}\n")?
     }
 }
 
@@ -1495,7 +1822,39 @@ priv fn dispatch(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Proces
                 },
             )?
         },
-        .Harness { command } => cmd_harness(opts, command)?,
+        .HarnessHelp => cmd_harness_help(opts)?,
+        .HarnessProbe { router_id, url, api_key_env } => {
+            cmd_harness_probe(
+                opts,
+                sweat.harness.ProbeOpts {
+                    router_id,
+                    url,
+                    api_key_env,
+                },
+            )?
+        },
+        .HarnessRun { prompt, worker_id, profile } => {
+            cmd_harness_run(
+                opts,
+                sweat.harness.HarnessRunOpts {
+                    prompt,
+                    worker_id,
+                    profile,
+                },
+            )?
+        },
+        .HarnessProfiles => cmd_harness_profiles(opts)?,
+        .HarnessForge { name, area, description } => {
+            cmd_harness_forge(
+                opts,
+                sweat.harness.ForgeParams {
+                    name,
+                    area,
+                    description,
+                },
+            )?
+        },
+        .HarnessRuns { run_id, limit } => cmd_harness_runs(opts, run_id, limit)?,
         .Ui { port, host, ui_dir, no_open } => {
             sweat.ui.serve_ui(
                 opts,
