@@ -11,6 +11,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.1.1] - 2026-12-26
+
+Self-contained Desktop App installers across Windows, macOS, and Linux, plus real Windows/WSL2 agent auto-detection fixes.
+
+### Added
+- **100% Self-Contained Tauri v2 Desktop Installers** (`.msi` / `.exe` NSIS on Windows, `.dmg` on macOS arm64, `.AppImage` / `.deb` on Linux x86_64) now bundle the native `sweat(.exe)` CLI sidecar, `sweat-fetcher(.exe)`, and static `ui/` assets directly inside the application package (`src-tauri/tauri.conf.json` `bundle.resources`) — zero terminal, WSL, or separate fetcher installation required.
+- **Native Windows x86_64 & macOS arm64 CLI Release Archives** (`sweat-v0.1.1-windows-x86_64.zip` and `sweat-v0.1.1-macos-arm64.tar.gz`) built directly in `.github/workflows/release.yml` with Blood v0.0.23 and smoke-tested before packaging.
+
+### Fixed
+- **Desktop Sidecar Port Isolation (`src-tauri/src/lib.rs`)**: Automatically allocates a fresh ephemeral loopback port (`127.0.0.1:0`) when `SWEAT_PORT` is unset so Sweat Hub Desktop always launches its own bundled sidecar instead of attaching to a stale terminal server on port `3333`.
+- **Read-Only Install Directory Compatibility**: Desktop sidecar now runs with a writable user home working directory (`<USERPROFILE>\.sweat` on Windows, `~/.sweat` on macOS/Linux) and passes `--home`, `--manifest <home>/global.yaml`, `--fetcher`, and `--ui-dir` explicitly, preventing permission errors when installed under `C:\Program Files\Sweat Hub` or `/Applications/Sweat Hub.app`.
+- **Cold-Start Healthcheck Window**: Extended sidecar startup healthcheck timeout to 10 seconds (`100 × 100ms`) so first-run SQLite initialization never races WebView navigation.
+- **Windows & WSL2 Real Agent Auto-Detection**: Fixed agent discovery across `opencode.jsonc` / `.config/opencode`, `.codex/skills`, and `.gemini/antigravity` layouts, and eliminated GitHub Copilot false positives.
+
+---
+
 ## [0.1.0] - 2026-12-26
 
 Initial open-source release spanning **Phases 1–5** of the Sweat Hub & Sweat Harness architecture.
@@ -81,5 +97,6 @@ Initial open-source release spanning **Phases 1–5** of the Sweat Hub & Sweat H
 - Environment-variable-only secret handling (`GITHUB_TOKEN`, `api_key_env`); inline secret fields in JSON IPC are actively rejected by `sweat-fetcher`.
 - Strict path-traversal, symlink-escape, and decompression-bomb guards in tarball extraction, static asset serving, and `/api/images/view`.
 
-[Unreleased]: https://github.com/shorastes/sweat/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/shorastes/sweat/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/shorastes/sweat/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/shorastes/sweat/releases/tag/v0.1.0

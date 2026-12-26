@@ -1,7 +1,7 @@
 use std::env;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
@@ -13,7 +13,7 @@ use tauri::{AppHandle, Manager, RunEvent, Url, WindowEvent};
 
 const DEFAULT_HOST: &str = "127.0.0.1";
 const DEFAULT_PORT: u16 = 3333;
-const HEALTH_POLL_ATTEMPTS: usize = 50;
+const HEALTH_POLL_ATTEMPTS: usize = 100;
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const HEALTH_IO_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -60,6 +60,34 @@ impl Drop for SidecarState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PortResolution {
+    /// Explicit `SWEAT_PORT` set by caller: attach if already healthy, else spawn on this port.
+    Explicit(u16),
+    /// Fresh ephemeral loopback port allocated via `TcpListener::bind("127.0.0.1:0")`:
+    /// always spawn our bundled sidecar and never reuse a stale server on `:3333`.
+    Ephemeral(u16),
+}
+
+impl PortResolution {
+    fn port(self) -> u16 {
+        match self {
+            Self::Explicit(p) | Self::Ephemeral(p) => p,
+        }
+    }
+
+    fn allow_attach_existing(self) -> bool {
+        matches!(self, Self::Explicit(_))
+    }
+}
+
+struct SidecarLaunchConfig {
+    ui_dir: Option<PathBuf>,
+    fetcher: Option<PathBuf>,
+    home_dir: Option<PathBuf>,
+    manifest_path: Option<PathBuf>,
+}
+
 fn terminate_child(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
@@ -71,11 +99,26 @@ fn shutdown_sidecar(app: &AppHandle) {
     }
 }
 
-fn resolve_port() -> u16 {
-    env::var("SWEAT_PORT")
-        .ok()
-        .and_then(|raw| parse_port(&raw))
-        .unwrap_or(DEFAULT_PORT)
+fn allocate_ephemeral_port() -> Option<u16> {
+    let listener = TcpListener::bind((DEFAULT_HOST, 0)).ok()?;
+    let port = listener.local_addr().ok()?.port();
+    if port == 0 {
+        None
+    } else {
+        Some(port)
+    }
+}
+
+fn resolve_port_from_env(sweat_port_env: Option<&str>) -> PortResolution {
+    if let Some(port) = sweat_port_env.and_then(parse_port) {
+        return PortResolution::Explicit(port);
+    }
+    PortResolution::Ephemeral(allocate_ephemeral_port().unwrap_or(DEFAULT_PORT))
+}
+
+fn resolve_port() -> PortResolution {
+    let raw = env::var("SWEAT_PORT").ok();
+    resolve_port_from_env(raw.as_deref())
 }
 
 fn parse_port(raw: &str) -> Option<u16> {
@@ -87,6 +130,7 @@ fn parse_port(raw: &str) -> Option<u16> {
     }
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn parse_bool_env(raw: &str) -> Option<bool> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Some(true),
@@ -146,7 +190,32 @@ fn is_elf_binary(path: &Path) -> bool {
     matches!(file.read_exact(&mut magic), Ok(()) if &magic == b"\x7fELF")
 }
 
+/// Strips Windows verbatim path prefixes (`\\?\` / `\\?\UNC\`) produced by `Path::canonicalize`
+/// so CLI arguments passed to `sweat` / `sweat-fetcher` stay standard paths.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn strip_verbatim_prefix_str(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+fn clean_path_for_cli(path: PathBuf) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let raw = path.to_string_lossy();
+        if raw.starts_with(r"\\?\") {
+            return PathBuf::from(strip_verbatim_prefix_str(&raw));
+        }
+    }
+    path
+}
+
 /// Converts a Windows path such as `C:\Users\me\Sweat\sweat` to `/mnt/c/Users/me/Sweat/sweat`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn windows_path_to_wsl(path: &Path) -> Option<String> {
     let raw = path.to_string_lossy();
     let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
@@ -170,29 +239,47 @@ fn windows_path_to_wsl(path: &Path) -> Option<String> {
     }
 }
 
-fn candidate_base_dirs(app: &AppHandle) -> Vec<PathBuf> {
+fn push_unique_dir(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
+    let cleaned = clean_path_for_cli(dir);
+    if !dirs.iter().any(|existing| existing == &cleaned) {
+        dirs.push(cleaned);
+    }
+}
+
+/// Bundled resource roots checked first so installed apps always launch their own
+/// packaged `binaries/sweat(.exe)`, `binaries/sweat-fetcher(.exe)`, and `ui/`.
+fn bundled_base_dirs(app: &AppHandle) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    if let Ok(resource_dir) = app.path().resource_dir() {
+        push_unique_dir(&mut dirs, resource_dir);
+    }
     if let Ok(exe_path) = env::current_exe() {
         if let Some(exe_dir) = exe_path.parent() {
-            dirs.push(exe_dir.to_path_buf());
+            push_unique_dir(&mut dirs, exe_dir.to_path_buf());
+        }
+    }
+    dirs
+}
+
+fn candidate_base_dirs(app: &AppHandle) -> Vec<PathBuf> {
+    let mut dirs = bundled_base_dirs(app);
+    if let Ok(exe_path) = env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
             if let Some(parent) = exe_dir.parent() {
-                dirs.push(parent.to_path_buf());
+                push_unique_dir(&mut dirs, parent.to_path_buf());
                 if let Some(grandparent) = parent.parent() {
-                    dirs.push(grandparent.to_path_buf());
+                    push_unique_dir(&mut dirs, grandparent.to_path_buf());
                     if let Some(repo_root) = grandparent.parent() {
-                        dirs.push(repo_root.to_path_buf());
+                        push_unique_dir(&mut dirs, repo_root.to_path_buf());
                     }
                 }
             }
         }
     }
-    if let Ok(resource_dir) = app.path().resource_dir() {
-        dirs.push(resource_dir);
-    }
     if let Ok(cwd) = env::current_dir() {
-        dirs.push(cwd.clone());
+        push_unique_dir(&mut dirs, cwd.clone());
         if let Some(parent) = cwd.parent() {
-            dirs.push(parent.to_path_buf());
+            push_unique_dir(&mut dirs, parent.to_path_buf());
         }
     }
     dirs
@@ -200,16 +287,19 @@ fn candidate_base_dirs(app: &AppHandle) -> Vec<PathBuf> {
 
 fn discover_ui_dir(app: &AppHandle) -> Option<PathBuf> {
     if let Ok(explicit) = env::var("SWEAT_UI_DIR") {
-        let p = PathBuf::from(explicit);
-        if p.join("index.html").is_file() {
-            return Some(p);
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let p = clean_path_for_cli(PathBuf::from(trimmed));
+            if p.join("index.html").is_file() {
+                return Some(p);
+            }
         }
     }
 
     for base in candidate_base_dirs(app) {
         let ui = base.join("ui");
         if ui.join("index.html").is_file() {
-            return Some(ui);
+            return Some(clean_path_for_cli(ui));
         }
     }
     None
@@ -220,17 +310,24 @@ fn find_in_path(binary_name: &str) -> Option<PathBuf> {
     for dir in env::split_paths(&path_var) {
         let candidate = dir.join(binary_name);
         if candidate.is_file() {
-            return Some(candidate);
+            return Some(clean_path_for_cli(candidate));
         }
     }
     None
 }
 
+fn is_usable_native_binary(path: &Path) -> bool {
+    path.is_file() && !(cfg!(target_os = "windows") && is_elf_binary(path))
+}
+
 fn discover_native_sweat(app: &AppHandle) -> Option<PathBuf> {
     if let Ok(explicit) = env::var("SWEAT_BIN") {
-        let p = PathBuf::from(explicit);
-        if p.is_file() && !(cfg!(target_os = "windows") && is_elf_binary(&p)) {
-            return Some(p);
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let p = clean_path_for_cli(PathBuf::from(trimmed));
+            if is_usable_native_binary(&p) {
+                return Some(p);
+            }
         }
     }
 
@@ -240,18 +337,34 @@ fn discover_native_sweat(app: &AppHandle) -> Option<PathBuf> {
         &["sweat"]
     };
 
-    for base in candidate_base_dirs(app) {
+    // 1. Check bundled `<resource_dir>/binaries/` and `<exe_dir>/binaries/` FIRST.
+    for base in bundled_base_dirs(app) {
         for name in names {
-            let candidate = base.join(name);
-            if candidate.is_file() && !(cfg!(target_os = "windows") && is_elf_binary(&candidate)) {
-                return Some(candidate);
+            let candidate = base.join("binaries").join(name);
+            if is_usable_native_binary(&candidate) {
+                return Some(clean_path_for_cli(candidate));
             }
         }
     }
 
+    // 2. Fallback to repo/dev/adjacent locations.
+    for base in candidate_base_dirs(app) {
+        for name in names {
+            let in_binaries = base.join("binaries").join(name);
+            if is_usable_native_binary(&in_binaries) {
+                return Some(clean_path_for_cli(in_binaries));
+            }
+            let direct = base.join(name);
+            if is_usable_native_binary(&direct) {
+                return Some(clean_path_for_cli(direct));
+            }
+        }
+    }
+
+    // 3. Fallback to PATH.
     for name in names {
         if let Some(found) = find_in_path(name) {
-            if !(cfg!(target_os = "windows") && is_elf_binary(&found)) {
+            if is_usable_native_binary(&found) {
                 return Some(found);
             }
         }
@@ -260,8 +373,132 @@ fn discover_native_sweat(app: &AppHandle) -> Option<PathBuf> {
     None
 }
 
+fn discover_fetcher(app: &AppHandle) -> Option<PathBuf> {
+    if let Ok(explicit) = env::var("SWEAT_FETCHER") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let p = clean_path_for_cli(PathBuf::from(trimmed));
+            if is_usable_native_binary(&p) {
+                return Some(p);
+            }
+        }
+    }
+
+    let names: &[&str] = if cfg!(target_os = "windows") {
+        &["sweat-fetcher.exe"]
+    } else {
+        &["sweat-fetcher"]
+    };
+
+    // 1. Check bundled `<resource_dir>/binaries/` and `<exe_dir>/binaries/` FIRST.
+    for base in bundled_base_dirs(app) {
+        for name in names {
+            let candidate = base.join("binaries").join(name);
+            if is_usable_native_binary(&candidate) {
+                return Some(clean_path_for_cli(candidate));
+            }
+        }
+    }
+
+    // 2. Fallback to repo/dev/adjacent locations.
+    for base in candidate_base_dirs(app) {
+        for name in names {
+            let in_binaries = base.join("binaries").join(name);
+            if is_usable_native_binary(&in_binaries) {
+                return Some(clean_path_for_cli(in_binaries));
+            }
+            let direct = base.join(name);
+            if is_usable_native_binary(&direct) {
+                return Some(clean_path_for_cli(direct));
+            }
+            let release = base
+                .join("fetcher")
+                .join("target")
+                .join("release")
+                .join(name);
+            if is_usable_native_binary(&release) {
+                return Some(clean_path_for_cli(release));
+            }
+            let debug = base.join("fetcher").join("target").join("debug").join(name);
+            if is_usable_native_binary(&debug) {
+                return Some(clean_path_for_cli(debug));
+            }
+        }
+    }
+
+    // 3. Fallback to PATH.
+    for name in names {
+        if let Some(found) = find_in_path(name) {
+            if is_usable_native_binary(&found) {
+                return Some(found);
+            }
+        }
+    }
+
+    None
+}
+
+/// Resolves the writable Sweat home directory (`<USERPROFILE>\.sweat` on Windows,
+/// `<HOME>/.sweat` on macOS/Linux) unless `SWEAT_HOME` is explicitly set.
+fn resolve_native_home_dir_from(
+    sweat_home_env: Option<&str>,
+    userprofile_env: Option<&str>,
+    home_env: Option<&str>,
+    is_windows: bool,
+) -> Option<PathBuf> {
+    if let Some(raw) = sweat_home_env.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(raw));
+    }
+    let primary = if is_windows {
+        userprofile_env
+    } else {
+        home_env
+    };
+    let fallback = if is_windows {
+        home_env
+    } else {
+        userprofile_env
+    };
+    let base = primary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| fallback.map(str::trim).filter(|s| !s.is_empty()))?;
+    Some(PathBuf::from(base).join(".sweat"))
+}
+
+fn resolve_native_home_dir() -> Option<PathBuf> {
+    let sweat_home = env::var("SWEAT_HOME").ok();
+    let userprofile = env::var("USERPROFILE").ok();
+    let home = env::var("HOME").ok();
+    resolve_native_home_dir_from(
+        sweat_home.as_deref(),
+        userprofile.as_deref(),
+        home.as_deref(),
+        cfg!(target_os = "windows"),
+    )
+}
+
+/// Resolves the manifest path (`<home>/global.yaml` by default, or `SWEAT_MANIFEST` when set)
+/// so the desktop app never attempts to read/write inside read-only installation folders
+/// such as `C:\Program Files\Sweat Hub` or `/Applications/Sweat Hub.app`.
+fn resolve_native_manifest_from(
+    sweat_manifest_env: Option<&str>,
+    home_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(raw) = sweat_manifest_env.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(raw));
+    }
+    home_dir.map(|dir| dir.join("global.yaml"))
+}
+
+fn resolve_native_manifest_path(home_dir: Option<&Path>) -> Option<PathBuf> {
+    let sweat_manifest = env::var("SWEAT_MANIFEST").ok();
+    resolve_native_manifest_from(sweat_manifest.as_deref(), home_dir)
+}
+
 /// Resolves the `--home` argument to pass to the WSL sidecar so it shares the Windows user's
 /// `.sweat` directory (`/mnt/<drive>/Users/<user>/.sweat`) unless `SWEAT_HOME` is already set.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn resolve_wsl_home_arg(
     sweat_home_env: Option<&str>,
     userprofile_env: Option<&str>,
@@ -274,18 +511,34 @@ fn resolve_wsl_home_arg(
     Some(format!("{}/.sweat", wsl_profile.trim_end_matches('/')))
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn resolve_wsl_manifest_arg(
+    sweat_manifest_env: Option<&str>,
+    wsl_home: Option<&str>,
+) -> Option<String> {
+    if let Some(raw) = sweat_manifest_env.map(str::trim).filter(|s| !s.is_empty()) {
+        return windows_path_to_wsl(Path::new(raw));
+    }
+    let home = wsl_home.map(str::trim).filter(|s| !s.is_empty())?;
+    Some(format!("{}/global.yaml", home.trim_end_matches('/')))
+}
+
 #[cfg(target_os = "windows")]
 fn discover_elf_sweat_for_wsl(app: &AppHandle) -> Option<PathBuf> {
     if let Ok(explicit) = env::var("SWEAT_BIN") {
-        let p = PathBuf::from(explicit);
+        let p = clean_path_for_cli(PathBuf::from(explicit));
         if p.is_file() && is_elf_binary(&p) {
             return Some(p);
         }
     }
     for base in candidate_base_dirs(app) {
+        let in_binaries = base.join("binaries").join("sweat");
+        if in_binaries.is_file() && is_elf_binary(&in_binaries) {
+            return Some(clean_path_for_cli(in_binaries));
+        }
         let candidate = base.join("sweat");
         if candidate.is_file() && is_elf_binary(&candidate) {
-            return Some(candidate);
+            return Some(clean_path_for_cli(candidate));
         }
     }
     None
@@ -294,15 +547,25 @@ fn discover_elf_sweat_for_wsl(app: &AppHandle) -> Option<PathBuf> {
 #[cfg(target_os = "windows")]
 fn discover_fetcher_for_wsl(app: &AppHandle) -> Option<PathBuf> {
     if let Ok(explicit) = env::var("SWEAT_FETCHER") {
-        let p = PathBuf::from(explicit);
+        let p = clean_path_for_cli(PathBuf::from(explicit));
         if p.is_file() {
             return Some(p);
+        }
+    }
+    for base in bundled_base_dirs(app) {
+        let bundled_exe = base.join("binaries").join("sweat-fetcher.exe");
+        if bundled_exe.is_file() {
+            return Some(clean_path_for_cli(bundled_exe));
+        }
+        let bundled_elf = base.join("binaries").join("sweat-fetcher");
+        if bundled_elf.is_file() && is_elf_binary(&bundled_elf) {
+            return Some(clean_path_for_cli(bundled_elf));
         }
     }
     for base in candidate_base_dirs(app) {
         let direct_exe = base.join("sweat-fetcher.exe");
         if direct_exe.is_file() {
-            return Some(direct_exe);
+            return Some(clean_path_for_cli(direct_exe));
         }
         let release_exe = base
             .join("fetcher")
@@ -310,7 +573,7 @@ fn discover_fetcher_for_wsl(app: &AppHandle) -> Option<PathBuf> {
             .join("release")
             .join("sweat-fetcher.exe");
         if release_exe.is_file() {
-            return Some(release_exe);
+            return Some(clean_path_for_cli(release_exe));
         }
         let debug_exe = base
             .join("fetcher")
@@ -318,17 +581,21 @@ fn discover_fetcher_for_wsl(app: &AppHandle) -> Option<PathBuf> {
             .join("debug")
             .join("sweat-fetcher.exe");
         if debug_exe.is_file() {
-            return Some(debug_exe);
+            return Some(clean_path_for_cli(debug_exe));
         }
         let elf_fetcher = base.join("sweat-fetcher");
         if elf_fetcher.is_file() && is_elf_binary(&elf_fetcher) {
-            return Some(elf_fetcher);
+            return Some(clean_path_for_cli(elf_fetcher));
         }
     }
     find_in_path("sweat-fetcher.exe")
 }
 
-fn spawn_native_sidecar(binary: &Path, port: u16, ui_dir: Option<&Path>) -> std::io::Result<Child> {
+fn spawn_native_sidecar(
+    binary: &Path,
+    port: u16,
+    cfg: &SidecarLaunchConfig,
+) -> std::io::Result<Child> {
     let mut cmd = Command::new(binary);
     cmd.args([
         "ui",
@@ -338,9 +605,28 @@ fn spawn_native_sidecar(binary: &Path, port: u16, ui_dir: Option<&Path>) -> std:
         &port.to_string(),
         "--no-open",
     ]);
-    if let Some(dir) = ui_dir {
+    if let Some(dir) = cfg.ui_dir.as_deref() {
         cmd.arg("--ui-dir").arg(dir);
     }
+    if let Some(home) = cfg.home_dir.as_deref() {
+        let _ = fs::create_dir_all(home);
+        cmd.arg("--home").arg(home);
+        if home.is_dir() {
+            cmd.current_dir(home);
+        }
+    }
+    if let Some(manifest) = cfg.manifest_path.as_deref() {
+        if let Some(parent) = manifest.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+        cmd.arg("--manifest").arg(manifest);
+    }
+    if let Some(fetcher) = cfg.fetcher.as_deref() {
+        cmd.arg("--fetcher").arg(fetcher);
+    }
+
     cmd.stdin(Stdio::null());
     if cfg!(debug_assertions) {
         cmd.stdout(Stdio::null()).stderr(Stdio::inherit());
@@ -358,7 +644,7 @@ fn spawn_native_sidecar(binary: &Path, port: u16, ui_dir: Option<&Path>) -> std:
 }
 
 #[cfg(target_os = "windows")]
-fn spawn_wsl_sidecar(app: &AppHandle, port: u16, ui_dir: Option<&Path>) -> Option<Child> {
+fn spawn_wsl_sidecar(app: &AppHandle, port: u16, cfg: &SidecarLaunchConfig) -> Option<Child> {
     use std::os::windows::process::CommandExt;
 
     let explicit_wsl = env::var("SWEAT_USE_WSL")
@@ -395,15 +681,26 @@ fn spawn_wsl_sidecar(app: &AppHandle, port: u16, ui_dir: Option<&Path>) -> Optio
         &port.to_string(),
         "--no-open",
     ]);
-    if let Some(wsl_ui) = ui_dir.and_then(windows_path_to_wsl) {
+    if let Some(wsl_ui) = cfg.ui_dir.as_deref().and_then(windows_path_to_wsl) {
         cmd.args(["--ui-dir", &wsl_ui]);
+    }
+    if let Some(home) = cfg.home_dir.as_deref() {
+        let _ = fs::create_dir_all(home);
+        if home.is_dir() {
+            cmd.current_dir(home);
+        }
     }
     let sweat_home_env = env::var("SWEAT_HOME").ok();
     let userprofile_env = env::var("USERPROFILE").ok();
-    if let Some(wsl_home) =
-        resolve_wsl_home_arg(sweat_home_env.as_deref(), userprofile_env.as_deref())
+    let wsl_home = resolve_wsl_home_arg(sweat_home_env.as_deref(), userprofile_env.as_deref());
+    if let Some(ref home_arg) = wsl_home {
+        cmd.args(["--home", home_arg]);
+    }
+    let sweat_manifest_env = env::var("SWEAT_MANIFEST").ok();
+    if let Some(wsl_manifest) =
+        resolve_wsl_manifest_arg(sweat_manifest_env.as_deref(), wsl_home.as_deref())
     {
-        cmd.args(["--home", &wsl_home]);
+        cmd.args(["--manifest", &wsl_manifest]);
     }
     if let Some(wsl_fetcher) =
         discover_fetcher_for_wsl(app).and_then(|p| windows_path_to_wsl(&p))
@@ -423,7 +720,14 @@ fn spawn_wsl_sidecar(app: &AppHandle, port: u16, ui_dir: Option<&Path>) -> Optio
 }
 
 fn spawn_sidecar(app: &AppHandle, port: u16) -> Option<Child> {
-    let ui_dir = discover_ui_dir(app);
+    let home_dir = resolve_native_home_dir();
+    let manifest_path = resolve_native_manifest_path(home_dir.as_deref());
+    let cfg = SidecarLaunchConfig {
+        ui_dir: discover_ui_dir(app),
+        fetcher: discover_fetcher(app),
+        home_dir,
+        manifest_path,
+    };
 
     #[cfg(target_os = "windows")]
     {
@@ -432,21 +736,21 @@ fn spawn_sidecar(app: &AppHandle, port: u16) -> Option<Child> {
             .and_then(|v| parse_bool_env(&v))
             == Some(true);
         if force_wsl {
-            if let Some(child) = spawn_wsl_sidecar(app, port, ui_dir.as_deref()) {
+            if let Some(child) = spawn_wsl_sidecar(app, port, &cfg) {
                 return Some(child);
             }
         }
     }
 
     if let Some(binary) = discover_native_sweat(app) {
-        if let Ok(child) = spawn_native_sidecar(&binary, port, ui_dir.as_deref()) {
+        if let Ok(child) = spawn_native_sidecar(&binary, port, &cfg) {
             return Some(child);
         }
     }
 
     #[cfg(target_os = "windows")]
     {
-        if let Some(child) = spawn_wsl_sidecar(app, port, ui_dir.as_deref()) {
+        if let Some(child) = spawn_wsl_sidecar(app, port, &cfg) {
             return Some(child);
         }
     }
@@ -515,10 +819,11 @@ pub fn run() {
         .setup(|app| {
             setup_tray(app)?;
 
-            let port = resolve_port();
+            let port_resolution = resolve_port();
+            let port = port_resolution.port();
             let handle = app.handle().clone();
 
-            if is_sidecar_healthy(port) {
+            if port_resolution.allow_attach_existing() && is_sidecar_healthy(port) {
                 navigate_main_to_sidecar(&handle, port);
             } else {
                 if let Some(child) = spawn_sidecar(&handle, port) {
@@ -572,6 +877,24 @@ mod tests {
     }
 
     #[test]
+    fn allocates_ephemeral_port_unless_explicitly_overridden() {
+        let explicit = resolve_port_from_env(Some("4123"));
+        assert_eq!(explicit, PortResolution::Explicit(4123));
+        assert!(explicit.allow_attach_existing());
+
+        let ephemeral = resolve_port_from_env(None);
+        assert!(matches!(ephemeral, PortResolution::Ephemeral(p) if p > 0));
+        assert!(!ephemeral.allow_attach_existing());
+
+        let invalid_falls_back_to_ephemeral = resolve_port_from_env(Some("not-a-port"));
+        assert!(matches!(
+            invalid_falls_back_to_ephemeral,
+            PortResolution::Ephemeral(p) if p > 0
+        ));
+        assert!(!invalid_falls_back_to_ephemeral.allow_attach_existing());
+    }
+
+    #[test]
     fn formats_sidecar_url() {
         assert_eq!(sidecar_url(3333), "http://127.0.0.1:3333");
         assert_eq!(sidecar_url(4123), "http://127.0.0.1:4123");
@@ -579,9 +902,13 @@ mod tests {
 
     #[test]
     fn detects_http_200_status_line() {
-        assert!(is_http_200_status("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n"));
+        assert!(is_http_200_status(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n"
+        ));
         assert!(is_http_200_status("HTTP/1.0 200 OK\r\n"));
-        assert!(!is_http_200_status("HTTP/1.1 500 Internal Server Error\r\n"));
+        assert!(!is_http_200_status(
+            "HTTP/1.1 500 Internal Server Error\r\n"
+        ));
         assert!(!is_http_200_status(""));
     }
 
@@ -593,6 +920,54 @@ mod tests {
         assert_eq!(parse_bool_env("0"), Some(false));
         assert_eq!(parse_bool_env("false"), Some(false));
         assert_eq!(parse_bool_env("maybe"), None);
+    }
+
+    #[test]
+    fn strips_windows_verbatim_prefixes() {
+        assert_eq!(
+            strip_verbatim_prefix_str(r"\\?\C:\Program Files\Sweat Hub\binaries\sweat.exe"),
+            r"C:\Program Files\Sweat Hub\binaries\sweat.exe"
+        );
+        assert_eq!(
+            strip_verbatim_prefix_str(r"\\?\UNC\server\share\sweat.exe"),
+            r"\\server\share\sweat.exe"
+        );
+        assert_eq!(
+            strip_verbatim_prefix_str(r"C:\Users\mateu\.sweat"),
+            r"C:\Users\mateu\.sweat"
+        );
+    }
+
+    #[test]
+    fn resolves_native_home_and_manifest_paths() {
+        let win_home = resolve_native_home_dir_from(
+            None,
+            Some(r"C:\Users\mateu"),
+            Some("/c/Users/mateu"),
+            true,
+        );
+        assert_eq!(win_home, Some(PathBuf::from(r"C:\Users\mateu").join(".sweat")));
+
+        let custom_home = resolve_native_home_dir_from(
+            Some(r"D:\custom\.sweat"),
+            Some(r"C:\Users\mateu"),
+            None,
+            true,
+        );
+        assert_eq!(custom_home, Some(PathBuf::from(r"D:\custom\.sweat")));
+
+        let unix_home = resolve_native_home_dir_from(None, None, Some("/home/alice"), false);
+        assert_eq!(unix_home, Some(PathBuf::from("/home/alice").join(".sweat")));
+
+        let default_manifest = resolve_native_manifest_from(None, win_home.as_deref());
+        assert_eq!(
+            default_manifest,
+            Some(PathBuf::from(r"C:\Users\mateu").join(".sweat").join("global.yaml"))
+        );
+
+        let override_manifest =
+            resolve_native_manifest_from(Some(r"D:\proj\sweat.yaml"), win_home.as_deref());
+        assert_eq!(override_manifest, Some(PathBuf::from(r"D:\proj\sweat.yaml")));
     }
 
     #[test]
@@ -612,7 +987,7 @@ mod tests {
     }
 
     #[test]
-    fn resolves_wsl_home_from_userprofile_unless_sweat_home_is_set() {
+    fn resolves_wsl_home_and_manifest_from_userprofile_unless_overridden() {
         assert_eq!(
             resolve_wsl_home_arg(None, Some(r"C:\Users\mateu")),
             Some("/mnt/c/Users/mateu/.sweat".to_string())
@@ -630,5 +1005,14 @@ mod tests {
             Some("/home/mateu/.sweat-alt".to_string())
         );
         assert_eq!(resolve_wsl_home_arg(None, None), None);
+
+        assert_eq!(
+            resolve_wsl_manifest_arg(None, Some("/mnt/c/Users/mateu/.sweat")),
+            Some("/mnt/c/Users/mateu/.sweat/global.yaml".to_string())
+        );
+        assert_eq!(
+            resolve_wsl_manifest_arg(Some(r"D:\proj\sweat.yaml"), Some("/mnt/c/Users/mateu/.sweat")),
+            Some("/mnt/d/proj/sweat.yaml".to_string())
+        );
     }
 }
