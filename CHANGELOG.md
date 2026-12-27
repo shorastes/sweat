@@ -11,6 +11,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.1.4] - 2026-12-27
+
+Modern OpenCode/Antigravity obsidian UI polish, Sigstore release provenance signing, and clearer MCP install feedback.
+
+### Added
+- **OpenCode / Antigravity Obsidian Workspace UI Polish (`ui/index.html`, `ui/styles.css`, `ui/app.js`)**: Added sticky glassmorphic desktop workspace topbar with live view breadcrumb, subtle obsidian-crimson ambient depth, unified segmented telemetry metric strip, elevated specular cards with micro-lift hover transitions, floating command-style search & GitHub install inputs, and blurred glass drawer/toasts.
+- **Sigstore Build Provenance Attestations (`.github/workflows/release.yml`)**: Enabled `actions/attest-build-provenance@v2` (`id-token: write`, `attestations: write`) on all CLI archives and Desktop App installers across Windows, macOS, and Linux.
+
+### Fixed
+- **Clearer MCP Install Toast (`ui/app.js`)**: Display `"MCP server added to manifest (no local files needed)"` instead of `"0 files saved"` when installing `strategy: "mcp-config"` MCP servers.
+
+---
+
 ## [0.1.3] - 2026-12-26
 
 Registry expansion, direct MCP installation schemes, single-query SQLite categories, `dev` branch fallback, and large-list Web UI responsiveness fixes.

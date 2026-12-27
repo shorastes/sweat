@@ -1235,7 +1235,7 @@ test "ui first-launch auto-initializes missing global manifest and syncs to glob
             let st = std.json.decode<StatusResp>(response_body_text(r_status)?)?
             assert st.ok
             assert st.data.manifest_exists
-            assert st.data.version == "0.1.3"
+            assert st.data.version == "0.1.4"
             assert st.data.project_dir == user_home
             assert std.sys.Fs.exists(global_manifest)?
             assert std.sys.Fs.exists(std.path.join(sweat_home, "index.db"))?
