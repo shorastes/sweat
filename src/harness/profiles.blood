@@ -779,8 +779,9 @@ pub fn install_profile(
             parsed.git_ref = entry.git_ref.clone()
         }
         if !entry.path.is_empty() && parsed.path.is_empty() {
-            parsed.path = entry.path.clone()
-            parsed.is_direct_file = sweat.core.is_known_file_path(entry.path)
+            let pkg_path = sweat.core.package_path_for(entry.path)
+            parsed.path = pkg_path.clone()
+            parsed.is_direct_file = !pkg_path.is_empty() && sweat.core.is_known_file_path(pkg_path)
         }
     }
 

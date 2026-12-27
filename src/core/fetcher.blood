@@ -82,6 +82,71 @@ pub struct GenerateImageResult {
     pub sha256: str = ""
 }
 
+/// Payload for `release_check` op.
+@derive(std.Json, Eq, Show)
+pub struct ReleaseCheckData {
+    pub current_version: str
+    pub latest_version: str
+    pub available: bool
+    pub release_url: str
+    pub notes: str
+    pub asset_name: str
+    pub asset_url: str
+    pub size: u64 = 0
+}
+
+/// Payload for `self_update` op.
+@derive(std.Json, Eq, Show)
+pub struct SelfUpdateData {
+    pub previous_version: str
+    pub installed_version: str
+    pub install_dir: str
+    pub updated_binaries: Vec<str> = []
+    pub files_written: u64 = 0
+    pub sha256: str = ""
+    pub restart_required: bool = true
+}
+
+@derive(std.Json)
+priv struct ReleaseCheckRequest {
+    pub protocol: u64
+    pub op: str
+    pub owner: Option<str>
+    pub repo: Option<str>
+}
+
+@derive(std.Json)
+priv struct SelfUpdateRequest {
+    pub protocol: u64
+    pub op: str
+    pub owner: Option<str>
+    pub repo: Option<str>
+    pub install_dir: str
+    pub current_version: Option<str>
+}
+
+@derive(std.Json)
+priv struct ReleaseCheckEnvelope {
+    pub protocol: u64
+    pub ok: bool
+    pub op: str
+    @std.Json(omit_empty)
+    pub data: Option<ReleaseCheckData> = .None
+    @std.Json(omit_empty)
+    pub error: Option<FetcherErrorPayload> = .None
+}
+
+@derive(std.Json)
+priv struct SelfUpdateEnvelope {
+    pub protocol: u64
+    pub ok: bool
+    pub op: str
+    @std.Json(omit_empty)
+    pub data: Option<SelfUpdateData> = .None
+    @std.Json(omit_empty)
+    pub error: Option<FetcherErrorPayload> = .None
+}
+
 @derive(std.Json)
 priv struct GenerateImageRequest {
     pub protocol: u64
@@ -669,6 +734,107 @@ pub struct GenerateImageParams {
     pub prompt: str
     pub aspect_ratio: str = "16:9"
     pub output_path: str
+}
+
+/// Decodes a `release_check` JSON response line (exported for unit testing).
+pub fn decode_release_check_response(response_json: str) -> ReleaseCheckData fails { CoreError } {
+    let env = std.json.decode<ReleaseCheckEnvelope>(response_json) catch {
+        std.json.Bad { .. } => {
+            fail .FetcherError {
+                code: "PROTOCOL_ERROR",
+                message: "invalid JSON response from fetcher for 'release_check'",
+                http_status: 0,
+                retryable: false,
+            }
+        }
+    }
+    if !env.ok {
+        fail raise_payload_error(env.error, "release_check")
+    }
+    let .Some(data) = env.data else {
+        fail .FetcherError {
+            code: "PROTOCOL_ERROR",
+            message: "missing 'data' field in release_check response",
+            http_status: 0,
+            retryable: false,
+        }
+    }
+    data
+}
+
+/// Decodes a `self_update` JSON response line (exported for unit testing).
+pub fn decode_self_update_response(response_json: str) -> SelfUpdateData fails { CoreError } {
+    let env = std.json.decode<SelfUpdateEnvelope>(response_json) catch {
+        std.json.Bad { .. } => {
+            fail .FetcherError {
+                code: "PROTOCOL_ERROR",
+                message: "invalid JSON response from fetcher for 'self_update'",
+                http_status: 0,
+                retryable: false,
+            }
+        }
+    }
+    if !env.ok {
+        fail raise_payload_error(env.error, "self_update")
+    }
+    let .Some(data) = env.data else {
+        fail .FetcherError {
+            code: "PROTOCOL_ERROR",
+            message: "missing 'data' field in self_update response",
+            http_status: 0,
+            retryable: false,
+        }
+    }
+    data
+}
+
+/// Asks `sweat-fetcher` for the latest GitHub release of the given repo (defaults to shorastes/sweat).
+pub fn fetcher_release_check(
+    fetcher_path: str,
+    owner: str = "",
+    repo: str = "",
+) -> ReleaseCheckData needs { std.sys.Process } fails { CoreError } {
+    let owner_opt: Option<str> = if owner.trim().is_empty() { .None } else { .Some(owner.trim()) }
+    let repo_opt: Option<str> = if repo.trim().is_empty() { .None } else { .Some(repo.trim()) }
+    let req = std.json.encode(ReleaseCheckRequest {
+        protocol: 1,
+        op: "release_check",
+        owner: owner_opt,
+        repo: repo_opt,
+    })
+    let resp = invoke_fetcher_raw(fetcher_path, req)?
+    decode_release_check_response(resp)?
+}
+
+/// Named parameters for `fetcher_self_update`.
+@derive(Show)
+pub struct SelfUpdateParams {
+    pub install_dir: str
+    pub current_version: str
+    pub owner: str = ""
+    pub repo: str = ""
+}
+
+/// Downloads, verifies and installs the latest GitHub release into `install_dir` via `sweat-fetcher`.
+pub fn fetcher_self_update(
+    fetcher_path: str,
+    params: SelfUpdateParams,
+) -> SelfUpdateData needs { std.sys.Process, std.sys.Env } fails { CoreError } {
+    let distro = std.sys.Env.var("WSL_DISTRO_NAME") ?? "Ubuntu"
+    let wire_dir = translate_path_for_fetcher(fetcher_path, params.install_dir, distro)
+    let owner_opt: Option<str> = if params.owner.trim().is_empty() { .None } else { .Some(params.owner.trim()) }
+    let repo_opt: Option<str> = if params.repo.trim().is_empty() { .None } else { .Some(params.repo.trim()) }
+    let cur_opt: Option<str> = if params.current_version.trim().is_empty() { .None } else { .Some(params.current_version.trim()) }
+    let req = std.json.encode(SelfUpdateRequest {
+        protocol: 1,
+        op: "self_update",
+        owner: owner_opt,
+        repo: repo_opt,
+        install_dir: wire_dir,
+        current_version: cur_opt,
+    })
+    let resp = invoke_fetcher_raw(fetcher_path, req)?
+    decode_self_update_response(resp)?
 }
 
 /// Decodes a `generate_image` JSON response line (exported for unit testing).

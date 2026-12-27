@@ -877,8 +877,9 @@ test "cline sync exports .clinerules/sweat.md, .cline/skills, .cline/plugins, an
     }
 }
 
-test "sync_target supports all 12 providers and guards traversal ids" {
-    provide { std.sys.MemFs } {
+test "sync_target supports all 13 providers and guards traversal ids" {
+    provide { std.sys.MemFs, std.sim.SimEnvStore, std.sim.SimSysEnv } {
+        std.sim.EnvCtrl.set("HOME", "/home/user")
         let all_targets: Vec<str> = [
             "opencode",
             "codex",
@@ -1387,5 +1388,72 @@ test "codex sync filters servers by target and validates json/opencode output" {
         assert !claude_json.contains("--tools-file=")
         assert !claude_json.contains("antigravity")
         assert claude.mcp_servers_synced == 1u64
+    }
+}
+
+test "harness sync writes the manifest and materializes skill bodies for the Rust companion" {
+    provide { std.sys.MemFs } {
+        let pkgs = "/home/user/.sweat/packages"
+        let proj = "/work/demo"
+        seed_packages(pkgs)?
+        std.sys.Fs.make_dir_all(proj)?
+
+        let summary = sync_harness(sample_manifest(), pkgs, proj)?
+        assert summary.target == "harness"
+        assert summary.skills_synced == 1u64
+        assert summary.instructions_synced == 1u64
+        assert summary.mcp_servers_synced == 3u64
+        assert summary.files_written.contains("global.yaml")
+        assert summary.files_written.contains("packages/blood/SKILL.md")
+        assert summary.files_written.contains("packages/core-engineering/SKILL.md")
+
+        let global_yaml = std.sys.Fs.read_text("/home/user/.sweat/global.yaml")?
+        assert global_yaml.contains("blood")
+        assert global_yaml.contains("inactive-skill")
+        assert global_yaml.contains("enabled: false")
+
+        let blood_skill = std.sys.Fs.read_text("/home/user/.sweat/packages/blood/SKILL.md")?
+        assert blood_skill.contains("# Blood Skill")
+        let instr = std.sys.Fs.read_text("/home/user/.sweat/packages/core-engineering/SKILL.md")?
+        assert instr.contains("Keep diffs small.")
+        assert !std.sys.Fs.exists("/home/user/.sweat/packages/inactive-skill/SKILL.md")?
+
+        // Disabling a skill takes its materialized SKILL.md out but keeps the Hub package cache.
+        let off = sample_manifest()
+        for i in 0..off.skills.len() {
+            if off.skills[i].id == "blood" {
+                off.skills[i].enabled = false
+            }
+        }
+        let _off_summary = sync_harness(off, pkgs, proj)?
+        assert !std.sys.Fs.exists("/home/user/.sweat/packages/blood/SKILL.md")?
+        assert std.sys.Fs.exists("/home/user/.sweat/packages/blood/dev/SKILL.md")?
+    }
+}
+
+test "sync removes skills that were disabled from the agent directories" {
+    provide { std.sys.MemFs } {
+        let pkgs = "/home/user/.sweat/packages"
+        let proj = "/work/demo"
+        seed_packages(pkgs)?
+        std.sys.Fs.make_dir_all(proj)?
+
+        // First sync with everything enabled: the skill lands in the agent folder.
+        let _first = sync_claude(sample_manifest(), pkgs, proj)?
+        assert std.sys.Fs.exists("$proj/.claude/skills/blood/SKILL.md")?
+        // Something the Hub does not manage must survive.
+        std.sys.Fs.make_dir_all("$proj/.claude/skills/my-own")?
+        std.sys.write_text("$proj/.claude/skills/my-own/SKILL.md", "# Mine\n")?
+
+        // Now the user disables the blood skill and syncs again.
+        let mut_manifest = sample_manifest()
+        for i in 0..mut_manifest.skills.len() {
+            if mut_manifest.skills[i].id == "blood" {
+                mut_manifest.skills[i].enabled = false
+            }
+        }
+        let _second = sync_claude(mut_manifest, pkgs, proj)?
+        assert !std.sys.Fs.exists("$proj/.claude/skills/blood/SKILL.md")?
+        assert std.sys.Fs.exists("$proj/.claude/skills/my-own/SKILL.md")?
     }
 }

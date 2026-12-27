@@ -10,7 +10,7 @@ Este documento registra, de forma honesta e incremental, o que já está impleme
 
 | Fase | Versão | Escopo | Estado |
 | :---- | :---- | :---- | :---- |
-| Fases 1 & 2 | v0.1 | Sweat Agent Hub CLI, fetcher Rust, cache SQLite, Sweat Global, adapters dos 12 targets, binários `sweat`/`sweat-hub`/`sweat-harness`, `import --no-sync`, CI/Release workflows, contrato `--json`/`--yes`/`--no-tty` e exit codes | **Implementado** (com limitações pontuais abaixo) |
+| Fases 1 & 2 | v0.1 | Sweat Agent Hub CLI, fetcher Rust, cache SQLite, Sweat Global, adapters dos 13 targets (incluindo o companion Sweat Harness), binários `sweat`/`sweat-hub`/`sweat-harness`, `import --no-sync`, CI/Release workflows, contrato `--json`/`--yes`/`--no-tty` e exit codes | **Implementado** (com limitações pontuais abaixo) |
 | Fase 3 | v0.2 | Sweat Desktop App via Tauri v2 (`src-tauri/`), janela nativa dark, bandeja do sistema, sidecar `sweat ui`, auto-abertura no browser e Dashboard Web completo | **Implementado (Scaffold Tauri v2 + Web UI completa)** (instaladores nativos `.exe`/`.msi`/`.AppImage`/`.dmg` dependem de SDK nativo ou matriz CI em `.github/workflows/release.yml`) |
 | Fase 4 | v0.3 | MCP Gateway plugável (`sweat serve`, `sweat mcp search/inspect/call`, `sweat-mcp-image`, backend `mcpfs` opcional) | **Implementado (backend nativo + `generate_image`)** (`sweat serve` stdio/HTTP, `sweat mcp search/inspect/call`, cache SQLite `mcp_tools_cache`, `generate_image` com `--enable-image-tool`; backend opcional Linux FUSE `--backend mcpfs` cai em fallback para `native`) |
 | Fase 5 | v0.4 | Sweat Harness completo: workers híbridos, Smart Probing, Smart Hybrid Routing (`--smart-route` / `routing.smart_routing`), Auto-Failover com handoff `git diff`, proxy local `/v1` OpenAI ↔ Anthropic com streaming SSE (`stream: true`) + Dynamic Context Injection, Swarm paralelo via `std.sys.spawn_io` + `git worktree` + `--merge` seguro, Instruction Forge + bundles comunitários (`publish` / `install-profile`), `sweat-mcp-image` e telemetria/rollback/Image Studio na Web UI | **Implementado** (com observações operacionais pontuais descritas abaixo) |
@@ -30,7 +30,7 @@ Este documento registra, de forma honesta e incremental, o que já está impleme
 - O envelope JSON de sucesso é emitido para todos os comandos de curta duração e para a linha de inicialização de `sweat ui --json`, `sweat serve --http --json` e `sweat harness proxy --json`. Eventos HTTP posteriores desses servidores de longa duração não são emitidos como stream JSON em stdout.
 
 ### Sweat Global, importação e adaptadores
-- `sweat detect` detecta os 12 targets por marcadores/layouts locais no diretório do projeto (`project_dir`) e na raiz global da máquina (`~` quando `~/.sweat` é usado).
+- `sweat detect` detecta os 13 targets por marcadores/layouts locais no diretório do projeto (`project_dir`) e na raiz global da máquina (`~` quando `~/.sweat` é usado).
 - A importação lê skills e MCPs (`command`/`args`/`env`/`url`/`enabled`) em JSON, TOML (Codex/Grok) e YAML (Hermes); opções proprietárias fora desses campos não são preservadas.
 - Skills importadas são copiadas para `~/.sweat/packages/<id>` e replicadas por cópia pelos adapters (não há symlinks para `~/.sweat/store/`).
 - O merge de configurações preserva conteúdo fora das seções gerenciadas, mas arquivos JSON/TOML/YAML reescritos podem perder comentários fora dessas seções.
@@ -49,7 +49,7 @@ Este documento registra, de forma honesta e incremental, o que já está impleme
 ### Já resolvido
 - Existe o projeto nativo **Tauri v2** completo em `src-tauri/` (`Cargo.toml`, `tauri.conf.json`, `capabilities/default.json`, ícones, `src-tauri/src/lib.rs` com janela dark `#0A0A0B`, system tray `Open Sweat Hub`/`Quit`, gerenciamento automático do sidecar `sweat ui --port 3333 --no-open` e encerramento limpo sem processos órfãos).
 - O workflow `.github/workflows/release.yml` inclui o job matricial `desktop-release` (`linux-x86_64`, `windows-x86_64`, `macos-arm64`) para empacotamento dos instaladores nativos.
-- A Web UI (`ui/`) inclui as views **Installed**, **Explore**, **MCPs**, **Agents** (detect/import/sync global em 1 clique), **Sync** (12 targets) e **Harness** (Timeline & Run com Failover visual e Rollback em 2 cliques, Routers & Models com Smart Probing, Instruction Forge e Image Studio).
+- A Web UI (`ui/`) inclui as views **Installed**, **Explore**, **MCPs**, **Agents** (detect/import/sync global em 1 clique), **Sync** (13 targets) e **Harness** (Timeline & Run com Failover visual e Rollback em 2 cliques, Routers & Models com Smart Probing, Instruction Forge e Image Studio).
 
 ### Limitações restantes
 - **Builds locais de instaladores nativos (`.exe`/`.msi`/`.AppImage`/`.dmg`)**: exigem SDKs nativos do sistema operacional (no Windows, Microsoft C++ Build Tools / MSVC + WebView2; no Linux, WebKitGTK 4.1 + `libayatana-appindicator3-dev`; no macOS, Xcode Command Line Tools). Em ambientes Windows apenas com MinGW/WSL2 (sem MSVC SDK), a compilação dos instaladores Tauri deve ser feita via CI (`release.yml`) ou em máquina com MSVC Build Tools instalado.

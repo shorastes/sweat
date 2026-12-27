@@ -78,13 +78,19 @@ test "source parsing github variants and registry ids" {
     assert s3.slug == "blood"
     assert !s3.is_direct_file
 
+    // A SKILL.md entry is fetched as its whole skill directory (references/, examples/ come along).
     let s4 = parse_source("github:anomalyco/blood@dev/skills/blood/SKILL.md")?
     assert s4.owner == "anomalyco"
     assert s4.repo == "blood"
     assert s4.git_ref == "dev"
-    assert s4.path == "skills/blood/SKILL.md"
+    assert s4.path == "skills/blood"
     assert s4.slug == "blood"
-    assert s4.is_direct_file
+    assert !s4.is_direct_file
+
+    // Other markdown files stay single-file packages.
+    let s4b = parse_source("github:anomalyco/blood@dev/docs/guide.md")?
+    assert s4b.path == "docs/guide.md"
+    assert s4b.is_direct_file
 
     let s5 = parse_source("github:sweat-hub/instructions@main/core-engineering.md")?
     assert s5.slug == "core-engineering"
@@ -429,6 +435,21 @@ test "fetcher protocol response decoding and WSL path translation" {
     assert err_res.is_err()
 }
 
+test "fetcher release_check and self_update response decoding" {
+    let check = decode_release_check_response("{\"protocol\":1,\"ok\":true,\"op\":\"release_check\",\"data\":{\"current_version\":\"0.1.4\",\"latest_version\":\"v0.1.5\",\"available\":true,\"release_url\":\"https://github.com/shorastes/sweat/releases/tag/v0.1.5\",\"notes\":\"notes\",\"asset_name\":\"sweat-v0.1.5-windows-x86_64.zip\",\"asset_url\":\"https://example.invalid/a.zip\",\"size\":42},\"error\":null}")?
+    assert check.available
+    assert check.latest_version == "v0.1.5"
+    assert check.size == 42u64
+
+    let updated = decode_self_update_response("{\"protocol\":1,\"ok\":true,\"op\":\"self_update\",\"data\":{\"previous_version\":\"0.1.4\",\"installed_version\":\"0.1.5\",\"install_dir\":\"C:/sweat\",\"updated_binaries\":[\"sweat.exe\",\"sweat-fetcher.exe\"],\"files_written\":7,\"sha256\":\"abc\",\"restart_required\":true},\"error\":null}")?
+    assert updated.installed_version == "0.1.5"
+    assert updated.updated_binaries.len() == 2u64
+    assert updated.restart_required
+
+    let err = try decode_self_update_response("{\"protocol\":1,\"ok\":false,\"op\":\"self_update\",\"error\":{\"code\":\"EXTRACT_ERROR\",\"message\":\"SHA-256 mismatch\",\"retryable\":false}}")
+    assert err.is_err()
+}
+
 test "cli end-to-end init update search list and sync workflow" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("sweat-e2e-test-")?
@@ -584,7 +605,7 @@ test "cli contract json flags hub routing import detect sync global parsing and 
     assert sweat.adapters.canonical_target("github-copilot") == "copilot"
     assert sweat.adapters.canonical_target("unknown") == ""
     assert sweat.adapters.target_layout("opencode").skills_dir == ".opencode/skills"
-    assert sweat.adapters.all_targets().len() == 12u64
+    assert sweat.adapters.all_targets().len() == 13u64
 
     let bad_import = try parse_cli(["import", "nope"])
     assert bad_import.is_err()
@@ -689,7 +710,7 @@ test "sweat global auto-detect import and sync workflow" {
         std.sys.write_text(std.path.join(project_dir, "opencode.json"), oc_cfg)?
 
         let detected = detect_agents(home, project_dir)
-        assert detected.len() == 12u64
+        assert detected.len() == 13u64
         let saw_oc = false
         for a in detected {
             if a.target == "opencode" {

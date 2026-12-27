@@ -16,7 +16,7 @@
   <a href="https://github.com/shorastes/sweat/attestations"><img src="https://img.shields.io/badge/provenance-Sigstore-18181B?style=flat-square" alt="Sigstore Provenance" /></a>
 </p>
 
-**Sweat Hub** is an open-source, local-first, zero-server **Agent Hub** for managing and syncing coding-agent instructions, skills, plugins, and MCP servers across **12 AI coding agents** — **OpenCode**, **OpenAI Codex**, **Claude Code**, **Antigravity**, **Hermes Agent**, **Cursor**, **Grok CLI**, **ZCode**, **Windsurf**, **GitHub Copilot**, **Gemini CLI**, and **Cline** — from a single declarative `sweat.yaml` manifest.
+**Sweat Hub** is an open-source, local-first, zero-server **Agent Hub** for managing and syncing coding-agent instructions, skills, plugins, and MCP servers across **13 AI coding agents** — **OpenCode**, **OpenAI Codex**, **Claude Code**, **Antigravity**, **Hermes Agent**, **Cursor**, **Grok CLI**, **ZCode**, **Windsurf**, **GitHub Copilot**, **Gemini CLI**, **Cline**, and **Sweat Harness** — from a single declarative `sweat.yaml` manifest.
 
 No hosted backend. No vendor lock-in. No duplicated configs scattered across `.opencode/`, `.agents/`, `.codex/`, `.claude/`, `.hermes/`, `.cursor/`, `.grok/`, `.zcode/`, `.windsurf/`, `.github/`, `.gemini/`, `.cline/`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, and per-tool MCP files.
 
@@ -28,7 +28,7 @@ Sweat is built as a modular, zero-server open-source ecosystem of three reposito
 
 | Repository | Role | Stack & Highlights |
 | :--- | :--- | :--- |
-| **[Sweat Hub (`shorastes/sweat`)](https://github.com/shorastes/sweat)** *(this repo)* | **Agent Hub, Sync Engine & MCP Gateway** | Hybrid **Blood + Rust + Tauri v2** desktop app & CLI. Auto-detects, imports, and syncs `SKILL.md` skills, instructions, and MCP configs across 12 agents (including first-class OpenAI Codex `AGENTS.md` + `.agents/skills/` + `.codex/config.toml`). |
+| **[Sweat Hub (`shorastes/sweat`)](https://github.com/shorastes/sweat)** *(this repo)* | **Agent Hub, Sync Engine & MCP Gateway** | Hybrid **Blood + Rust + Tauri v2** desktop app & CLI. Auto-detects, imports, and syncs `SKILL.md` skills, instructions, and MCP configs across 13 agents (including first-class OpenAI Codex `AGENTS.md` + `.agents/skills/` + `.codex/config.toml`, and the Rust Sweat Harness `~/.sweat/global.yaml` + `packages/`). |
 | **[Sweat Harness (`shorastes/sweat-harness`)](https://github.com/shorastes/sweat-harness)** | **Standalone Meta-Harness & Multi-Agent Orchestrator** | Independent **pure-Rust + Tauri v2** 3-pane desktop workspace & CLI. Orchestrates hybrid workers (existing CLI subscriptions like OpenAI Codex CLI, Claude Code, OpenCode, and Hermes alongside OpenAI/Anthropic routers and local Ollama), parallel `git worktree` Swarms, auto-failover with `git diff` handoff, shadow-git rollback, local `/v1` proxy, and `sweat-mcp-image`. |
 | **[Sweat Registry (`shorastes/sweat-registry`)](https://github.com/shorastes/sweat-registry)** | **Community Open Catalog (`registry.json`)** | Zero-server, PR-curated directory of **481+ categorized** `SKILL.md` skills, instruction profiles, and MCP servers (`npm:`, `pypi:`, `docker:`, `remote:`), fetched via ETag-cached `raw.githubusercontent.com` without hitting GitHub API rate limits. |
 
@@ -222,7 +222,7 @@ sweat list
 ### `sweat sync <target>`
 Export all **enabled** (`enabled: true`) instructions, skills, plugins, and MCP server configurations into the target agent's native project files. Disabled items (`enabled: false`) are skipped without removing them from `sweat.yaml`.
 
-Supported `<target>` values (12 providers): `opencode`, `codex`, `claude`, `antigravity`, `hermes`, `cursor`, `grok`, `zcode`, `windsurf`, `copilot`, `gemini`, `cline`.
+Supported `<target>` values (13 providers): `opencode`, `codex`, `claude`, `antigravity`, `hermes`, `cursor`, `grok`, `zcode`, `windsurf`, `copilot`, `gemini`, `cline`, `harness`.
 
 ```bash
 sweat sync opencode
@@ -242,7 +242,7 @@ sweat sync cline
 > **Non-destructive instructions & configs**: When updating Markdown instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursor/rules/sweat.mdc`, `.github/copilot-instructions.md`, etc.), Sweat Hub writes strictly inside `<!-- sweat:start -->` / `<!-- sweat:end -->` managed markers (and `# sweat:start` / `# sweat:end` for `.hermes/config.yaml`), preserving any hand-written repository notes outside those markers.
 
 ### `sweat detect`
-Auto-detect the 12 supported agents in both the project root and the machine-global root (`~` when using the default `~/.sweat` home), reporting their skills and MCP servers.
+Auto-detect the 13 supported agents in both the project root and the machine-global root (`~` when using the default `~/.sweat` home), reporting their skills and MCP servers.
 
 ```bash
 sweat detect
@@ -371,6 +371,8 @@ sweat ui --port 4000 --no-open
 sweat ui --host 127.0.0.1 --port 3333 --ui-dir ./ui
 ```
 
+**Self-update:** the sidebar button **Update App** (or `GET /api/app/update/check` and `POST /api/app/update/apply` with `{"confirm":true}`) asks `sweat-fetcher` for the latest `shorastes/sweat` GitHub Release, verifies the archive against `SHA256SUMS.txt`, and replaces `sweat`, `sweat-hub`, `sweat-harness`, `sweat-fetcher` and `ui/` in the install directory (`SWEAT_INSTALL_DIR` overrides the directory of the running executable). Restart the Hub afterwards.
+
 ---
 
 ## Local Web UI (`sweat ui`)
@@ -382,8 +384,8 @@ Phase 3 ships an embedded developer-first dark-mode interface served straight fr
 - **Installed** — Compact overview of all instructions, skills, plugins, and MCP servers with category filter pills, live search, crimson enable/disable toggles (persisted immediately to `sweat.yaml`), and a slide-over **Inspector Drawer** to read `SKILL.md` / instruction Markdown or formatted MCP JSON configs.
 - **Explore** — Instant search across the local SQLite registry cache alongside a **Direct GitHub Install** bar (`github:owner/repo[@ref][/path]`) and 1-click **Update Registry** refresh.
 - **MCPs** — Dedicated view for configured MCP servers showing stdio commands / remote URLs, inline toggles, and quick JSON inspection.
-- **Agents** — Live scan of all 12 AI coding agents detected in project and machine-global roots, displaying scope (`project`/`global`/`both`), skill/MCP counts, instruction status, detected paths, 1-click **Import**, and **Sync Global**.
-- **Sync** — 1-click sync cards for all **12 AI coding agents** (**OpenCode**, **OpenAI Codex**, **Claude Code**, **Antigravity**, **Hermes Agent**, **Cursor**, **Grok CLI**, **ZCode**, **Windsurf**, **GitHub Copilot**, **Gemini CLI**, and **Cline**) with category filters (CLI / IDE / Agent), live search, batch **Sync All / Sync Selected**, and a monospace activity log listing every written or updated project file.
+- **Agents** — Live scan of all 13 AI coding agents detected in project and machine-global roots, displaying scope (`project`/`global`/`both`), skill/MCP counts, instruction status, detected paths, 1-click **Import**, and **Sync Global**.
+- **Sync** — 1-click sync cards for all **13 AI coding agents** (**OpenCode**, **OpenAI Codex**, **Claude Code**, **Antigravity**, **Hermes Agent**, **Cursor**, **Grok CLI**, **ZCode**, **Windsurf**, **GitHub Copilot**, **Gemini CLI**, **Cline**, and **Sweat Harness**) with category filters (CLI / IDE / Agent), live search, batch **Sync All / Sync Selected**, and a monospace activity log listing every written or updated project file.
 - **Harness** — Live Sweat Harness command center with 4 sub-tabs: **Timeline & Run** (prompt runner, worker/profile selectors, two-step **Rollback Workspace** via `git checkout -- .`, and horizontal Failover Timeline cards with expandable Output & syntax-highlighted `git diff`), **Routers & Models** (zero-token Smart Probing + searchable model chips + failover chain visualization), **Instruction Forge** (built-in & custom profiles + live Markdown preview), and **Image Studio** (`sweat-mcp-image` prompt/aspect-ratio generator with inline image preview and copyable path).
 
 ### Local REST API & Mounted `/v1` Model Proxy
@@ -399,9 +401,9 @@ All `/api/*` endpoints return JSON envelopes (`{ "ok": true, "data": ... }` or `
 | `GET /api/search?q=<term>&category=<name>&kind=<type>` | Search cached SQLite `registry_entries` by keyword/tag/category (empty `q` lists all cached entries; optional exact `category` and `kind` filters) |
 | `GET /api/categories` | List registry categories with entry counts |
 | `POST /api/add` | Install a registry ID or direct GitHub source (`{ "source" }`) via `sweat-fetcher` |
-| `POST /api/sync` | Run the target adapter (`{ "target": "..." }`) across any of the 12 supported agents and return written files |
+| `POST /api/sync` | Run the target adapter (`{ "target": "..." }`) across any of the 13 supported agents and return written files |
 | `POST /api/sync/global` | Sync `~/.sweat/global.yaml` to all detected agents (`{}` or `{ "target": "<id>" }`) and return per-target sync counts and written files |
-| `GET /api/detect` | Scan project and global roots for all 12 supported agents (`detected_count`, `total_targets`, `agents`) |
+| `GET /api/detect` | Scan project and global roots for all 13 supported agents (`detected_count`, `total_targets`, `agents`) |
 | `POST /api/import` | Import skills and MCP servers from a detected agent (`{ "target": "<id>" }`) into `~/.sweat/global.yaml` and replicate globally |
 | `POST /api/update` | Refresh `registry.json` via ETag or local `file://` path and update SQLite `registry_entries` |
 | `GET /api/harness/runs?limit=20` | List recent Sweat Harness runs, failover attempts, `git diff`, and outputs from SQLite `harness_runs` |
@@ -531,7 +533,7 @@ Sweat/
     ├── ui/                   # Native Blood HTTP server & REST API (`sweat ui`)
     │   ├── server.blood      # HTTP router, static assets, /api/* & mounted /v1/* proxy
     │   └── server_tests.blood
-    └── adapters/             # Target agent exporters (12 providers)
+    └── adapters/             # Target agent exporters (13 providers)
         ├── common.blood      # Shared path, managed-section, JSON/TOML helpers
         ├── opencode.blood    # OpenCode adapter (AGENTS.md, .opencode/skills, opencode.json)
         ├── codex.blood       # OpenAI Codex adapter (AGENTS.md, .agents/skills, .codex/config.toml)
@@ -550,7 +552,7 @@ Local state lives under `~/.sweat/`:
 
 ## Roadmap
 
-- **v0.1 — Sweat Agent Hub (Implemented)** — Core CLI (`init`, `update`, `search`, `add`, `list`, `detect`, `import [--no-sync]`, `sync`, `sync --global`), dedicated `sweat-hub` & `sweat-harness` entrypoints, native SQLite index, zero-rate-limit Rust fetcher, adapters for all 12 AI coding agents, GitHub Actions CI & Release workflows, and **Local Web UI (`sweat ui`)** with browser auto-open.
+- **v0.1 — Sweat Agent Hub (Implemented)** — Core CLI (`init`, `update`, `search`, `add`, `list`, `detect`, `import [--no-sync]`, `sync`, `sync --global`), dedicated `sweat-hub` & `sweat-harness` entrypoints, native SQLite index, zero-rate-limit Rust fetcher, adapters for all 13 AI coding agents, GitHub Actions CI & Release workflows, and **Local Web UI (`sweat ui`)** with browser auto-open.
 - **v0.2 — Sweat Desktop App (Implemented Scaffold)** — Native Tauri v2 wrapper in `src-tauri/` with dark matte-black window, system tray, automatic `sweat ui` sidecar lifecycle, and cross-platform CI matrix (`.github/workflows/release.yml`).
 - **v0.3 — Native Pluggable MCP Gateway (Implemented)** — `sweat serve` (stdio + `--http` `POST /mcp` & `GET /health`), `sweat mcp search|inspect|call`, SQLite tool schema cache (`mcp_tools_cache`), real stdio/HTTP+SSE upstream JSON-RPC 2.0 client, token-saving meta-tools (`sweat_mcp_search`, `sweat_mcp_inspect`, `sweat_mcp_call`), `<server>__<tool>` routing, and optional `generate_image` tool (`--enable-image-tool`).
 - **v0.4 — Full Sweat Harness (Implemented)** — Unified `sweat.yaml` schema (`routers`, `workers`, `swarm`, `routing` + `smart_routing`, `mcp_gateway`, `image_workers`), zero-token Smart Probing (`sweat harness probe` -> `router_models`), Smart Hybrid Routing (`--smart-route` / `routing.smart_routing: true`), hybrid `cli-bridge` + `api` execution with Auto-Failover & `git diff` handoff (`sweat harness run` / `sweat run` -> `harness_runs`), local `/v1` OpenAI ↔ Anthropic proxy with SSE streaming (`stream: true`) & Dynamic Context Injection (`sweat harness proxy` + mounted in `sweat ui`), parallel `git worktree` Swarm with safe `--merge` (`sweat harness swarm`), `sweat-mcp-image` multimodal bridge (`Gemini`, `OpenAI`, `fal.ai`, `cli-bridge`), Instruction Forge + community profile bundles (`sweat harness profiles` / `forge` / `publish` / `install-profile`), and live Harness Telemetry / Rollback / Image Studio UI. Remaining platform/external constraints are tracked honestly in [`LIMITATIONS.md`](LIMITATIONS.md).

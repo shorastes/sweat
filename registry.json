@@ -2996,16 +2996,16 @@
         "official",
         "skill"
       ],
-      "source": "github:anomalyco/blood@dev/skills/blood/SKILL.md",
+      "source": "github:anomalyco/blood@dev/skills/blood",
       "repo": "anomalyco/blood",
       "ref": "dev",
-      "path": "skills/blood/SKILL.md",
+      "path": "skills/blood",
       "entrypoint": "SKILL.md",
       "homepage": "https://github.com/anomalyco/blood"
     },
     {
       "id": "blood-skill-errors-ref",
-      "kind": "skill",
+      "kind": "instruction",
       "name": "Blood Checker Error Codes",
       "description": "Every Blood checker diagnostic code with what triggers it and the fix to apply.",
       "category": "blood",
@@ -3033,7 +3033,7 @@
     },
     {
       "id": "blood-skill-language-ref",
-      "kind": "skill",
+      "kind": "instruction",
       "name": "Blood Language Reference",
       "description": "Deep Blood language reference: values, ownership, types, control flow, failures, services, closures, generics and attributes.",
       "category": "blood",
@@ -3063,7 +3063,7 @@
     },
     {
       "id": "blood-skill-traps-ref",
-      "kind": "skill",
+      "kind": "instruction",
       "name": "Blood Traps & Language Pitfalls",
       "description": "Known Blood traps, omission pitfalls and the idiomatic forms that avoid them.",
       "category": "blood",

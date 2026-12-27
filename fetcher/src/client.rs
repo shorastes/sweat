@@ -20,8 +20,7 @@ use crate::protocol::{
     non_empty, normalize_repo_path, validate_image_model, validate_output_path, ChatCompletionData,
     ChatCompletionRequest, FetchArtifactData, FetchFileRequest, FetchRegistryData,
     FetchRegistryRequest, FetchRepoRequest, FetcherError, GenerateImageData, GenerateImageRequest,
-    PingData, ProbeRouterData, ProbeRouterRequest, Request, Response, ResponseData,
-    FETCHER_VERSION,
+    PingData, ProbeRouterData, ProbeRouterRequest, Request, Response, ResponseData, FETCHER_VERSION,
 };
 use crate::router::{
     build_bearer_header, build_chat_completion_payload, build_chat_completions_url,
@@ -40,7 +39,7 @@ fn ensure_rustls_provider() {
 }
 
 pub struct FetcherClient {
-    http: Client,
+    pub(crate) http: Client,
     github_token: Option<String>,
 }
 
@@ -94,6 +93,12 @@ impl FetcherClient {
                 .generate_image(&req)
                 .await
                 .map(ResponseData::GenerateImage),
+            Request::ReleaseCheck(req) => crate::selfupdate::release_check(self, &req, crate::protocol::FETCHER_VERSION)
+                .await
+                .map(ResponseData::ReleaseCheck),
+            Request::SelfUpdate(req) => crate::selfupdate::self_update(self, &req)
+                .await
+                .map(ResponseData::SelfUpdate),
         };
 
         match result {
@@ -623,7 +628,41 @@ impl FetcherClient {
             .map_err(|e| FetcherError::NetworkError(format!("HTTP request failed: {e}")))
     }
 
-    async fn map_error_status(&self, url: &str, resp: HttpResponse) -> FetcherError {
+    /// GETs an absolute URL with the shared client (used by self-update; never attaches the GitHub token to non-GitHub hosts).
+    pub(crate) async fn http_get(
+        &self,
+        url: &str,
+        accept: Option<&str>,
+    ) -> Result<HttpResponse, FetcherError> {
+        let parsed = Url::parse(url)
+            .map_err(|e| FetcherError::InvalidRequest(format!("invalid URL '{url}': {e}")))?;
+        if parsed.scheme() != "http" && parsed.scheme() != "https" {
+            return Err(FetcherError::InvalidRequest(format!(
+                "unsupported URL scheme '{}'; expected http or https",
+                parsed.scheme()
+            )));
+        }
+        let mut req_builder = self.http.get(parsed.clone());
+        if let Some(a) = accept {
+            if let Ok(val) = HeaderValue::from_str(a) {
+                req_builder = req_builder.header(ACCEPT, val);
+            }
+        }
+        if is_github_host(&parsed) {
+            if let Some(ref token) = self.github_token {
+                let mut auth_val = HeaderValue::from_str(&format!("Bearer {token}"))
+                    .map_err(|_| FetcherError::InvalidRequest("invalid GITHUB_TOKEN characters".to_string()))?;
+                auth_val.set_sensitive(true);
+                req_builder = req_builder.header(AUTHORIZATION, auth_val);
+            }
+        }
+        req_builder
+            .send()
+            .await
+            .map_err(|e| FetcherError::NetworkError(format!("HTTP request failed: {e}")))
+    }
+
+    pub(crate) async fn map_error_status(&self, url: &str, resp: HttpResponse) -> FetcherError {
         let status = resp.status();
         let code = status.as_u16();
         let headers = resp.headers().clone();

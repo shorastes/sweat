@@ -1160,7 +1160,7 @@ priv fn list_skill_dirs(root: str, rel_skills_dir: str) -> Vec<str> needs { std.
 }
 
 /// Scans project + machine-global roots (including Windows user home under WSL2) for the
-/// 12 supported agent targets and reports detected skills and MCP servers for each.
+/// 13 supported agent targets and reports detected skills and MCP servers for each.
 pub fn detect_agents(home: str, project_dir: str) -> Vec<DetectedAgent> needs { std.sys.Fs, std.sys.Env } {
     let norm_home = normalize_slashes(home.trim())
     let norm_project = normalize_slashes(project_dir.trim())

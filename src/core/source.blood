@@ -21,6 +21,50 @@ pub fn is_mcp_scheme(scheme: str) -> bool {
 }
 
 /// Checks whether a repository path looks like a known single file to fetch via `fetch_file`.
+/// True for the entry file of a skill package (\`skills/<name>/SKILL.md\`). Installing only the
+/// file would drop its \`references/\` and \`examples/\`, so such a path is fetched as its directory.
+pub fn is_skill_entry_file(path: str) -> bool {
+    let parts = path.replace("\\", "/").split("/")
+    let last = ""
+    for p in parts {
+        if !p.is_empty() {
+            last = p.clone()
+        }
+    }
+    let lower = to_ascii_lower(last)
+    if lower == "skill.md" {
+        return true
+    }
+    // AGENTS.md / CLAUDE.md inside a skills/ directory are also skill entry points.
+    let lower_path = to_ascii_lower(path.replace("\\", "/"))
+    (lower == "agents.md" || lower == "claude.md") && lower_path.contains("skills/")
+}
+
+/// Returns the parent directory of a slash path ("" when the path has no directory part).
+pub fn path_parent_of(path: str) -> str {
+    let norm = path.replace("\\", "/")
+    let trimmed = trim_char(norm, 47u8)
+    let idx = trimmed.rfind("/") catch {
+        NotFound { .. } => {
+            return ""
+        }
+    }
+    let start = if idx <= trimmed.len() { idx } else { 0u64 }
+    trimmed[0..start].clone()
+}
+
+/// Path to fetch for a GitHub sub-path: a skill entry file (skills/<name>/SKILL.md) resolves to
+/// its directory, so the whole skill package (references, examples) is installed.
+pub fn package_path_for(sub_path: str) -> str {
+    if !sub_path.is_empty() && is_skill_entry_file(sub_path) {
+        let parent = trim_char(path_parent_of(sub_path), 47u8)
+        if !parent.is_empty() {
+            return parent
+        }
+    }
+    sub_path.clone()
+}
+
 pub fn is_known_file_path(path: str) -> bool {
     let lower = to_ascii_lower(path)
     lower.ends_with(".md")
@@ -562,8 +606,11 @@ pub fn parse_source(input: str) -> ParsedSource fails { CoreError } {
         fail .InvalidArgs { message: "invalid GitHub source '$raw': path traversal '..' is not allowed" }
     }
 
-    let slug = derive_slug(repo, sub_path)
-    let direct_file = !sub_path.is_empty() && is_known_file_path(sub_path)
+    // A skill entry file (skills/<name>/SKILL.md) is installed as its whole directory, so the
+    // companion references/ and examples/ come along. Other files stay single-file packages.
+    let pkg_path = package_path_for(sub_path)
+    let slug = derive_slug(repo, pkg_path)
+    let direct_file = !pkg_path.is_empty() && is_known_file_path(pkg_path)
 
     ParsedSource {
         is_github: true,
@@ -573,7 +620,7 @@ pub fn parse_source(input: str) -> ParsedSource fails { CoreError } {
         owner,
         repo,
         git_ref,
-        path: sub_path,
+        path: pkg_path,
         slug,
         is_direct_file: direct_file,
     }

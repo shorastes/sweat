@@ -4,6 +4,7 @@ pub mod detect;
 pub mod image;
 pub mod protocol;
 pub mod router;
+pub mod selfupdate;
 
 use client::FetcherClient;
 use protocol::{parse_request, Response, ResponseData};

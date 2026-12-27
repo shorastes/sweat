@@ -22,6 +22,8 @@ pub enum Request {
     ProbeRouter(ProbeRouterRequest),
     ChatCompletion(ChatCompletionRequest),
     GenerateImage(GenerateImageRequest),
+    ReleaseCheck(ReleaseCheckRequest),
+    SelfUpdate(SelfUpdateRequest),
 }
 
 impl Request {
@@ -34,6 +36,8 @@ impl Request {
             Request::ProbeRouter(_) => "probe_router",
             Request::ChatCompletion(_) => "chat_completion",
             Request::GenerateImage(_) => "generate_image",
+            Request::ReleaseCheck(_) => "release_check",
+            Request::SelfUpdate(_) => "self_update",
         }
     }
 }
@@ -128,6 +132,26 @@ pub struct GenerateImageRequest {
     pub output_path: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct ReleaseCheckRequest {
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct SelfUpdateRequest {
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub repo: Option<String>,
+    #[serde(default)]
+    pub install_dir: String,
+    #[serde(default)]
+    pub current_version: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Response<T> {
     pub protocol: u32,
@@ -146,6 +170,8 @@ pub enum ResponseData {
     ProbeRouter(ProbeRouterData),
     ChatCompletion(ChatCompletionData),
     GenerateImage(GenerateImageData),
+    ReleaseCheck(ReleaseCheckData),
+    SelfUpdate(SelfUpdateData),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,6 +231,29 @@ pub struct GenerateImageData {
     pub mime_type: String,
     pub bytes: u64,
     pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseCheckData {
+    pub current_version: String,
+    pub latest_version: String,
+    pub available: bool,
+    pub release_url: String,
+    pub notes: String,
+    pub asset_name: String,
+    pub asset_url: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelfUpdateData {
+    pub previous_version: String,
+    pub installed_version: String,
+    pub install_dir: String,
+    pub updated_binaries: Vec<String>,
+    pub files_written: usize,
+    pub sha256: String,
+    pub restart_required: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -582,6 +631,29 @@ fn validate_request(req: &Request) -> Result<(), FetcherError> {
                             .to_string(),
                     ));
                 }
+            }
+            Ok(())
+        }
+        Request::ReleaseCheck(r) => {
+            if let Some(owner) = non_empty(&r.owner) {
+                validate_github_ident("owner", owner)?;
+            }
+            if let Some(repo) = non_empty(&r.repo) {
+                validate_github_ident("repo", repo)?;
+            }
+            Ok(())
+        }
+        Request::SelfUpdate(r) => {
+            if let Some(owner) = non_empty(&r.owner) {
+                validate_github_ident("owner", owner)?;
+            }
+            if let Some(repo) = non_empty(&r.repo) {
+                validate_github_ident("repo", repo)?;
+            }
+            if r.install_dir.trim().is_empty() {
+                return Err(FetcherError::InvalidRequest(
+                    "self_update requires non-empty install_dir".to_string(),
+                ));
             }
             Ok(())
         }

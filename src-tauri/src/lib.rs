@@ -636,6 +636,11 @@ fn spawn_native_sidecar(
     if let Some(fetcher) = cfg.fetcher.as_deref() {
         cmd.arg("--fetcher").arg(path_to_forward_slash_arg(fetcher));
     }
+    if let Some(bin_dir) = binary.parent() {
+        if !bin_dir.as_os_str().is_empty() {
+            cmd.env("SWEAT_INSTALL_DIR", path_to_forward_slash_arg(bin_dir));
+        }
+    }
 
     cmd.stdin(Stdio::null());
     if cfg!(debug_assertions) {
@@ -716,6 +721,13 @@ fn spawn_wsl_sidecar(app: &AppHandle, port: u16, cfg: &SidecarLaunchConfig) -> O
         discover_fetcher_for_wsl(app).and_then(|p| windows_path_to_wsl(&p))
     {
         cmd.args(["--fetcher", &wsl_fetcher]);
+    }
+    if let Some(wsl_bin) = windows_path_to_wsl(Path::new(&wsl_bin)) {
+        if let Some(dir) = wsl_bin.rsplit_once('/').map(|(d, _)| d.to_string()) {
+            if !dir.is_empty() {
+                cmd.env("SWEAT_INSTALL_DIR", dir);
+            }
+        }
     }
 
     cmd.stdin(Stdio::null());

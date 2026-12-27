@@ -1,7 +1,7 @@
 namespace sweat.adapters
 
-/// Comma-separated list of all 12 supported sync provider target IDs.
-pub const SUPPORTED_TARGETS_LIST: str = "opencode, codex, claude, antigravity, hermes, cursor, grok, zcode, windsurf, copilot, gemini, cline"
+/// Comma-separated list of all 13 supported sync provider target IDs.
+pub const SUPPORTED_TARGETS_LIST: str = "opencode, codex, claude, antigravity, hermes, cursor, grok, zcode, windsurf, copilot, gemini, cline, harness"
 
 priv const CURSOR_MDC_FRONTMATTER: str = "---\ndescription: Sweat Hub managed project instructions\nalwaysApply: true\n---"
 
@@ -41,7 +41,7 @@ priv fn lower_trim(s: str) -> str {
 }
 
 /// Normalizes friendly agent names/aliases (e.g. "Claude Code") to canonical target IDs.
-/// Returns "" when the name is not one of the 12 supported targets.
+/// Returns "" when the name is not one of the 13 supported targets.
 pub fn canonical_target(raw: str) -> str {
     let t = lower_trim(raw)
     if t == "opencode" || t == "open-code" || t == "open_code" || t == "open code" {
@@ -79,6 +79,9 @@ pub fn canonical_target(raw: str) -> str {
     }
     if t == "cline" {
         return "cline"
+    }
+    if t == "harness" || t == "sweat-harness" || t == "sweat_harness" || t == "sweat harness" || t == "sweat harness (rust)" {
+        return "harness"
     }
     ""
 }
@@ -193,6 +196,15 @@ pub fn target_layout(target: str) -> TargetLayout {
             mcp_path: ".cline/mcp.json",
         }
     }
+    if target == "harness" {
+        return TargetLayout {
+            target: "harness",
+            instructions_file: "global.yaml",
+            skills_dir: "packages",
+            plugins_dir: "",
+            mcp_path: "global.yaml",
+        }
+    }
     TargetLayout {
         target: target.clone(),
         instructions_file: "",
@@ -228,6 +240,8 @@ pub fn target_detect_markers(target: str) -> Vec<str> {
         [".gemini"]
     } else if target == "cline" {
         [".cline", ".clinerules"]
+    } else if target == "harness" {
+        [".sweat/global.yaml", ".sweat/packages", "sweat-harness"]
     } else {
         []
     }
@@ -241,6 +255,8 @@ pub fn target_skills_dirs(target: str) -> Vec<str> {
         [".agents/skills", ".codex/skills"]
     } else if target == "antigravity" {
         [".agents/skills", ".gemini/antigravity/skills", ".gemini/config/skills"]
+    } else if target == "harness" {
+        [".sweat/packages"]
     } else {
         let dir = target_layout(target).skills_dir
         if dir.is_empty() { [] } else { [dir] }
@@ -258,6 +274,8 @@ pub fn target_mcp_paths(target: str) -> Vec<str> {
         ]
     } else if target == "antigravity" {
         [".gemini/antigravity/mcp_config.json", ".gemini/config/mcp_config.json"]
+    } else if target == "harness" {
+        [".sweat/global.yaml"]
     } else {
         let path = target_layout(target).mcp_path
         if path.is_empty() { [] } else { [path] }
@@ -276,13 +294,15 @@ pub fn target_instruction_files(target: str) -> Vec<str> {
         [".agents/rules/sweat.md", "AGENTS.md"]
     } else if target == "gemini" {
         ["GEMINI.md", ".gemini/GEMINI.md"]
+    } else if target == "harness" {
+        [".sweat/global.yaml"]
     } else {
         let file = target_layout(target).instructions_file
         if file.is_empty() { [] } else { [file] }
     }
 }
 
-/// Ordered list of all 12 canonical target IDs.
+/// Ordered list of all 13 canonical target IDs.
 pub fn all_targets() -> Vec<str> {
     [
         "opencode",
@@ -297,10 +317,11 @@ pub fn all_targets() -> Vec<str> {
         "copilot",
         "gemini",
         "cline",
+        "harness",
     ]
 }
 
-/// Returns true if `target` (already trimmed & ASCII-lowercased) is one of the 12 supported sync providers.
+/// Returns true if `target` (already trimmed & ASCII-lowercased) is one of the 13 supported sync providers.
 pub fn is_supported_target(target: str) -> bool {
     target == "opencode"
         || target == "codex"
@@ -314,9 +335,10 @@ pub fn is_supported_target(target: str) -> bool {
         || target == "copilot"
         || target == "gemini"
         || target == "cline"
+        || target == "harness"
 }
 
-/// Dispatches sync to any of the 12 supported agent adapters by canonical lowercase target ID.
+/// Dispatches sync to any of the 13 supported agent adapters by canonical lowercase target ID.
 pub fn sync_target(
     target: str,
     manifest: sweat.types.Manifest,
@@ -358,6 +380,9 @@ pub fn sync_target(
     }
     if target == "cline" {
         return sync_cline(manifest, packages_dir, project_dir)?
+    }
+    if target == "harness" {
+        return sync_harness(manifest, packages_dir, project_dir)?
     }
     fail std.sys.IoError { kind: .Invalid, path: target.clone() }
 }

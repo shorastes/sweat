@@ -1,0 +1,115 @@
+namespace sweat.adapters
+
+/// Returns the Sweat Harness root (`~/.sweat`): the parent of the Hub packages directory, the
+/// same folder the harness reads its `global.yaml`, `packages/` and `profiles/` from.
+pub fn harness_root_dir(packages_dir: str) -> str {
+    path_parent(packages_dir)
+}
+
+/// Exports the manifest into the files the Sweat Harness (Rust companion) actually reads:
+/// - `global.yaml` (skills, instructions, mcp_servers, workers, routers, image_workers)
+/// - `packages/<id>/SKILL.md` for every enabled skill and instruction, so the harness's dynamic
+///   context loader can find their content regardless of the Hub's ref-scoped package layout.
+pub fn sync_harness(
+    manifest: sweat.types.Manifest,
+    packages_dir: str,
+    project_dir: str,
+) -> sweat.types.SyncSummary needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let root = harness_root_dir(packages_dir)
+    let files_written: Vec<str> = []
+    let warnings: Vec<str> = []
+
+    ensure_dir(root)?
+    let global_path = path_join(root, "global.yaml")
+    let rendered = sweat.core.emit_manifest(manifest)
+    std.sys.write_text(global_path, rendered)?
+    files_written.push("global.yaml")
+
+    let instructions_synced: u64 = 0
+    let skills_synced: u64 = 0
+
+    for item in manifest.instructions {
+        if !item.enabled {
+            continue
+        }
+        validate_item_id(item.id)?
+        let body = read_instruction_content(item, packages_dir, project_dir)?
+        let dest_dir = path_join(path_join(root, "packages"), item.id)
+        ensure_dir(dest_dir)?
+        std.sys.write_text(path_join(dest_dir, "SKILL.md"), body)?
+        files_written.push(path_join(path_join("packages", item.id), "SKILL.md"))
+        instructions_synced += 1u64
+    }
+
+    for item in manifest.skills {
+        if !item.enabled {
+            continue
+        }
+        validate_item_id(item.id)?
+        let body = read_skill_body(item, packages_dir, project_dir)?
+        let dest_dir = path_join(path_join(root, "packages"), item.id)
+        ensure_dir(dest_dir)?
+        std.sys.write_text(path_join(dest_dir, "SKILL.md"), body)?
+        files_written.push(path_join(path_join("packages", item.id), "SKILL.md"))
+        skills_synced += 1u64
+    }
+
+    let mcp_servers_synced: u64 = 0
+    for srv in manifest.mcp_servers {
+        if srv.enabled {
+            mcp_servers_synced += 1u64
+        }
+    }
+    // Only the materialized SKILL.md is ours: the Hub package cache lives in packages/<id>/<ref>/
+    // and must survive disabling, so re-enabling works offline.
+    for item in manifest.skills {
+        if item.enabled {
+            continue
+        }
+        let ok_id = try {
+            validate_item_id(item.id)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if ok_id {
+            let stub = path_join(path_join(path_join(root, "packages"), item.id), "SKILL.md")
+            if std.sys.Fs.exists(stub)? {
+                std.sys.Fs.remove_tree(stub)?
+            }
+        }
+    }
+
+    sweat.types.SyncSummary {
+        target: "harness",
+        instructions_synced: instructions_synced,
+        skills_synced: skills_synced,
+        plugins_synced: 0u64,
+        mcp_servers_synced: mcp_servers_synced,
+        files_written: files_written,
+        warnings: warnings,
+    }
+}
+
+/// Reads the markdown body of a skill: the hub package's `SKILL.md` (whatever its ref folder)
+/// or the generated stub when the package is not materialized yet.
+priv fn read_skill_body(
+    item: sweat.types.PackageItem,
+    packages_dir: str,
+    project_dir: str,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let pkg_dir = resolve_pkg_dir(packages_dir, item)?
+    if is_file(path_join(pkg_dir, "SKILL.md"))? {
+        return std.sys.Fs.read_text(path_join(pkg_dir, "SKILL.md"))?
+    }
+    if !item.entrypoint.is_empty() && is_file(path_join(pkg_dir, item.entrypoint))? {
+        return std.sys.Fs.read_text(path_join(pkg_dir, item.entrypoint))?
+    }
+    if is_file(pkg_dir)? {
+        return std.sys.Fs.read_text(pkg_dir)?
+    }
+    if !item.path.is_empty() && is_file(path_join(project_dir, item.path))? {
+        return std.sys.Fs.read_text(path_join(project_dir, item.path))?
+    }
+    render_skill_stub(item)
+}

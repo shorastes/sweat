@@ -26,6 +26,11 @@ priv const ROUTE_API_CATEGORIES: u32 = 23u32
 priv const ROUTE_V1_MODELS: u32 = 30u32
 priv const ROUTE_V1_CHAT_COMPLETIONS: u32 = 31u32
 priv const ROUTE_V1_MESSAGES: u32 = 32u32
+priv const ROUTE_API_TOGGLE_ALL: u32 = 24u32
+priv const ROUTE_API_HARNESS_AGENTS_INSTALL: u32 = 25u32
+priv const ROUTE_API_HARNESS_AGENTS_DELETE: u32 = 26u32
+priv const ROUTE_API_APP_UPDATE_CHECK: u32 = 27u32
+priv const ROUTE_API_APP_UPDATE_APPLY: u32 = 28u32
 priv const ROUTE_STATIC: u32 = 100u32
 
 /// CLI options for `sweat ui`.
@@ -109,6 +114,21 @@ pub struct ToggleData {
     pub id: str
     pub kind: str
     pub enabled: bool
+}
+
+/// One item changed by `POST /api/toggle-all`.
+@derive(std.Json, Eq, Show)
+pub struct ToggleAllItem {
+    pub kind: str
+    pub id: str
+}
+
+/// Payload returned by `POST /api/toggle-all`: every installed item was set to `enabled`.
+@derive(std.Json, Eq, Show)
+pub struct ToggleAllData {
+    pub enabled: bool
+    pub updated: u64
+    pub items: Vec<ToggleAllItem>
 }
 
 /// Single registry entry returned by `GET /api/search`.
@@ -315,6 +335,41 @@ pub struct HarnessForgeApiData {
     pub content: str
 }
 
+/// Payload returned by `POST /api/harness/agents/install` and `DELETE /api/harness/agents`.
+@derive(std.Json, Eq, Show)
+pub struct HarnessAgentApiData {
+    pub name: str
+    pub path: str
+    pub installed: bool
+    pub removed: bool
+}
+
+/// Payload returned by `GET /api/app/update/check`.
+@derive(std.Json, Eq, Show)
+pub struct AppUpdateCheckData {
+    pub current_version: str
+    pub latest_version: str
+    pub available: bool
+    pub release_url: str
+    pub notes: str
+    pub asset_name: str
+    pub asset_url: str
+    pub size: u64
+    pub install_dir: str
+}
+
+/// Payload returned by `POST /api/app/update/apply`.
+@derive(std.Json, Eq, Show)
+pub struct AppUpdateApplyData {
+    pub previous_version: str
+    pub installed_version: str
+    pub install_dir: str
+    pub updated_binaries: Vec<str>
+    pub files_written: u64
+    pub sha256: str
+    pub restart_required: bool
+}
+
 /// Payload returned by `POST /api/harness/publish-bundle`.
 @derive(std.Json, Eq, Show)
 pub struct HarnessPublishBundleApiData {
@@ -366,6 +421,11 @@ priv struct HarnessForgeRequest {
 }
 
 @derive(std.Json)
+priv struct HarnessAgentInstallRequest {
+    pub source: Option<str> = .None
+}
+
+@derive(std.Json)
 priv struct HarnessPublishBundleRequest {
     pub name: Option<str> = .None
 }
@@ -403,6 +463,12 @@ priv struct ToggleRequest {
 }
 
 @derive(std.Json)
+priv struct ToggleAllRequest {
+    pub enabled: bool
+    pub kinds: Vec<str> = []
+}
+
+@derive(std.Json)
 priv struct AddRequest {
     pub source: str
 }
@@ -415,6 +481,11 @@ priv struct SyncRequest {
 @derive(std.Json)
 priv struct UpdateRequest {
     pub url: str = ""
+}
+
+@derive(std.Json, Copy)
+priv struct AppUpdateApplyRequest {
+    pub confirm: bool = false
 }
 
 @derive(std.Json)
@@ -1229,6 +1300,89 @@ priv fn handle_toggle(cfg: UiConfig, req: http.Request) -> http.Response needs {
     })
 }
 
+/// Sets every installed item (skills, instructions, plugins and MCP servers) to `enabled` in
+/// one pass, so the UI can offer a single "Disable all" / "Enable all" action.
+priv fn handle_toggle_all(cfg: UiConfig, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let body_str = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return err_response(400u16, "INVALID_UTF8", "request body must be valid UTF-8")
+    }
+    let payload: ToggleAllRequest = if body_str.trim().is_empty() {
+        ToggleAllRequest { enabled: false, kinds: [] }
+    } else {
+        std.json.decode<ToggleAllRequest>(body_str) catch {
+            std.json.Bad { .. } => {
+                return err_response(400u16, "INVALID_JSON", "expected JSON body {\"enabled\": true|false}")
+            }
+        }
+    }
+    let want: Vec<str> = []
+    if payload.kinds.is_empty() {
+        want.push("instruction")
+        want.push("skill")
+        want.push("plugin")
+        want.push("mcp")
+    } else {
+        for k in payload.kinds {
+            let norm = sweat.core.to_ascii_lower(k.trim())
+            if norm != "skill" && norm != "instruction" && norm != "plugin" && norm != "mcp" {
+                return err_response(400u16, "INVALID_KIND", "unsupported item kind '$norm'")
+            }
+            push_unique_str(mut want, norm)
+        }
+    }
+
+    let manifest = sweat.core.read_manifest_file(cfg.opts.manifest_path) catch {
+        err => return core_error_response(err)
+    }
+
+    let items: Vec<ToggleAllItem> = []
+    if has_str(want, "instruction") {
+        for i in 0..manifest.instructions.len() {
+            if manifest.instructions[i].enabled != payload.enabled {
+                manifest.instructions[i].enabled = payload.enabled
+                items.push(ToggleAllItem { kind: "instruction", id: manifest.instructions[i].id.clone() })
+            }
+        }
+    }
+    if has_str(want, "skill") {
+        for i in 0..manifest.skills.len() {
+            if manifest.skills[i].enabled != payload.enabled {
+                manifest.skills[i].enabled = payload.enabled
+                items.push(ToggleAllItem { kind: "skill", id: manifest.skills[i].id.clone() })
+            }
+        }
+    }
+    if has_str(want, "plugin") {
+        for i in 0..manifest.plugins.len() {
+            if manifest.plugins[i].enabled != payload.enabled {
+                manifest.plugins[i].enabled = payload.enabled
+                items.push(ToggleAllItem { kind: "plugin", id: manifest.plugins[i].id.clone() })
+            }
+        }
+    }
+    if has_str(want, "mcp") {
+        for i in 0..manifest.mcp_servers.len() {
+            if manifest.mcp_servers[i].enabled != payload.enabled {
+                manifest.mcp_servers[i].enabled = payload.enabled
+                items.push(ToggleAllItem { kind: "mcp", id: manifest.mcp_servers[i].id.clone() })
+            }
+        }
+    }
+    let updated = items.len()
+
+    if updated > 0u64 {
+        sweat.core.write_manifest_file(cfg.opts.manifest_path, manifest) catch {
+            err => return core_error_response(err)
+        }
+    }
+
+    ok_response(ToggleAllData {
+        enabled: payload.enabled,
+        updated: updated,
+        items: items,
+    })
+}
+
 priv fn handle_search(cfg: UiConfig, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env } {
     let params = request_query_params(req)
     let q = (query_param(params, "q") ?? "").trim()
@@ -1378,6 +1532,7 @@ priv fn target_display_name(target: str) -> str {
     if target == "copilot" { return "GitHub Copilot" }
     if target == "gemini" { return "Gemini CLI" }
     if target == "cline" { return "Cline" }
+    if target == "harness" { return "Sweat Harness" }
     target.clone()
 }
 
@@ -1849,6 +2004,156 @@ priv fn handle_harness_forge(cfg: UiConfig, req: http.Request) -> http.Response 
     })
 }
 
+/// Resolves the directory that holds the installed Sweat binaries (where this server was launched from).
+priv fn resolve_install_dir(cfg: UiConfig) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("SWEAT_INSTALL_DIR") is .Some(explicit) {
+        if !explicit.trim().is_empty() {
+            return sweat.core.normalize_slashes(explicit.trim())
+        }
+    }
+    let candidate: Option<str> = .None
+    if std.os.argv0_bytes() is .Some(argv0_bytes) {
+        let argv0_opt: Option<str> = try { .Some(std.text.from_utf8_slice(argv0_bytes.view_of())?) } catch { std.Malformed { .. } => .None }
+        if argv0_opt is .Some(argv0) {
+            let exe_path = sweat.core.normalize_slashes(argv0)
+            let parent_opt: Option<str> = try { .Some(std.path.parent(exe_path)?) } catch { NotFound { .. } => .None }
+            if parent_opt is .Some(parent) {
+                if !parent.is_empty() && parent != "." {
+                    candidate = .Some(parent)
+                }
+            }
+        }
+    }
+    match candidate {
+        .Some(dir) => dir,
+        .None => {
+            // argv0 was relative (e.g. "./sweat-hub"): resolve against the current directory.
+            if std.sys.Env.var("PWD") is .Some(pwd) {
+                if !pwd.trim().is_empty() {
+                    return sweat.core.normalize_slashes(pwd.trim())
+                }
+            }
+            let home = (try sweat.core.resolve_home_dir(cfg.opts)).ok() ?? ""
+            if home.is_empty() { "." } else { home }
+        },
+    }
+}
+
+/// Checks GitHub Releases for a newer Sweat Hub build via `sweat-fetcher`.
+priv fn handle_app_update_check(cfg: UiConfig) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let fetcher_path = sweat.core.resolve_fetcher_path(cfg.opts.fetcher_path) catch {
+        err => return core_error_response(err)
+    }
+    let info = sweat.core.fetcher_release_check(fetcher_path, "", "") catch {
+        err => return core_error_response(err)
+    }
+    let install_dir = resolve_install_dir(cfg)
+    let current_trimmed = info.current_version.trim()
+    let current = if current_trimmed.starts_with("v") { current_trimmed[1..current_trimmed.len()].clone() } else { current_trimmed.clone() }
+    ok_response(AppUpdateCheckData {
+        current_version: current,
+        latest_version: info.latest_version,
+        available: info.available,
+        release_url: info.release_url,
+        notes: info.notes,
+        asset_name: info.asset_name,
+        asset_url: info.asset_url,
+        size: info.size,
+        install_dir,
+    })
+}
+
+/// Downloads and installs the latest Sweat Hub release into the install directory via `sweat-fetcher`.
+/// Requires `{"confirm":true}`; the fetcher verifies SHA-256 before replacing any binary.
+priv fn handle_app_update_apply(cfg: UiConfig, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let body_str = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return err_response(400u16, "INVALID_UTF8", "request body must be valid UTF-8")
+    }
+    let payload = std.json.decode<AppUpdateApplyRequest>(body_str) catch {
+        std.json.Bad { .. } => return err_response(400u16, "INVALID_JSON", "expected JSON body {\"confirm\":true}")
+    }
+    if !payload.confirm {
+        return err_response(400u16, "CONFIRMATION_REQUIRED", "app update requires {\"confirm\":true}")
+    }
+    let fetcher_path = sweat.core.resolve_fetcher_path(cfg.opts.fetcher_path) catch {
+        err => return core_error_response(err)
+    }
+    let install_dir = resolve_install_dir(cfg)
+    let params = sweat.core.SelfUpdateParams {
+        install_dir: install_dir.clone(),
+        current_version: sweat.core.SWEAT_VERSION,
+        owner: "",
+        repo: "",
+    }
+    let updated = sweat.core.fetcher_self_update(fetcher_path, params) catch {
+        sweat.core.CoreError.FetcherError { code, message, http_status, retryable } => {
+            if code == "INVALID_REQUEST" && message.contains("already up to date") {
+                return err_response(409u16, "ALREADY_UP_TO_DATE", message)
+            }
+            return core_error_response(.FetcherError { code, message, http_status, retryable })
+        },
+        err => return core_error_response(err),
+    }
+    ok_response(AppUpdateApplyData {
+        previous_version: updated.previous_version,
+        installed_version: updated.installed_version,
+        install_dir: updated.install_dir,
+        updated_binaries: updated.updated_binaries,
+        files_written: updated.files_written,
+        sha256: updated.sha256,
+        restart_required: updated.restart_required,
+    })
+}
+
+/// Installs one custom agent (a Harness profile) from a registry id or a github: locator.
+priv fn handle_harness_agent_install(cfg: UiConfig, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let body_str = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return err_response(400u16, "INVALID_UTF8", "request body must be valid UTF-8")
+    }
+    let payload = std.json.decode<HarnessAgentInstallRequest>(body_str) catch {
+        std.json.Bad { .. } => return err_response(400u16, "INVALID_JSON", "expected JSON body {\"source\":\"...\"}")
+    }
+    let source = (payload.source ?? "").trim()
+    if source.is_empty() {
+        return err_response(400u16, "INVALID_REQUEST", "field 'source' cannot be empty")
+    }
+    let installed = sweat.harness.install_profile(cfg.opts, source) catch {
+        err => return core_error_response(err)
+    }
+    ok_response(HarnessAgentApiData {
+        name: installed.id,
+        path: installed.path,
+        installed: true,
+        removed: false,
+    })
+}
+
+/// Removes a custom agent (a Harness profile saved in <home>/profiles). Built-in profiles are read-only.
+priv fn handle_harness_agent_delete(cfg: UiConfig, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let params = request_query_params(req)
+    let id = (query_param(params, "id") ?? "").trim()
+    if id.is_empty() || id.contains("/") || id.contains("\\") || id.contains("..") {
+        return err_response(400u16, "INVALID_REQUEST", "query parameter 'id' must be a profile name")
+    }
+    let home = sweat.core.resolve_home_dir(cfg.opts) catch {
+        err => return core_error_response(err)
+    }
+    let dir = sweat.harness.profiles_dir(home)
+    let target = std.path.join(dir, "${id}.md")
+    if !sweat.core.fs_exists(target) {
+        return err_response(404u16, "NOT_FOUND", "custom agent '${id}' not found (built-in profiles cannot be removed)")
+    }
+    std.sys.Fs.remove_tree(target) catch {
+        std.sys.IoError { .. } => return err_response(500u16, "IO_ERROR", "failed to remove '${target}'")
+    }
+    ok_response(HarnessAgentApiData {
+        name: id,
+        path: target,
+        installed: false,
+        removed: true,
+    })
+}
+
 priv fn handle_harness_publish_bundle(cfg: UiConfig, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env } {
     let body_str = std.text.from_utf8_slice(req.body_bytes()) catch {
         std.Malformed { .. } => return err_response(400u16, "INVALID_UTF8", "request body must be valid UTF-8")
@@ -2043,6 +2348,7 @@ pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/api/items", ROUTE_API_ITEMS)?
     b.add(.Get, "/api/item/content", ROUTE_API_ITEM_CONTENT)?
     b.add(.Post, "/api/toggle", ROUTE_API_TOGGLE)?
+    b.add(.Post, "/api/toggle-all", ROUTE_API_TOGGLE_ALL)?
     b.add(.Get, "/api/search", ROUTE_API_SEARCH)?
     b.add(.Get, "/api/categories", ROUTE_API_CATEGORIES)?
     b.add(.Post, "/api/add", ROUTE_API_ADD)?
@@ -2057,6 +2363,10 @@ pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/api/harness/run", ROUTE_API_HARNESS_RUN)?
     b.add(.Get, "/api/harness/profiles", ROUTE_API_HARNESS_PROFILES)?
     b.add(.Post, "/api/harness/forge", ROUTE_API_HARNESS_FORGE)?
+    b.add(.Post, "/api/harness/agents/install", ROUTE_API_HARNESS_AGENTS_INSTALL)?
+    b.add(.Delete, "/api/harness/agents", ROUTE_API_HARNESS_AGENTS_DELETE)?
+    b.add(.Get, "/api/app/update/check", ROUTE_API_APP_UPDATE_CHECK)?
+    b.add(.Post, "/api/app/update/apply", ROUTE_API_APP_UPDATE_APPLY)?
     b.add(.Post, "/api/harness/publish-bundle", ROUTE_API_HARNESS_PUBLISH_BUNDLE)?
     b.add(.Post, "/api/harness/rollback", ROUTE_API_HARNESS_ROLLBACK)?
     b.add(.Post, "/api/images/generate", ROUTE_API_IMAGES_GENERATE)?
@@ -2088,6 +2398,7 @@ pub fn handle_request(
         ROUTE_API_ITEMS => handle_items(ready_cfg),
         ROUTE_API_ITEM_CONTENT => handle_item_content(ready_cfg, req),
         ROUTE_API_TOGGLE => handle_toggle(ready_cfg, req),
+        ROUTE_API_TOGGLE_ALL => handle_toggle_all(ready_cfg, req),
         ROUTE_API_SEARCH => handle_search(ready_cfg, req),
         ROUTE_API_CATEGORIES => handle_categories(ready_cfg),
         ROUTE_API_ADD => handle_add(ready_cfg, req),
@@ -2102,6 +2413,10 @@ pub fn handle_request(
         ROUTE_API_HARNESS_RUN => handle_harness_run(ready_cfg, req),
         ROUTE_API_HARNESS_PROFILES => handle_harness_profiles(ready_cfg),
         ROUTE_API_HARNESS_FORGE => handle_harness_forge(ready_cfg, req),
+        ROUTE_API_HARNESS_AGENTS_INSTALL => handle_harness_agent_install(ready_cfg, req),
+        ROUTE_API_HARNESS_AGENTS_DELETE => handle_harness_agent_delete(ready_cfg, req),
+        ROUTE_API_APP_UPDATE_CHECK => handle_app_update_check(ready_cfg),
+        ROUTE_API_APP_UPDATE_APPLY => handle_app_update_apply(ready_cfg, req),
         ROUTE_API_HARNESS_PUBLISH_BUNDLE => handle_harness_publish_bundle(ready_cfg, req),
         ROUTE_API_HARNESS_ROLLBACK => handle_harness_rollback(ready_cfg, req),
         ROUTE_API_IMAGES_GENERATE => handle_images_generate(ready_cfg, req),
@@ -2274,7 +2589,11 @@ pub fn serve_ui(
         http.serve_on_signals(
             listener,
             signals,
-            http.ServeOptions { addr: bind_addr },
+            http.ServeOptions {
+                addr: bind_addr,
+                // Local server: allow long requests (self-update download) without a 408.
+                config: http.Config { idle_ms: 900000u64, write_ms: 120000u64 },
+            },
             { _ => http.TickAction.Continue },
         ) catch {
             std.sys.IoError { .. } => {

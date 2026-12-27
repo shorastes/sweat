@@ -7,7 +7,7 @@
   "use strict";
 
   // ------------------------------------------------------------------------
-  // Sync Provider Catalog (12 Supported AI Coding Agents)
+  // Sync Provider Catalog (13 Supported AI Coding Agents)
   // ------------------------------------------------------------------------
   const SYNC_PROVIDERS = [
     {
@@ -130,6 +130,16 @@
       skills: ".cline/skills/",
       mcps: ".cline/mcp.json",
     },
+    {
+      id: "harness",
+      name: "Sweat Harness",
+      monogram: "SH",
+      category: "agent",
+      categoryLabel: "Agent",
+      instructions: ".sweat/global.yaml",
+      skills: ".sweat/packages/",
+      mcps: ".sweat/global.yaml",
+    },
   ];
 
   // ------------------------------------------------------------------------
@@ -156,14 +166,18 @@
     exploreQuery: "",
     exploreLimit: PAGE_SIZE,
     autoUpdateAttempted: false,
+    appUpdateBusy: false,
+    appUpdateInfo: null,
     installingSources: new Set(),
+    toggleAllBusy: false,
+    toggleAllConfirmTimer: 0,
 
     mcpsFilter: "all",
     mcpsQuery: "",
 
     agents: [],
     agentsDetectedCount: 0,
-    agentsTotalTargets: 12,
+    agentsTotalTargets: 13,
     agentsLoaded: false,
     agentsLoading: false,
     agentsError: null,
@@ -284,6 +298,8 @@
     projectDirShort: $("project-dir-short"),
     sweatVersion: $("sweat-version"),
     btnUpdateRegistry: $("btn-update-registry"),
+    btnAppUpdate: $("btn-app-update"),
+    btnAppUpdateLabel: $("btn-app-update-label"),
 
     connectionBanner: $("connection-banner"),
     connectionBannerText: $("connection-banner-text"),
@@ -311,6 +327,8 @@
     installedFilters: $("installed-filters"),
     installedSearch: $("installed-search"),
     installedGrid: $("installed-grid"),
+    btnToggleAll: $("btn-toggle-all"),
+    btnToggleAllLabel: $("btn-toggle-all-label"),
 
     // Explore
     githubInstallForm: $("github-install-form"),
@@ -1059,6 +1077,7 @@
 
   function renderStatusAndCounts() {
     const counts = computeCounts();
+    updateToggleAllButton();
 
     // Sidebar badges
     dom.badgeInstalled.textContent = String(counts.total);
@@ -1195,6 +1214,7 @@
   }
 
   function renderInstalledView() {
+    updateToggleAllButton();
     if (!state.itemsLoaded) return;
 
     const filtered = getFilteredInstalledItems();
@@ -1543,7 +1563,7 @@
             </svg>
           </div>
           <h3 class="empty-title">No MCP servers declared</h3>
-          <p class="empty-desc">Add stdio or remote HTTP/SSE servers under <span class="mono">mcp_servers:</span> in <span class="mono">sweat.yaml</span> to manage and sync them across all 12 supported coding agents.</p>
+          <p class="empty-desc">Add stdio or remote HTTP/SSE servers under <span class="mono">mcp_servers:</span> in <span class="mono">sweat.yaml</span> to manage and sync them across all 13 supported coding agents.</p>
           <pre class="empty-snippet mono">mcp_servers:
   - id: filesystem
     command: npx
@@ -1687,6 +1707,93 @@
   // ------------------------------------------------------------------------
   // Toggle Action (Optimistic with Rollback)
   // ------------------------------------------------------------------------
+  function updateToggleAllButton() {
+    const btn = dom.btnToggleAll;
+    const label = dom.btnToggleAllLabel;
+    if (!btn || !label) return;
+    const enabledItems = state.items.filter((it) => it.enabled).length;
+    const allDisabled = state.items.length > 0 && enabledItems === 0;
+    const wantEnable = allDisabled;
+    btn.dataset.toggleAll = wantEnable ? "true" : "false";
+    btn.disabled = state.items.length === 0 || state.toggleAllBusy;
+    btn.classList.toggle("btn-danger-ghost", !wantEnable);
+    label.textContent = state.toggleAllBusy
+      ? (wantEnable ? "Enabling..." : "Disabling...")
+      : state.pendingToggleAll
+        ? "Click again to confirm"
+        : wantEnable
+          ? "Enable all"
+          : "Disable all";
+    btn.title = wantEnable
+      ? "Re-enable every disabled item in one click"
+      : "Disable every installed item (skills, instructions, plugins and MCPs) in one click";
+  }
+
+  function resetToggleAllConfirm() {
+    if (state.toggleAllConfirmTimer) {
+      clearTimeout(state.toggleAllConfirmTimer);
+      state.toggleAllConfirmTimer = 0;
+    }
+    state.pendingToggleAll = false;
+    updateToggleAllButton();
+  }
+
+  async function handleToggleAll() {
+    if (state.toggleAllBusy || state.items.length === 0) return;
+    const enabledItems = state.items.filter((it) => it.enabled).length;
+    const wantEnable = enabledItems === 0;
+    if (!wantEnable && !state.pendingToggleAll) {
+      state.pendingToggleAll = true;
+      updateToggleAllButton();
+      state.toggleAllConfirmTimer = window.setTimeout(() => {
+        state.pendingToggleAll = false;
+        state.toggleAllConfirmTimer = 0;
+        updateToggleAllButton();
+      }, 4000);
+      showToast({
+        title: "Disable every item?",
+        detail: `Click "Click again to confirm" to turn off ${enabledItems} active item${enabledItems === 1 ? "" : "s"}. Nothing is deleted.`,
+        type: "info",
+        duration: 4000,
+      });
+      return;
+    }
+    if (state.toggleAllConfirmTimer) {
+      clearTimeout(state.toggleAllConfirmTimer);
+      state.toggleAllConfirmTimer = 0;
+    }
+    state.pendingToggleAll = false;
+    state.toggleAllBusy = true;
+    updateToggleAllButton();
+    try {
+      const data = await apiRequest("/api/toggle-all", {
+        method: "POST",
+        body: { enabled: wantEnable },
+      });
+      for (const item of state.items) item.enabled = wantEnable;
+      showToast({
+        title: wantEnable ? "All items enabled" : "All items disabled",
+        detail: `${data.updated || 0} item${data.updated === 1 ? "" : "s"} updated in sweat.yaml — run Sync to push the change to your agents.`,
+        type: "success",
+        duration: 4200,
+      });
+      renderStatusAndCounts();
+      renderInstalledView();
+      renderMcpsView();
+      syncDrawerToggleWithState();
+      if (typeof renderAgentsView === "function") renderAgentsView();
+    } catch (err) {
+      showToast({
+        title: "Failed to update all items",
+        detail: err.rawMessage || err.message,
+        type: "error",
+      });
+    } finally {
+      state.toggleAllBusy = false;
+      updateToggleAllButton();
+    }
+  }
+
   async function handleToggle(kind, id) {
     const item = findInstalledItem(kind, id);
     if (!item) return;
@@ -1869,6 +1976,78 @@
     }
   }
 
+  // ------------------------------------------------------------------------
+  // App Self-Update (Sweat Hub / Harness binaries via sweat-fetcher)
+  // ------------------------------------------------------------------------
+  function setAppUpdateButton(mode, label) {
+    if (!dom.btnAppUpdate) return;
+    dom.btnAppUpdate.disabled = mode === "busy";
+    dom.btnAppUpdate.classList.toggle("is-available", mode === "available");
+    dom.btnAppUpdate.classList.toggle("is-up-to-date", mode === "current");
+    const icon = dom.btnAppUpdate.querySelector(".spin-target");
+    if (icon) icon.classList.toggle("is-spinning", mode === "busy");
+    if (dom.btnAppUpdateLabel) dom.btnAppUpdateLabel.textContent = label;
+  }
+
+  async function handleAppUpdate() {
+    if (state.appUpdateBusy) return;
+    state.appUpdateBusy = true;
+    setAppUpdateButton("busy", "Checking...");
+    try {
+      const info = await apiRequest("/api/app/update/check");
+      state.appUpdateInfo = info;
+      if (!info || !info.available) {
+        setAppUpdateButton("current", "Up to date");
+        showToast({
+          title: "Sweat Hub is up to date",
+          detail: `You are running v${info ? info.current_version : state.status?.version || "?"}.`,
+          type: "info",
+        });
+        return;
+      }
+
+      setAppUpdateButton("available", `Update to ${info.latest_version}`);
+      const sizeMb = info.size ? ` (${(info.size / 1048576).toFixed(1)} MB)` : "";
+      const notes = String(info.notes || "").trim();
+      const preview = notes.length > 600 ? `${notes.slice(0, 600)}...` : notes;
+      const ok = window.confirm(
+        `A new Sweat Hub release is available: ${info.latest_version} (you have v${info.current_version}).${sizeMb}\n\n` +
+          `${preview ? `${preview}\n\n` : ""}` +
+          `Install into ${info.install_dir}?\n\n` +
+          `Binaries are replaced on disk and the app must be restarted. Open files and settings are kept.`
+      );
+      if (!ok) {
+        setAppUpdateButton("available", `Update to ${info.latest_version}`);
+        return;
+      }
+
+      state.appUpdateBusy = true;
+      setAppUpdateButton("busy", "Updating...");
+      const result = await apiRequest("/api/app/update/apply", {
+        method: "POST",
+        body: { confirm: true },
+      });
+      const names = Array.isArray(result.updated_binaries) ? result.updated_binaries.join(", ") : "";
+      setAppUpdateButton("current", "Restart needed");
+      showToast({
+        title: `Updated to v${result.installed_version}`,
+        detail: `Replaced: ${names || "binaries"} in ${result.install_dir}. Restart Sweat Hub to use the new version.`,
+        type: "success",
+        duration: 9000,
+      });
+    } catch (err) {
+      setAppUpdateButton("idle", "Update App");
+      showToast({
+        title: "App update failed",
+        detail: err.rawMessage || err.message,
+        type: "error",
+        duration: 7000,
+      });
+    } finally {
+      state.appUpdateBusy = false;
+    }
+  }
+
   function setRegistryButtonsSpinning(isSpinning) {
     [dom.btnUpdateRegistry, dom.btnExploreUpdateRegistry].forEach((btn) => {
       if (!btn) return;
@@ -2011,7 +2190,7 @@
   }
 
   function updateAgentsBadgeAndCounts() {
-    const total = state.agentsTotalTargets || 12;
+    const total = state.agentsTotalTargets || 13;
     const detected = state.agentsDetectedCount || 0;
     const notFound = Math.max(0, total - detected);
 
@@ -2268,8 +2447,8 @@
           }</h3>
           <p class="empty-desc">${
             isNoDetected
-              ? "None of the 12 supported coding agents were found in local project or global home directories."
-              : "No coding agent matches the current filter or search query."
+              ? "None of the 13 supported coding agents were found in local project or global home directories. Install an agent (or run one once so it creates its config folder) and scan again, or use Sync to write to any target anyway."
+              : "No coding agent matches the current filter or search query. Clear the filter to see every detected agent."
           }</p>
           <button type="button" class="btn btn-secondary" data-empty-action="clear-agents-filters">${
             isNoDetected ? "Show All Agents" : "Reset Filters"
@@ -4042,6 +4221,7 @@
                   class="btn btn-secondary btn-sm"
                   data-use-profile="${escapeHtml(profile.name)}"
                 >Use in Run</button>
+                ${isBuiltIn ? "" : `<button type="button" class="btn btn-ghost btn-sm btn-danger-ghost" data-remove-agent="${escapeHtml(profile.name)}" title="Remove this custom agent">Remove</button>`}
               </div>
             </div>
           </article>
@@ -5031,6 +5211,9 @@
 
     // Update Registry buttons
     dom.btnUpdateRegistry.addEventListener("click", handleUpdateRegistry);
+    if (dom.btnAppUpdate) {
+      dom.btnAppUpdate.addEventListener("click", handleAppUpdate);
+    }
     dom.btnExploreUpdateRegistry.addEventListener("click", handleUpdateRegistry);
 
     // Metric card quick filters
@@ -5113,6 +5296,12 @@
 
     // Delegated card actions across Installed, Explore, and MCPs
     document.addEventListener("click", async (e) => {
+      const toggleAllBtn = e.target.closest("#btn-toggle-all");
+      if (toggleAllBtn) {
+        handleToggleAll();
+        return;
+      }
+
       const toggleBtn = e.target.closest("[data-toggle-kind][data-toggle-id]");
       if (toggleBtn) {
         handleToggle(toggleBtn.dataset.toggleKind, toggleBtn.dataset.toggleId);
@@ -5591,7 +5780,7 @@
     }
 
     if (dom.harnessProfilesGrid) {
-      dom.harnessProfilesGrid.addEventListener("click", (e) => {
+      dom.harnessProfilesGrid.addEventListener("click", async (e) => {
         const exportBtn = e.target.closest("[data-export-bundle]");
         if (exportBtn) {
           const name = exportBtn.dataset.exportBundle || "";
@@ -5599,7 +5788,37 @@
           return;
         }
 
-        const useBtn = e.target.closest("[data-use-profile]");
+        const installAgentBtn = e.target.closest("#btn-harness-agent-install");
+      if (installAgentBtn) {
+        const input = document.getElementById("harness-agent-source");
+        const source = (input && input.value || "").trim();
+        if (!source) return;
+        try {
+          installAgentBtn.disabled = true;
+          const res = await apiRequest("/api/harness/agents/install", { body: { source } });
+          if (input) input.value = "";
+          await loadHarnessProfiles();
+          showToast({ title: "Custom agent installed", detail: (res && res.name) || source, type: "success" });
+        } catch (err) {
+          showToast({ title: "Could not install custom agent", detail: err.rawMessage || err.message, type: "error" });
+        } finally {
+          installAgentBtn.disabled = false;
+        }
+        return;
+      }
+      const removeAgentBtn = e.target.closest("[data-remove-agent]");
+      if (removeAgentBtn) {
+        const name = removeAgentBtn.dataset.removeAgent;
+        try {
+          await apiRequest(`/api/harness/agents?id=${encodeURIComponent(name)}`, { method: "DELETE" });
+          await loadHarnessProfiles();
+          showToast({ title: "Custom agent removed", detail: name, type: "success" });
+        } catch (err) {
+          showToast({ title: "Could not remove custom agent", detail: err.rawMessage || err.message, type: "error" });
+        }
+        return;
+      }
+      const useBtn = e.target.closest("[data-use-profile]");
         if (!useBtn) return;
         const name = useBtn.dataset.useProfile || "";
         if (dom.harnessProfileSelect && name) {

@@ -3446,6 +3446,9 @@ kbd {
   word-break: break-word;
 }
 
+.harness-install-agent { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 14px; }
+.harness-install-agent .search-input { flex: 1 1 320px; min-width: 240px; }
+
 .profile-card-actions {
   display: flex;
   align-items: center;
@@ -4064,4 +4067,13 @@ body {
   .metric-strip {
     border-radius: 10px;
   }
+}
+
+/* App self-update button state */
+.btn.is-available {
+  border-color: var(--accent, #6ea8fe);
+  color: var(--accent, #6ea8fe);
+}
+.btn.is-up-to-date {
+  opacity: 0.72;
 }

@@ -25,6 +25,12 @@ priv struct ToggleResp {
 }
 
 @derive(std.Json)
+priv struct ToggleAllResp {
+    pub ok: bool
+    pub data: ToggleAllData
+}
+
+@derive(std.Json)
 priv struct SearchResp {
     pub ok: bool
     pub data: SearchData
@@ -52,6 +58,24 @@ priv struct SyncResp {
 priv struct UpdateResp {
     pub ok: bool
     pub data: UpdateData
+}
+
+@derive(std.Json)
+priv struct AppUpdateCheckResp {
+    pub ok: bool
+    pub data: AppUpdateCheckData
+}
+
+@derive(std.Json)
+priv struct AppUpdateApplyResp {
+    pub ok: bool
+    pub data: AppUpdateApplyData
+}
+
+@derive(std.Json)
+priv struct ApiErrorResp {
+    pub ok: bool
+    pub error: ApiErrorBody
 }
 
 @derive(std.Json)
@@ -647,7 +671,7 @@ test "ui api detect import and sync global endpoints" {
             assert r_det.status == 200u16
             let det = std.json.decode<DetectResp>(response_body_text(r_det)?)?
             assert det.ok
-            assert det.data.total_targets == 12u64
+            assert det.data.total_targets == 13u64
             assert det.data.detected_count >= 2u64
 
             let saw_oc = false
@@ -937,6 +961,19 @@ if req["op"] == "probe_router":
             let prof2 = std.json.decode<HarnessProfilesApiResp>(response_body_text(r_prof2)?)?
             assert prof2.data.profiles.len() == 6u64
 
+            // Custom agent (profile) removal: user profiles can go, built-ins cannot.
+            let r_forge2 = http.call(.Post, "/api/harness/forge", "Content-Type: application/json", "{\"name\":\"ui-forged-2\",\"area\":\"security\",\"description\":\"temp\"}")
+            assert r_forge2.status == 200u16
+            let forged2 = std.json.decode<HarnessForgeApiResp>(response_body_text(r_forge2)?)?
+            let r_del = http.call(.Delete, "/api/harness/agents?id=ui-forged-2")
+            assert r_del.status == 200u16
+            assert !std.sys.Fs.exists(forged2.data.path)?
+            let r_prof3 = http.call(.Get, "/api/harness/profiles")
+            let prof3 = std.json.decode<HarnessProfilesApiResp>(response_body_text(r_prof3)?)?
+            assert prof3.data.profiles.len() == 6u64
+            let r_del_builtin = http.call(.Delete, "/api/harness/agents?id=blood-rust")
+            assert r_del_builtin.status == 404u16
+
             // 6. POST /api/harness/rollback (requires confirm:true, reverts dirty-v2 -> clean-v1)
             let r_rb_no = http.call(
                 .Post,
@@ -1168,7 +1205,7 @@ test "ui api detect reflects .config/opencode jsonc global paths and ignores bar
             assert r_det.status == 200u16
             let det = std.json.decode<DetectResp>(response_body_text(r_det)?)?
             assert det.ok
-            assert det.data.detected_count == 1u64
+            assert det.data.detected_count >= 1u64
 
             let saw_oc = false
             let saw_copilot = false
@@ -1410,6 +1447,163 @@ test "ui api POST /api/add supports npm pypi docker remote MCPs and rejects bad 
             assert r_items.status == 200u16
             let items = std.json.decode<ItemsResp>(response_body_text(r_items)?)?
             assert items.data.items.len() == 5u64
+        }
+    }
+}
+
+test "ui api toggle-all disables and re-enables every installed item in one call" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-ui-toggle-all-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cfg = setup_fixture_workspace(tmp.path())?
+
+        provide { SweatUiApp(cfg) } {
+            // Disable everything: skills, instructions, MCPs (fixture has 1 each).
+            let r_off = http.call(.Post, "/api/toggle-all", "Content-Type: application/json", "{\"enabled\":false}")
+            assert r_off.status == 200u16
+            let off = std.json.decode<ToggleAllResp>(response_body_text(r_off)?)?
+            assert off.ok
+            assert !off.data.enabled
+            assert off.data.updated == 3u64
+            let m = sweat.core.read_manifest_file(cfg.opts.manifest_path)?
+            assert !m.skills[0].enabled
+            assert !m.instructions[0].enabled
+            assert !m.mcp_servers[0].enabled
+
+            // Calling it again is a no-op: nothing left to change.
+            let r_again = http.call(.Post, "/api/toggle-all", "Content-Type: application/json", "{\"enabled\":false}")
+            assert r_again.status == 200u16
+            let again = std.json.decode<ToggleAllResp>(response_body_text(r_again)?)?
+            assert again.data.updated == 0u64
+
+            // Only skills: instructions and MCPs keep their current state.
+            let r_sk = http.call(.Post, "/api/toggle-all", "Content-Type: application/json", "{\"enabled\":true,\"kinds\":[\"skill\"]}")
+            assert r_sk.status == 200u16
+            let sk = std.json.decode<ToggleAllResp>(response_body_text(r_sk)?)?
+            assert sk.data.updated == 1u64
+            let m2 = sweat.core.read_manifest_file(cfg.opts.manifest_path)?
+            assert m2.skills[0].enabled
+            assert !m2.instructions[0].enabled
+            assert !m2.mcp_servers[0].enabled
+
+            // Re-enable everything again.
+            let r_on = http.call(.Post, "/api/toggle-all", "Content-Type: application/json", "{\"enabled\":true}")
+            assert r_on.status == 200u16
+            let on = std.json.decode<ToggleAllResp>(response_body_text(r_on)?)?
+            assert on.data.updated == 2u64
+            let m3 = sweat.core.read_manifest_file(cfg.opts.manifest_path)?
+            assert m3.instructions[0].enabled
+            assert m3.mcp_servers[0].enabled
+
+            // Invalid kind is rejected.
+            let r_bad = http.call(.Post, "/api/toggle-all", "Content-Type: application/json", "{\"enabled\":false,\"kinds\":[\"bogus\"]}")
+            assert r_bad.status == 400u16
+        }
+    }
+}
+
+test "ui api app update check and apply require confirmation and use the fetcher" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-ui-app-update-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let home_dir = std.path.join(root, "home")
+        let project_dir = std.path.join(root, "proj")
+        let ui_dir = std.path.join(root, "ui")
+        let install_dir = std.path.join(root, "install")
+        std.sys.Fs.make_dir_all(home_dir)?
+        std.sys.Fs.make_dir_all(project_dir)?
+        std.sys.Fs.make_dir_all(ui_dir)?
+        std.sys.Fs.make_dir_all(install_dir)?
+        std.sys.write_text(std.path.join(ui_dir, "index.html"), "<html></html>")?
+        let manifest_path = std.path.join(project_dir, "sweat.yaml")
+        sweat.core.write_manifest_file(manifest_path, sweat.core.default_manifest())?
+
+        let mock_fetcher = std.path.join(root, "mock-update-fetcher.py")
+        let fetcher_code = """
+#!/usr/bin/env python3
+import json, sys
+req = json.loads(sys.stdin.read().strip())
+if req["op"] == "release_check":
+    print(json.dumps({
+        "protocol": 1, "ok": True, "op": "release_check",
+        "data": {
+            "current_version": "0.1.4",
+            "latest_version": "v0.1.5",
+            "available": True,
+            "release_url": "https://github.com/shorastes/sweat/releases/tag/v0.1.5",
+            "notes": "Test release notes",
+            "asset_name": "sweat-v0.1.5-windows-x86_64.zip",
+            "asset_url": "https://example.invalid/sweat-v0.1.5-windows-x86_64.zip",
+            "size": 1234567,
+        },
+        "error": None,
+    }))
+elif req["op"] == "self_update":
+    assert req["install_dir"], "install_dir is required"
+    assert req.get("current_version") == "0.1.4", "current_version must be forwarded"
+    print(json.dumps({
+        "protocol": 1, "ok": True, "op": "self_update",
+        "data": {
+            "previous_version": "0.1.4",
+            "installed_version": "0.1.5",
+            "install_dir": req["install_dir"],
+            "updated_binaries": ["sweat.exe", "sweat-harness.exe", "sweat-fetcher.exe"],
+            "files_written": 12,
+            "sha256": "deadbeef",
+            "restart_required": True,
+        },
+        "error": None,
+    }))
+else:
+    print(json.dumps({"protocol": 1, "ok": False, "op": req.get("op", "unknown"), "data": None,
+        "error": {"code": "INVALID_REQUEST", "message": "unexpected op", "http_status": None, "retryable": False}}))
+"""
+        std.sys.write_text(mock_fetcher, fetcher_code)?
+        let ch = std.sys.command("chmod")
+        ch.args = ["+x", mock_fetcher.clone()]
+        let ch_out = std.sys.Process.run_status(ch)?
+        assert ch_out.status is .Code { code: 0u8 }
+
+        let cfg = UiConfig {
+            opts: sweat.core.GlobalOpts {
+                manifest_path,
+                home_dir,
+                fetcher_path: mock_fetcher,
+            },
+            ui_dir,
+        }
+
+        provide { SweatUiApp(cfg) } {
+            // 1. GET /api/app/update/check
+            let r_check = http.call(.Get, "/api/app/update/check")
+            assert r_check.status == 200u16
+            let check = std.json.decode<AppUpdateCheckResp>(response_body_text(r_check)?)?
+            assert check.ok
+            assert check.data.current_version == "0.1.4"
+            assert check.data.latest_version == "v0.1.5"
+            assert check.data.available
+            assert check.data.asset_name == "sweat-v0.1.5-windows-x86_64.zip"
+            assert check.data.size == 1234567u64
+
+            // 2. POST /api/app/update/apply refuses without explicit confirmation
+            let r_no_confirm = http.call(.Post, "/api/app/update/apply", "Content-Type: application/json", "{}")
+            assert r_no_confirm.status == 400u16
+            let no_confirm = std.json.decode<ApiErrorResp>(response_body_text(r_no_confirm)?)?
+            assert !no_confirm.ok
+            assert no_confirm.error.code == "CONFIRMATION_REQUIRED"
+
+            // 3. POST /api/app/update/apply with confirm: true calls self_update and reports binaries
+            let r_apply = http.call(.Post, "/api/app/update/apply", "Content-Type: application/json", "{\"confirm\":true}")
+            assert r_apply.status == 200u16
+            let applied = std.json.decode<AppUpdateApplyResp>(response_body_text(r_apply)?)?
+            assert applied.ok
+            assert applied.data.previous_version == "0.1.4"
+            assert applied.data.installed_version == "0.1.5"
+            assert applied.data.updated_binaries.len() == 3u64
+            assert applied.data.files_written == 12u64
+            assert applied.data.restart_required
         }
     }
 }

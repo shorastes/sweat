@@ -245,7 +245,7 @@ pub struct VersionOutput {
 pub fn help_text() -> str {
     let body = """
 Sweat Hub ($SWEAT_VERSION) — Written in Blood and Sweat
-Local-first, zero-server Agent Hub for 12 AI coding agents.
+Local-first, zero-server Agent Hub for 13 AI coding agents.
 
 USAGE:
   sweat [OPTIONS] [hub] <COMMAND> [ARGS]
@@ -1638,8 +1638,9 @@ pub fn run_add(
                 parsed.git_ref = entry.git_ref.clone()
             }
             if !entry.path.is_empty() && parsed.path.is_empty() {
-                parsed.path = entry.path.clone()
-                parsed.is_direct_file = is_known_file_path(entry.path)
+                let pkg_path = package_path_for(entry.path)
+                parsed.path = pkg_path.clone()
+                parsed.is_direct_file = !pkg_path.is_empty() && is_known_file_path(pkg_path)
             }
         }
     }
@@ -1883,7 +1884,7 @@ priv fn cmd_list(opts: GlobalOpts) needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
     }
 }
 
-/// Executes the core `sync` pipeline for any of the 12 supported agent targets and records `sync_history`.
+/// Executes the core `sync` pipeline for any of the 13 supported agent targets and records `sync_history`.
 pub fn run_sync(
     opts: GlobalOpts,
     raw_target: str,

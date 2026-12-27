@@ -293,10 +293,10 @@
         "official",
         "skill"
       ],
-      "source": "github:anomalyco/blood@dev/skills/blood/SKILL.md",
+      "source": "github:anomalyco/blood@dev/skills/blood",
       "repo": "anomalyco/blood",
       "ref": "dev",
-      "path": "skills/blood/SKILL.md",
+      "path": "skills/blood",
       "entrypoint": "SKILL.md",
       "homepage": "https://github.com/anomalyco/blood"
     },
