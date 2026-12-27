@@ -11,6 +11,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.1.3] - 2026-12-26
+
+Registry expansion, direct MCP installation schemes, single-query SQLite categories, `dev` branch fallback, and large-list Web UI responsiveness fixes.
+
+### Added
+- **481-Item Categorized Community Registry (`registry.json`)**: Expanded the bundled catalog to 481 categorized, keyword-indexed entries across skills, instructions, plugins, and 65 MCP servers spanning `npm:`, `pypi:`, `docker:`, and `remote:` sources.
+- **Native MCP Scheme Installs in `sweat add` & `POST /api/add` (`src/core/source.blood`, `src/core/cli.blood`, `src/ui/server.blood`)**: Added direct and registry-ID installation for `npm:<pkg>` (`npx -y <pkg>`), `pypi:<pkg>` (`uvx <pkg>`), `docker:<image>` (`docker run -i --rm <image>`), and `remote:<http(s)://url>` MCP servers with strict input validation, writing clean `mcp_servers` entries directly into `sweat.yaml` (`strategy: "mcp-config"`, `file_count: 0`) without requiring network downloads.
+- **`dev` Default-Branch Fallback in `sweat-fetcher` (`fetcher/src/client.rs`)**: When `git_ref` is omitted/empty and both `main` and `master` return HTTP 404 on `fetch_registry`, `fetch_file`, or `fetch_repo`, `sweat-fetcher` now automatically falls back to `dev` before returning `NOT_FOUND` (supporting repos like `anomalyco/blood` without `@dev`).
+
+### Fixed
+- **Eliminated N+1 SQLite Queries in Category Listing (`src/core/store.blood`, `src/core/cli.blood`, `src/ui/server.blood`)**: Added `CategoryCount` and `list_registry_category_counts` executing a single `SELECT category, COUNT(*) FROM registry_entries WHERE category != '' GROUP BY category ORDER BY category ASC` query instead of running per-category queries in a loop.
+- **Explore UI Category Loading, Badge Counter, Filter Reset, Auto-Update & Progressive Pagination (`ui/app.js`, `ui/index.html`, `ui/styles.css`)**: Loaded Explore category pills on startup and view switch, prevented category/kind filtering from overwriting the total `#badge-explore` count, reset `exploreCategory` when clearing filters, added one-time background registry auto-fetch on empty first-launch caches, and added 60-item progressive pagination (`Show 60 more` / `Show all`) for smooth rendering of 500–1000+ items.
+- **Repository Hygiene & Version Synchronization**: Ignored local `*.msi` installer artifacts in `.gitignore` and synchronized `SWEAT_VERSION`, `GATEWAY_SERVER_VERSION`, UI fallback badge, and Tauri desktop metadata to `0.1.3`.
+
+---
+
 ## [0.1.2] - 2026-12-26
 
 Native Windows Desktop App bug-fix release resolving backslash path handling, zero-setup first launch, and global agent sync routing.
@@ -109,7 +125,8 @@ Initial open-source release spanning **Phases 1–5** of the Sweat Hub & Sweat H
 - Environment-variable-only secret handling (`GITHUB_TOKEN`, `api_key_env`); inline secret fields in JSON IPC are actively rejected by `sweat-fetcher`.
 - Strict path-traversal, symlink-escape, and decompression-bomb guards in tarball extraction, static asset serving, and `/api/images/view`.
 
-[Unreleased]: https://github.com/shorastes/sweat/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/shorastes/sweat/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/shorastes/sweat/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/shorastes/sweat/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/shorastes/sweat/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/shorastes/sweat/releases/tag/v0.1.0

@@ -1,138 +1,513 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-03-01T00:00:00Z",
-  "items": [
+  "updated_at": "2026-12-26",
+  "description": "Sample Sweat Hub community registry showing categories and keyword-based search.",
+  "categories": [
+    {
+      "id": "backend",
+      "name": "Backend & APIs",
+      "description": "API design, services, frameworks and backend architecture.",
+      "keywords": [
+        "backend",
+        "api",
+        "rest",
+        "graphql",
+        "nestjs",
+        "spring",
+        "rails",
+        "symfony",
+        "wordpress"
+      ]
+    },
     {
       "id": "blood",
+      "name": "Blood",
+      "description": "Everything for the Blood programming language: official skill, language/guide docs, compiler and style references, editor setups, examples and pkg/ libraries.",
+      "keywords": [
+        "blood",
+        "bloodlang",
+        "blood language",
+        "compiler",
+        "blood skill"
+      ]
+    },
+    {
+      "id": "code-quality",
+      "name": "Code Quality & Review",
+      "description": "Code review, refactoring, debugging, architecture and clean-code practices.",
+      "keywords": [
+        "code review",
+        "refactoring",
+        "debugging",
+        "clean code",
+        "architecture",
+        "quality"
+      ]
+    },
+    {
+      "id": "filesystem",
+      "name": "Filesystem",
+      "description": "Local file access and directory tools.",
+      "keywords": [
+        "files",
+        "filesystem",
+        "directory",
+        "local"
+      ]
+    },
+    {
+      "id": "game-dev",
+      "name": "Game Development",
+      "description": "Game engines, Godot, GDScript and game tooling.",
+      "keywords": [
+        "game",
+        "gamedev",
+        "godot",
+        "gdscript",
+        "engine",
+        "unity"
+      ]
+    },
+    {
+      "id": "git",
+      "name": "Git & GitHub",
+      "description": "Git workflows, pull requests, code review automation and GitHub tooling.",
+      "keywords": [
+        "git",
+        "github",
+        "pull request",
+        "pr",
+        "worktree",
+        "commit",
+        "issues"
+      ]
+    },
+    {
+      "id": "productivity",
+      "name": "Productivity & Workflow",
+      "description": "Planning, brainstorming, specs, skills authoring and agent workflow.",
+      "keywords": [
+        "productivity",
+        "planning",
+        "spec",
+        "workflow",
+        "skills",
+        "brainstorming"
+      ]
+    },
+    {
+      "id": "science",
+      "name": "Science & Research",
+      "description": "Scientific computing, bioinformatics, chemistry, physics, statistics, academic writing and literature review.",
+      "keywords": [
+        "science",
+        "research",
+        "bioinformatics",
+        "chemistry",
+        "physics",
+        "statistics",
+        "paper",
+        "literature"
+      ]
+    },
+    {
+      "id": "security",
+      "name": "Security",
+      "description": "Secure coding, OWASP, threat modeling, audit and agent safety.",
+      "keywords": [
+        "security",
+        "owasp",
+        "audit",
+        "auth",
+        "threat model",
+        "safety"
+      ]
+    },
+    {
+      "id": "testing",
+      "name": "Testing & QA",
+      "description": "Unit, integration and end-to-end testing, QA strategy and browser automation.",
+      "keywords": [
+        "test",
+        "testing",
+        "tdd",
+        "qa",
+        "e2e",
+        "playwright",
+        "vitest",
+        "junit"
+      ]
+    }
+  ],
+  "items": [
+    {
+      "id": "mcp-stripe-official",
+      "kind": "mcp",
+      "name": "Stripe MCP (official hosted)",
+      "description": "Stripe's official hosted MCP server: customers, products, payments and more.",
+      "category": "backend",
+      "keywords": [
+        "mcp",
+        "stripe",
+        "payments",
+        "billing",
+        "invoices",
+        "subscriptions",
+        "customers"
+      ],
+      "tags": [
+        "mcp",
+        "stripe",
+        "payments"
+      ],
+      "source": "remote:https://mcp.stripe.com",
+      "homepage": "https://docs.stripe.com/mcp"
+    },
+    {
+      "id": "blood-bloodlings",
       "kind": "skill",
-      "name": "Blood Language Skill",
-      "description": "Official skill for writing, checking, testing, and building programs in the Blood programming language.",
-      "source": "github:anomalyco/blood@dev/skills/blood",
+      "name": "Bloodlings (Rustlings-style exercises)",
+      "description": "Rustlings-style exercises for learning Blood: 117 small exercises across 24 modules with a watch-mode runner.",
+      "category": "blood",
+      "keywords": [
+        "blood",
+        "bloodlings",
+        "exercises",
+        "learn",
+        "practice",
+        "tutorial",
+        "learning"
+      ],
+      "tags": [
+        "blood",
+        "learn",
+        "exercises"
+      ],
+      "source": "github:matsilva/bloodlings@main/README.md",
+      "repo": "matsilva/bloodlings",
+      "ref": "main",
+      "path": "README.md",
+      "entrypoint": "README.md",
+      "homepage": "https://github.com/matsilva/bloodlings"
+    },
+    {
+      "id": "blood-docs-guide-language",
+      "kind": "instruction",
+      "name": "Blood Guide: Language",
+      "description": "Concise guided tour of Blood language basics and the 5 core laws.",
+      "category": "blood",
+      "keywords": [
+        "blood",
+        "guide",
+        "tour",
+        "basics",
+        "language",
+        "tutorial"
+      ],
+      "tags": [
+        "blood",
+        "docs",
+        "guide"
+      ],
+      "source": "github:anomalyco/blood@dev/docs/guide/language.md",
       "repo": "anomalyco/blood",
       "ref": "dev",
-      "path": "skills/blood",
-      "tags": ["blood", "language", "compiler", "official"],
+      "path": "docs/guide/language.md",
+      "entrypoint": "language.md",
       "homepage": "https://github.com/anomalyco/blood"
     },
     {
-      "id": "rust-systems",
-      "kind": "skill",
-      "name": "Rust Systems & CLI Patterns",
-      "description": "Best practices for building fast, safe Rust CLIs with structured error handling, async I/O, and zero-copy parsing.",
-      "source": "github:sweat-hub/skills@main/rust-systems/SKILL.md",
-      "repo": "sweat-hub/skills",
-      "ref": "main",
-      "path": "rust-systems/SKILL.md",
-      "tags": ["rust", "cli", "systems", "cargo"],
-      "homepage": "https://github.com/sweat-hub/skills"
-    },
-    {
-      "id": "code-review",
-      "kind": "skill",
-      "name": "Security & Diff Code Review",
-      "description": "Structured diff review workflow checking correctness, edge cases, blast radius, and security boundaries.",
-      "source": "github:sweat-hub/skills@main/code-review",
-      "repo": "sweat-hub/skills",
-      "ref": "main",
-      "path": "code-review",
-      "tags": ["review", "security", "audit", "git"],
-      "homepage": "https://github.com/sweat-hub/skills"
-    },
-    {
-      "id": "test-driven-dev",
-      "kind": "skill",
-      "name": "Test-Driven Development",
-      "description": "Red-green-refactor workflow guiding agents to write minimal failing tests before implementing changes.",
-      "source": "github:sweat-hub/skills@main/test-driven-dev/SKILL.md",
-      "repo": "sweat-hub/skills",
-      "ref": "main",
-      "path": "test-driven-dev/SKILL.md",
-      "tags": ["testing", "tdd", "quality"],
-      "homepage": "https://github.com/sweat-hub/skills"
-    },
-    {
-      "id": "core-engineering",
+      "id": "blood-llama",
       "kind": "instruction",
-      "name": "Core Engineering Guidelines",
-      "description": "Concise repository rules for small diffs, explicit error handling, reproducible builds, and clear commit boundaries.",
-      "source": "github:sweat-hub/instructions@main/core-engineering.md",
-      "repo": "sweat-hub/instructions",
+      "name": "llama.blood (LLM inference in Blood)",
+      "description": "LLM inference written from scratch in Blood on Apple Metal and NVIDIA CUDA: reads GGUF files, zero-network CLI.",
+      "category": "blood",
+      "keywords": [
+        "blood",
+        "llm",
+        "inference",
+        "gguf",
+        "metal",
+        "cuda",
+        "llama"
+      ],
+      "tags": [
+        "blood",
+        "ai",
+        "app"
+      ],
+      "source": "github:Heman10x-NGU/llama.blood@main/README.md",
+      "repo": "Heman10x-NGU/llama.blood",
       "ref": "main",
-      "path": "core-engineering.md",
-      "tags": ["instructions", "guidelines", "engineering"],
-      "homepage": "https://github.com/sweat-hub/instructions"
+      "path": "README.md",
+      "entrypoint": "README.md",
+      "homepage": "https://github.com/Heman10x-NGU/llama.blood"
     },
     {
-      "id": "security-baseline",
+      "id": "blood-pkg-bsqlite",
       "kind": "instruction",
-      "name": "Security Baseline Rules",
-      "description": "Agent guardrails for secret hygiene, input validation, path traversal prevention, and least-privilege defaults.",
-      "source": "github:sweat-hub/instructions@main/security-baseline.md",
-      "repo": "sweat-hub/instructions",
-      "ref": "main",
-      "path": "security-baseline.md",
-      "tags": ["security", "secrets", "instructions", "appsec"],
-      "homepage": "https://github.com/sweat-hub/instructions"
+      "name": "Blood SQLite Package (bsqlite)",
+      "description": "bsqlite: SQLite bindings for Blood with typed values and transactions.",
+      "category": "blood",
+      "keywords": [
+        "blood",
+        "bsqlite",
+        "sqlite",
+        "database",
+        "sql",
+        "db"
+      ],
+      "tags": [
+        "blood",
+        "packages",
+        "bsqlite"
+      ],
+      "source": "github:anomalyco/blood@dev/pkg/bsqlite/package.blood",
+      "repo": "anomalyco/blood",
+      "ref": "dev",
+      "path": "pkg/bsqlite/package.blood",
+      "entrypoint": "package.blood",
+      "homepage": "https://github.com/anomalyco/blood"
     },
     {
-      "id": "git-guard",
-      "kind": "plugin",
-      "name": "Git Guard",
-      "description": "Safety hooks that prevent destructive force-pushes, accidental secret commits, and unreviewed edits on protected branches.",
-      "source": "github:sweat-hub/plugins@main/git-guard",
-      "repo": "sweat-hub/plugins",
-      "ref": "main",
-      "path": "git-guard",
-      "tags": ["git", "hooks", "safety", "plugin"],
-      "homepage": "https://github.com/sweat-hub/plugins"
+      "id": "blood-skill",
+      "kind": "skill",
+      "name": "Blood Language Official Skill",
+      "description": "Official Blood skill: syntax, stdlib, compiler workflow, ownership, effects, testing and build commands. Start here for anything Blood.",
+      "category": "blood",
+      "keywords": [
+        "blood",
+        "bloodlang",
+        "blood language",
+        "official skill",
+        "syntax",
+        "compiler",
+        "blood build",
+        "blood test",
+        "blood check"
+      ],
+      "tags": [
+        "blood",
+        "language",
+        "compiler",
+        "official",
+        "skill"
+      ],
+      "source": "github:anomalyco/blood@dev/skills/blood/SKILL.md",
+      "repo": "anomalyco/blood",
+      "ref": "dev",
+      "path": "skills/blood/SKILL.md",
+      "entrypoint": "SKILL.md",
+      "homepage": "https://github.com/anomalyco/blood"
     },
     {
-      "id": "spec-sync",
-      "kind": "plugin",
-      "name": "Spec Sync",
-      "description": "Detects drift between project specification documents and implementation modules during agent sessions.",
-      "source": "github:sweat-hub/plugins@main/spec-sync",
-      "repo": "sweat-hub/plugins",
+      "id": "skill-ao-code-review-and-quality",
+      "kind": "skill",
+      "name": "Code Review & Quality (addyosmani)",
+      "description": "Reviewing code for correctness, clarity and quality with actionable feedback.",
+      "category": "code-quality",
+      "keywords": [
+        "code review",
+        "quality",
+        "review",
+        "pr",
+        "feedback",
+        "correctness"
+      ],
+      "tags": [
+        "skill",
+        "code-review",
+        "quality"
+      ],
+      "source": "github:addyosmani/agent-skills@main/skills/code-review-and-quality/SKILL.md",
+      "repo": "addyosmani/agent-skills",
       "ref": "main",
-      "path": "spec-sync",
-      "tags": ["specs", "docs", "drift", "plugin"],
-      "homepage": "https://github.com/sweat-hub/plugins"
+      "path": "skills/code-review-and-quality/SKILL.md",
+      "entrypoint": "SKILL.md",
+      "homepage": "https://github.com/addyosmani/agent-skills"
     },
     {
       "id": "mcp-filesystem",
       "kind": "mcp",
       "name": "Filesystem MCP Server",
-      "description": "Model Context Protocol server providing sandboxed read/write access to the active project workspace.",
-      "source": "github:modelcontextprotocol/servers@main/src/filesystem",
-      "repo": "modelcontextprotocol/servers",
-      "ref": "main",
-      "path": "src/filesystem",
-      "tags": ["mcp", "filesystem", "files", "local"],
+      "description": "Secure local file operations: read, write, edit, search and list directories through MCP.",
+      "category": "filesystem",
+      "keywords": [
+        "mcp",
+        "files",
+        "filesystem",
+        "directory",
+        "read",
+        "write",
+        "search",
+        "local",
+        "fs"
+      ],
+      "tags": [
+        "mcp",
+        "filesystem",
+        "files",
+        "local"
+      ],
+      "source": "npm:@modelcontextprotocol/server-filesystem",
       "homepage": "https://github.com/modelcontextprotocol/servers"
+    },
+    {
+      "id": "skill-gd-godot-godot-gdscript",
+      "kind": "skill",
+      "name": "Godot GDScript",
+      "description": "Writing idiomatic GDScript for Godot 4: typing, signals, patterns.",
+      "category": "game-dev",
+      "keywords": [
+        "godot",
+        "gdscript",
+        "godot 4",
+        "scripting",
+        "game development"
+      ],
+      "tags": [
+        "skill",
+        "godot",
+        "game-dev"
+      ],
+      "source": "github:gamedev-skills/awesome-gamedev-agent-skills@main/skills/godot/godot-gdscript/SKILL.md",
+      "repo": "gamedev-skills/awesome-gamedev-agent-skills",
+      "ref": "main",
+      "path": "skills/godot/godot-gdscript/SKILL.md",
+      "entrypoint": "SKILL.md",
+      "homepage": "https://github.com/gamedev-skills/awesome-gamedev-agent-skills"
     },
     {
       "id": "mcp-github",
       "kind": "mcp",
-      "name": "GitHub MCP Server",
-      "description": "Model Context Protocol server for inspecting issues, pull requests, branches, and repository metadata on GitHub.",
-      "source": "github:modelcontextprotocol/servers@main/src/github",
-      "repo": "modelcontextprotocol/servers",
-      "ref": "main",
-      "path": "src/github",
-      "tags": ["mcp", "github", "issues", "pull-requests"],
-      "homepage": "https://github.com/modelcontextprotocol/servers"
+      "name": "GitHub MCP Server (official)",
+      "description": "Official GitHub MCP server: repositories, issues, pull requests, code search, actions.",
+      "category": "git",
+      "keywords": [
+        "mcp",
+        "github",
+        "issues",
+        "pull requests",
+        "pr",
+        "code search",
+        "repos",
+        "git",
+        "actions"
+      ],
+      "tags": [
+        "mcp",
+        "github",
+        "git",
+        "official"
+      ],
+      "source": "remote:https://api.githubcopilot.com/mcp/",
+      "homepage": "https://github.com/github/github-mcp-server"
     },
     {
-      "id": "mcp-sqlite",
-      "kind": "mcp",
-      "name": "SQLite MCP Server",
-      "description": "Model Context Protocol server for querying schemas and inspecting local SQLite databases.",
-      "source": "github:modelcontextprotocol/servers@main/src/sqlite",
-      "repo": "modelcontextprotocol/servers",
+      "id": "skill-skill-creator",
+      "kind": "skill",
+      "name": "Skill Creator (Anthropic)",
+      "description": "Guides creation, structure and testing of new Agent Skills (SKILL.md, scripts, references).",
+      "category": "productivity",
+      "keywords": [
+        "skill",
+        "skill creator",
+        "agent skill",
+        "skill.md",
+        "authoring",
+        "create skill"
+      ],
+      "tags": [
+        "skill",
+        "anthropic",
+        "authoring"
+      ],
+      "source": "github:anthropics/skills@main/skills/skill-creator/SKILL.md",
+      "repo": "anthropics/skills",
       "ref": "main",
-      "path": "src/sqlite",
-      "tags": ["mcp", "sqlite", "database", "sql"],
-      "homepage": "https://github.com/modelcontextprotocol/servers"
+      "path": "skills/skill-creator/SKILL.md",
+      "entrypoint": "SKILL.md",
+      "homepage": "https://github.com/anthropics/skills"
+    },
+    {
+      "id": "skill-kd-biopython",
+      "kind": "skill",
+      "name": "Biopython (bioinformatics)",
+      "description": "Sequence, alignment and bioinformatics analysis with Biopython.",
+      "category": "science",
+      "keywords": [
+        "biopython",
+        "bioinformatics",
+        "dna",
+        "protein",
+        "sequence",
+        "genomics",
+        "python"
+      ],
+      "tags": [
+        "skill",
+        "science",
+        "bioinformatics"
+      ],
+      "source": "github:K-Dense-AI/scientific-agent-skills@main/skills/biopython/SKILL.md",
+      "repo": "K-Dense-AI/scientific-agent-skills",
+      "ref": "main",
+      "path": "skills/biopython/SKILL.md",
+      "entrypoint": "SKILL.md",
+      "homepage": "https://github.com/K-Dense-AI/scientific-agent-skills"
+    },
+    {
+      "id": "instr-ac-security-and-owasp",
+      "kind": "instruction",
+      "name": "Security & OWASP",
+      "description": "Secure coding rules aligned with OWASP Top 10: injection, auth, secrets, XSS.",
+      "category": "security",
+      "keywords": [
+        "security",
+        "owasp",
+        "secure coding",
+        "injection",
+        "xss",
+        "secrets",
+        "auth"
+      ],
+      "tags": [
+        "instruction",
+        "security",
+        "owasp"
+      ],
+      "source": "github:github/awesome-copilot@main/instructions/security-and-owasp.instructions.md",
+      "repo": "github/awesome-copilot",
+      "ref": "main",
+      "path": "instructions/security-and-owasp.instructions.md",
+      "entrypoint": "security-and-owasp.instructions.md",
+      "homepage": "https://github.com/github/awesome-copilot/tree/main/instructions"
+    },
+    {
+      "id": "skill-superpowers-tdd",
+      "kind": "skill",
+      "name": "Test-Driven Development (Superpowers)",
+      "description": "Strict TDD workflow: write a failing test first, then implement until green.",
+      "category": "testing",
+      "keywords": [
+        "tdd",
+        "test driven development",
+        "red green",
+        "refactor",
+        "testing",
+        "unit tests"
+      ],
+      "tags": [
+        "skill",
+        "superpowers",
+        "testing"
+      ],
+      "source": "github:obra/superpowers@main/skills/test-driven-development/SKILL.md",
+      "repo": "obra/superpowers",
+      "ref": "main",
+      "path": "skills/test-driven-development/SKILL.md",
+      "entrypoint": "SKILL.md",
+      "homepage": "https://github.com/obra/superpowers"
     }
   ]
 }

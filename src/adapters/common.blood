@@ -24,6 +24,7 @@ priv enum McpJsonEntryKind {
 }
 
 priv struct McpJsonTarget {
+    target: str = ""
     rel_path: str
     entry_kind: McpJsonEntryKind
 }
@@ -31,6 +32,17 @@ priv struct McpJsonTarget {
 priv struct TomlMcpTarget {
     target: str
     rel_path: str
+}
+
+/// Raised when a managed TOML file (e.g. `.codex/config.toml`) cannot be written because the
+/// final document would be invalid TOML (duplicate table, syntax error, ...). The original file
+/// on disk is left untouched.
+@derive(Eq, Show)
+pub struct TomlSyncError {
+    pub path: str
+    pub line: u64
+    pub col: u64
+    pub message: str
 }
 
 priv struct JsonMergeSpec {
@@ -559,6 +571,149 @@ priv fn push_json_env_object(mut out: std.bytes.Bytes, env: Vec<sweat.types.EnvV
     out.push_str("}")
 }
 
+/// Appends a JSON string-to-string object for HTTP headers, skipping invalid names.
+priv fn push_json_header_object(mut out: std.bytes.Bytes, headers: Vec<sweat.types.EnvVar>) {
+    out.push_str("{")
+    let first = true
+    for pair in headers {
+        if !is_toml_bare_key(pair.key) {
+            continue
+        }
+        if !first {
+            out.push_str(",")
+        }
+        first = false
+        std.json.push_str(mut out, pair.key)
+        out.push_str(":")
+        std.json.push_str(mut out, pair.value)
+    }
+    out.push_str("}")
+}
+
+/// Returns the normalized MCP server keys already present in an existing JSON MCP config
+/// (outside anything Sweat manages) so a sync never emits a second server with the same name.
+priv fn json_existing_mcp_keys(existing_text: str, entry_kind: McpJsonEntryKind) -> Vec<str> {
+    let keys: Vec<str> = []
+    let raw_object = match entry_kind {
+        .StandardMcpServers => json_object_field_raw(existing_text, "mcpServers"),
+        .CopilotServers => json_object_field_raw(existing_text, "servers"),
+        .ZcodeNestedServers => {
+            let mcp_raw = json_object_field_raw(existing_text, "mcp")
+            json_object_field_raw(mcp_raw, "servers")
+        },
+    }
+    if raw_object.is_empty() {
+        return keys
+    }
+    let bytes = std.bytes.of_str(raw_object)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let kind_res = try cursor.kind()
+    if kind_res is .Err(_) {
+        return keys
+    }
+    let .Ok(kind) = kind_res else { return keys }
+    if kind != std.json.Kind.Object {
+        return keys
+    }
+    let mut_cursor = cursor
+    let failed = false
+    while !failed {
+        let next_res = try mut_cursor.next_field()
+        let .Ok(next_opt) = next_res else {
+            failed = true
+            break
+        }
+        let .Some(field) = next_opt else { break }
+        let key_res = try field.key_str()
+        let .Ok(key) = key_res else {
+            failed = true
+            break
+        }
+        let norm = normalize_mcp_key(key)
+        if !keys.contains(norm) {
+            keys.push(norm)
+        }
+        let raw_res = try field.value.raw()
+        if raw_res is .Err(_) {
+            failed = true
+        }
+    }
+    keys
+}
+
+/// Returns the raw JSON text of the object field `field_name` (or `""` when absent).
+priv fn json_object_field_raw(existing_text: str, field_name: str) -> str {
+    let parsed = (try extract_json_object_field(existing_text, field_name)).ok() ?? ""
+    parsed
+}
+
+/// Returns true when the existing JSON config already has an entry whose normalized name
+/// matches `id` and whose `command`/`url` equal what this sync would write (i.e. it is the
+/// entry Sweat itself wrote earlier), so rewriting it is safe and idempotent.
+priv fn json_existing_entry_is_managed(
+    existing_text: str,
+    entry_kind: McpJsonEntryKind,
+    id: str,
+    command: str,
+    url: str,
+) -> bool {
+    let raw_object = match entry_kind {
+        .StandardMcpServers => json_object_field_raw(existing_text, "mcpServers"),
+        .CopilotServers => json_object_field_raw(existing_text, "servers"),
+        .ZcodeNestedServers => {
+            let mcp_raw = json_object_field_raw(existing_text, "mcp")
+            json_object_field_raw(mcp_raw, "servers")
+        },
+    }
+    if raw_object.is_empty() {
+        return false
+    }
+    let bytes = std.bytes.of_str(raw_object)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let kind_res = try cursor.kind()
+    if kind_res is .Err(_) {
+        return false
+    }
+    let .Ok(kind) = kind_res else { return false }
+    if kind != std.json.Kind.Object {
+        return false
+    }
+    let norm_target = normalize_mcp_key(id)
+    try {
+        while cursor.next_field()? is .Some(field) {
+            let key = field.key_str()?
+            if normalize_mcp_key(key) == norm_target {
+                let val = field.value
+                let ex_cmd: str = ""
+                let ex_url: str = ""
+                let cmd_res = try val.opt_str("command")
+                if cmd_res is .Ok(cmd_opt) {
+                    if cmd_opt is .Some(s) {
+                        ex_cmd = s
+                    }
+                }
+                let url_res = try val.opt_str("url")
+                if url_res is .Ok(url_opt) {
+                    if url_opt is .Some(u) {
+                        ex_url = u
+                    }
+                }
+                if !command.is_empty() && ex_cmd == command {
+                    return true
+                }
+                if !url.is_empty() && ex_url == url {
+                    return true
+                }
+                return false
+            }
+            let _ = field.value.raw()?
+        }
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    false
+}
+
 /// Strips UTF-8 BOM, `//` line comments, `/* ... */` block comments, and trailing commas
 /// outside JSON string literals so JSONC config files merge cleanly without `std.Malformed`.
 priv fn strip_jsonc_for_merge(text: str) -> str {
@@ -828,6 +983,7 @@ priv fn sync_mcp_json_file(
     project_dir: str,
     dest: McpJsonTarget,
     mut files_written: Vec<str>,
+    mut warnings: Vec<str>,
 ) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let include_stdio_type = match dest.entry_kind {
         .StandardMcpServers => false,
@@ -839,23 +995,81 @@ priv fn sync_mcp_json_file(
         _ => false,
     }
 
+    let cfg_path = path_join(project_dir, dest.rel_path)
+    let exists = std.sys.Fs.exists(cfg_path)?
+    let existing = if exists { std.sys.Fs.read_text(cfg_path)? } else { "" }
+    let existing_keys = json_existing_mcp_keys(existing, dest.entry_kind)
+
     let mcp_buf = std.bytes.Bytes.new()
     mcp_buf.push_str("{")
     let count: u64 = 0
+    let emitted_keys: Vec<str> = []
 
     for server in manifest.mcp_servers {
         if !server.enabled {
             continue
         }
         validate_item_id(server.id)?
+        if !server.targets.is_empty() && !dest.target.is_empty() && !server.targets.contains(dest.target) {
+            continue
+        }
+        let norm_key = normalize_mcp_key(server.id)
+        let has_url = is_valid_http_url(server.url)
+        let has_command = !server.command.trim().is_empty()
+        let sanitized_args = sanitize_mcp_args(server.args, dest.target)
+        if emitted_keys.contains(norm_key) {
+            let msg = "skipped duplicate MCP server '${server.id}' in ${dest.rel_path}"
+            if !warnings.contains(msg) {
+                warnings.push(msg)
+            }
+            continue
+        }
+        if existing_keys.contains(norm_key) {
+            let managed = json_existing_entry_is_managed(
+                existing,
+                dest.entry_kind,
+                server.id,
+                server.command.trim(),
+                server.url.trim(),
+            )
+            if !managed {
+                let msg = "skipped MCP server '${server.id}' in ${dest.rel_path}: a manual entry with the same name already exists outside the managed section"
+                if !warnings.contains(msg) {
+                    warnings.push(msg)
+                }
+                continue
+            }
+        }
+        if !has_url && !has_command {
+            let reason = if !server.url.trim().is_empty() { "invalid url '${server.url}'" } else { "no command and no url" }
+            let msg = "skipped MCP server '${server.id}' in ${dest.rel_path}: $reason"
+            if !warnings.contains(msg) {
+                warnings.push(msg)
+            }
+            continue
+        }
+        // Plaintext secrets: JSON MCP configs have no `env_vars` equivalent, so warn loudly.
+        for pair in server.env {
+            if is_secret_env_value(pair.key, pair.value) {
+                let msg = "MCP server '${server.id}' in ${dest.rel_path}: '${pair.key}' looks like a credential and is written in plain text; prefer referencing it from the environment"
+                if !warnings.contains(msg) {
+                    warnings.push(msg)
+                }
+            }
+        }
+        emitted_keys.push(norm_key)
         if count > 0u64 {
             mcp_buf.push_str(",")
         }
         std.json.push_str(mut mcp_buf, server.id)
         mcp_buf.push_str(":{")
-        if !server.url.is_empty() {
+        if has_url {
             mcp_buf.push_str("\"type\":\"http\",\"url\":")
-            std.json.push_str(mut mcp_buf, server.url)
+            std.json.push_str(mut mcp_buf, server.url.trim())
+            if !server.headers.is_empty() {
+                mcp_buf.push_str(",\"headers\":")
+                push_json_header_object(mut mcp_buf, server.headers)
+            }
             if !server.env.is_empty() {
                 mcp_buf.push_str(",\"env\":")
                 push_json_env_object(mut mcp_buf, server.env)
@@ -865,9 +1079,9 @@ priv fn sync_mcp_json_file(
                 mcp_buf.push_str("\"type\":\"stdio\",")
             }
             mcp_buf.push_str("\"command\":")
-            std.json.push_str(mut mcp_buf, server.command)
+            std.json.push_str(mut mcp_buf, server.command.trim())
             mcp_buf.push_str(",\"args\":")
-            push_json_str_array(mut mcp_buf, server.args)
+            push_json_str_array(mut mcp_buf, sanitized_args)
             if !server.env.is_empty() {
                 mcp_buf.push_str(",\"env\":")
                 push_json_env_object(mut mcp_buf, server.env)
@@ -881,13 +1095,10 @@ priv fn sync_mcp_json_file(
     }
     mcp_buf.push_str("}")
 
-    let cfg_path = path_join(project_dir, dest.rel_path)
-    let exists = std.sys.Fs.exists(cfg_path)?
     if count == 0u64 && !exists {
         return 0u64
     }
 
-    let existing = if exists { std.sys.Fs.read_text(cfg_path)? } else { "" }
     let servers_json = mcp_buf.to_str()?
     let merged = match dest.entry_kind {
         .StandardMcpServers => merge_json_object_field(
@@ -943,67 +1154,575 @@ priv fn sync_toml_mcp_file(
     project_dir: str,
     dest: TomlMcpTarget,
     mut files_written: Vec<str>,
-) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    mut warnings: Vec<str>,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, TomlSyncError } {
+    sync_toml_mcp_file_with_warnings(manifest, project_dir, dest, mut files_written, mut warnings)?
+}
+
+/// Lowercases ASCII letters and normalizes `-`/`_`/`.` separators so `Roblox_Studio`,
+/// `roblox-studio` and `roblox.studio` compare as the same MCP server key.
+pub fn normalize_mcp_key(k: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(k.len())
+    for i in 0..k.len() {
+        let b = k.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else if b == '-' || b == '.' || b == ' ' {
+            out.push_byte('_')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => k.clone() }
+}
+
+/// Returns true when `s` looks like an absolute HTTP(S) URL with a host.
+pub fn is_valid_http_url(s: str) -> bool {
+    let t = s.trim()
+    let rest = ""
+    if t.starts_with("https://") {
+        rest = t[8..t.len()].clone()
+    } else if t.starts_with("http://") {
+        rest = t[7..t.len()].clone()
+    } else {
+        return false
+    }
+    if rest.is_empty() {
+        return false
+    }
+    // Host part up to first '/' or '?'
+    let host_end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            host_end = i
+            break
+        }
+    }
+    host_end > 0u64
+}
+
+/// Returns true when the env `value` is a literal secret placeholder (`${VAR}`) or a
+/// credential that should never be written into a config file in clear text.
+pub fn is_secret_env_value(key: str, value: str) -> bool {
+    let v = value.trim()
+    if v.is_empty() {
+        return false
+    }
+    // `${NAME}` placeholders reference the environment: Codex does not interpolate them
+    // inside `env`, so they must be routed to `env_vars` instead of written literally.
+    if v.starts_with("${") && v.ends_with("}") && v.len() > 3u64 {
+        return true
+    }
+    // Well-known credential prefixes.
+    if v.starts_with("ghp_") || v.starts_with("gho_") || v.starts_with("ghs_") || v.starts_with("ghu_")
+        || v.starts_with("github_pat_") || v.starts_with("glpat-")
+        || v.starts_with("sk-") || v.starts_with("sk_") || v.starts_with("rk_")
+        || v.starts_with("xoxb-") || v.starts_with("xoxp-") || v.starts_with("xoxa-")
+        || v.starts_with("AKIA") || v.starts_with("ASIA")
+        || v.starts_with("eyJ") && v.contains(".")
+        || v.starts_with("Bearer ")
+        || v.starts_with("Basic ")
+        || v.starts_with("fgmcp_") || v.starts_with("npm_") || v.starts_with("pypi-")
+        || v.starts_with("ya29.") || v.starts_with("AIza")
+    {
+        return true
+    }
+    // Long opaque tokens are treated as secrets even without a known prefix.
+    if v.len() >= 32u64 && !v.contains(" ") && !v.contains("/") && !v.contains("\\") {
+        let has_digit = false
+        let has_alpha = false
+        for i in 0..v.len() {
+            let b = v.byte(i)
+            if b >= '0' && b <= '9' { has_digit = true }
+            if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { has_alpha = true }
+        }
+        if has_digit && has_alpha {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true when an env variable *name* indicates a credential.
+pub fn is_secret_env_key(key: str) -> bool {
+    let lower = lower_ascii(key)
+    if lower.contains("token") || lower.contains("secret") || lower.contains("password")
+        || lower.contains("passwd") || lower.contains("api_key") || lower.contains("apikey")
+        || lower.contains("access_key") || lower.contains("private_key")
+        || lower.contains("credential") || lower.contains("auth")
+    {
+        return true
+    }
+    false
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Drops arguments that other clients inject (empty `--flag=`, `--user-agent-metadata <other>`),
+/// returning the cleaned argument list.
+pub fn sanitize_mcp_args(args: Vec<str>, target: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].trim()
+        let skip = false
+        if arg.starts_with("--") && arg.ends_with("=") && arg.len() > 2u64 {
+            // Empty inline value (e.g. `--tools-file=`) breaks most CLIs.
+            skip = true
+        } else if arg == "--user-agent-metadata" {
+            // Consume the following value when it names a different client.
+            if i + 1u64 < args.len() {
+                let next = lower_ascii(args[i + 1u64].trim())
+                if is_other_client_name(next, target) {
+                    skip = true
+                    i += 1u64
+                }
+            }
+        } else if arg.starts_with("--user-agent-metadata=") {
+            let v = lower_ascii(arg[22..arg.len()].clone())
+            if is_other_client_name(v, target) {
+                skip = true
+            }
+        }
+        if skip {
+            i += 1u64
+            continue
+        }
+        // Rewrite `store-<other-client>` path segments to `store-<target>` so each client keeps
+        // its own store instead of inheriting the source client's data directory.
+        let rewritten = rewrite_client_store_arg(args[i], target)
+        if rewritten is .Some(new_arg) {
+            out.push(new_arg)
+        } else {
+            out.push(args[i].clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Derives an environment variable name for a credential-bearing HTTP header, e.g.
+/// server `forge-mcp` + header `Authorization` becomes `FORGE_MCP_AUTHORIZATION`.
+pub fn derive_header_env_var(server_id: str, header: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..server_id.len() {
+        let b = server_id.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+        } else if b >= 'A' && b <= 'Z' {
+            out.push_byte(b)
+        } else if b >= '0' && b <= '9' {
+            out.push_byte(b)
+        } else {
+            out.push_byte('_')
+        }
+    }
+    out.push_byte('_')
+    for i in 0..header.len() {
+        let b = header.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+        } else if b >= 'A' && b <= 'Z' {
+            out.push_byte(b)
+        } else if b >= '0' && b <= '9' {
+            out.push_byte(b)
+        } else {
+            out.push_byte('_')
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "SWEAT_HEADER_TOKEN" }
+}
+
+/// Returns true when `name` is another supported client's (lowercase) name and not `target`.
+priv fn is_other_client_name(name: str, target: str) -> bool {
+    if name.is_empty() || name == target {
+        return false
+    }
+    sweat.adapters.is_supported_target(name)
+        || name == "codex-cli" || name == "claude-code" || name == "open-code"
+        || name == "gemini-cli" || name == "github-copilot"
+}
+
+/// If `arg` is a path ending in `store-<other-client>` (e.g. `...\store-antigravity`),
+/// returns it with the client suffix replaced by `target`.
+priv fn rewrite_client_store_arg(arg: str, target: str) -> Option<str> {
+    let trimmed = arg.trim_end()
+    let last_sep: u64 = 0
+    let found_sep = false
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '/' || b == '\\' {
+            last_sep = i
+            found_sep = true
+        }
+    }
+    let seg_start = if found_sep { last_sep + 1u64 } else { 0u64 }
+    let seg = trimmed[seg_start..trimmed.len()].clone()
+    let lower_seg = lower_ascii(seg)
+    if !lower_seg.starts_with("store-") {
+        return .None
+    }
+    let client = lower_seg[6..lower_seg.len()].clone()
+    if client == target || !is_other_client_name(client, target) {
+        return .None
+    }
+    let prefix = trimmed[0..seg_start].clone()
+    .Some("${prefix}store-${target}")
+}
+
+/// Returns the part of `existing` outside the managed markers (the user's own content).
+priv fn strip_managed_block(existing: str, markers: ManagedMarkers) -> str {
+    let found_start = (try existing.find(markers.start)).ok()
+    if found_start is .Some(start_idx) {
+        let search_from = start_idx + markers.start.len()
+        let found_end = (try existing.find_from(markers.end, search_from)).ok()
+        if found_end is .Some(end_idx) {
+            let after_end = end_idx + markers.end.len()
+            let prefix = existing[0..start_idx].clone()
+            let suffix = existing[after_end..existing.len()].clone()
+            let joined = "$prefix$suffix"
+            let trimmed = trim_trailing_newlines(joined)
+            return "$trimmed\n"
+        }
+    }
+    existing.clone()
+}
+
+/// Returns the set of normalized MCP server ids declared as `[mcp_servers.<name>]` or
+/// `[mcp_servers.<name>.sub]` tables in a TOML document that already passed validation.
+pub fn existing_toml_mcp_keys(outside: str) -> Vec<str> {
+    let keys: Vec<str> = []
+    for path in toml_table_paths(outside) {
+        if path.len() >= 2u64 && path[0] == "mcp_servers" {
+            let norm = normalize_mcp_key(path[1])
+            if !keys.contains(norm) {
+                keys.push(norm)
+            }
+        }
+    }
+    keys
+}
+
+/// Returns the normalized MCP server ids already present under `mcp_servers:` in a
+/// Hermes-style YAML document (map form `mcp_servers: { id: {...} }` or sequence form).
+pub fn existing_yaml_mcp_keys(outside: str) -> Vec<str> {
+    let keys: Vec<str> = []
+    if outside.trim().is_empty() {
+        return keys
+    }
+    let parsed = try yaml.parse(outside)
+    if parsed is .Err(_) {
+        return keys
+    }
+    let .Ok(doc) = parsed else { return keys }
+    let root_opt = doc.root_id()
+    if root_opt is .None {
+        return keys
+    }
+    let .Some(root_raw) = root_opt else { return keys }
+    let mut_root = doc.resolve(root_raw) ?? root_raw
+    if doc.kind(mut_root) is .Doc {
+        if doc.first_child(mut_root) is .Some(child) {
+            mut_root = doc.resolve(child) ?? child
+        }
+    }
+    let root = mut_root
+    if !(doc.kind(root) is .Map) {
+        return keys
+    }
+    let sec_opt = doc.get(root, "mcp_servers")
+    if sec_opt is .None {
+        return keys
+    }
+    let .Some(sec_raw) = sec_opt else { return keys }
+    let sec = doc.resolve(sec_raw) ?? sec_raw
+    match doc.kind(sec) {
+        .Map => {
+            let cur = doc.first_child(sec)
+            while cur is .Some(k_raw) {
+                let k = (doc.as_str(doc.resolve(k_raw) ?? k_raw) ?? "").trim()
+                if !k.is_empty() {
+                    let norm = normalize_mcp_key(k)
+                    if !keys.contains(norm) {
+                        keys.push(norm)
+                    }
+                }
+                let v_opt = doc.next_child(sec, k_raw)
+                let .Some(v_raw) = v_opt else { break }
+                cur = doc.next_child(sec, v_raw)
+            }
+        },
+        .Seq => {
+            let cur = doc.first_child(sec)
+            while cur is .Some(el_raw) {
+                let el = doc.resolve(el_raw) ?? el_raw
+                if doc.kind(el) is .Map {
+                    if doc.get(el, "id") is .Some(id_raw) {
+                        let id = (doc.as_str(doc.resolve(id_raw) ?? id_raw) ?? "").trim()
+                        if !id.is_empty() {
+                            let norm = normalize_mcp_key(id)
+                            if !keys.contains(norm) {
+                                keys.push(norm)
+                            }
+                        }
+                    }
+                }
+                cur = doc.next_child(sec, el_raw)
+            }
+        },
+        _ => {},
+    }
+    keys
+}
+
+/// Exports enabled MCP servers into a TOML file (`[mcp_servers.<id>]`) inside managed
+/// `# sweat:start` / `# sweat:end` markers. Warnings are appended to `warnings`.
+priv fn sync_toml_mcp_file_with_warnings(
+    manifest: sweat.types.Manifest,
+    project_dir: str,
+    dest: TomlMcpTarget,
+    mut files_written: Vec<str>,
+    mut warnings: Vec<str>,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, TomlSyncError } {
     let cfg_path = path_join(project_dir, dest.rel_path)
     let exists = std.sys.Fs.exists(cfg_path)?
     let existing = if exists { std.sys.Fs.read_text(cfg_path)? } else { "" }
+    let markers = ManagedMarkers { start: TOML_START_MARKER, end: TOML_END_MARKER }
+
+    // The part of the file the user owns: everything outside `# sweat:start` ... `# sweat:end`.
+    let outside = strip_managed_block(existing, markers)
+    let outside_check = validate_toml_document(outside)
+    if !outside_check.ok {
+        fail TomlSyncError {
+            path: dest.rel_path.clone(),
+            line: outside_check.line,
+            col: outside_check.col,
+            message: "existing ${dest.rel_path} is not valid TOML: ${outside_check.message}",
+        }
+    }
+    let existing_keys = existing_toml_mcp_keys(outside)
 
     let out = std.bytes.Bytes.new()
     let count: u64 = 0
+    let emitted_keys: Vec<str> = []
 
     for server in manifest.mcp_servers {
         if !server.enabled {
             continue
         }
         validate_item_id(server.id)?
+        if !server.targets.is_empty() && !server.targets.contains(dest.target) {
+            continue
+        }
+        let norm_key = normalize_mcp_key(server.id)
+        // Never emit a duplicate table: a manual `[mcp_servers.<name>]` outside the managed
+        // block (case/separator-insensitive) always wins, and the user is told.
+        if existing_keys.contains(norm_key) {
+            let msg = "skipped MCP server '${server.id}' in ${dest.rel_path}: a manual [mcp_servers.${server.id}] table already exists outside the managed block"
+            if !warnings.contains(msg) {
+                warnings.push(msg)
+            }
+            continue
+        }
+        if emitted_keys.contains(norm_key) {
+            let msg = "skipped duplicate MCP server '${server.id}' in ${dest.rel_path}"
+            if !warnings.contains(msg) {
+                warnings.push(msg)
+            }
+            continue
+        }
+
+        // Decide remote vs stdio, and validate completeness before enabling.
+        let has_url = is_valid_http_url(server.url)
+        let has_command = !server.command.trim().is_empty()
+        let sanitized_args = sanitize_mcp_args(server.args, dest.target)
+
+        let out_buf = std.bytes.Bytes.new()
+        let enabled_flag = true
+        if has_url {
+            out_buf.push_str("[mcp_servers.")
+            push_toml_key(mut out_buf, server.id)
+            out_buf.push_str("]\n")
+            out_buf.push_str("url = ")
+            push_toml_string(mut out_buf, server.url.trim())
+            out_buf.push_str("\n")
+            enabled_flag = true
+        } else if has_command {
+            out_buf.push_str("[mcp_servers.")
+            push_toml_key(mut out_buf, server.id)
+            out_buf.push_str("]\n")
+            out_buf.push_str("command = ")
+            push_toml_string(mut out_buf, server.command.trim())
+            out_buf.push_str("\nargs = [")
+            let first_arg = true
+            for arg in sanitized_args {
+                if !first_arg {
+                    out_buf.push_str(", ")
+                }
+                first_arg = false
+                push_toml_string(mut out_buf, arg)
+            }
+            out_buf.push_str("]\n")
+            enabled_flag = true
+        } else {
+            let reason = if !server.url.trim().is_empty() {
+                "invalid url '${server.url}'"
+            } else {
+                "no command and no url"
+            }
+            let msg = "skipped MCP server '${server.id}' in ${dest.rel_path}: $reason"
+            if !warnings.contains(msg) {
+                warnings.push(msg)
+            }
+            continue
+        }
+        out_buf.push_str("enabled = ")
+        if enabled_flag {
+            out_buf.push_str("true\n")
+        } else {
+            out_buf.push_str("false\n")
+        }
+
+        // Environment variables: never write literal secrets; route them to `env_vars`.
+        let safe_env: Vec<sweat.types.EnvVar> = []
+        let env_var_names: Vec<str> = []
+        for name in server.env_vars {
+            if !env_var_names.contains(name) {
+                env_var_names.push(name.clone())
+            }
+        }
+        for pair in server.env {
+            let key_ok = is_toml_bare_key(pair.key)
+            if !key_ok {
+                let msg = "skipped variable '${pair.key}' of MCP server '${server.id}' in ${dest.rel_path}: invalid environment variable name"
+                if !warnings.contains(msg) {
+                    warnings.push(msg)
+                }
+                continue
+            }
+            let literal_secret = is_secret_env_value(pair.key, pair.value)
+            if literal_secret || is_secret_env_key(pair.key) {
+                if !env_var_names.contains(pair.key) {
+                    env_var_names.push(pair.key.clone())
+                }
+                let msg = "MCP server '${server.id}' in ${dest.rel_path}: credential '${pair.key}' was moved to env_vars (read from the system environment instead of written in plain text)"
+                if !warnings.contains(msg) {
+                    warnings.push(msg)
+                }
+            } else {
+                safe_env.push(pair.clone())
+            }
+        }
+
+        if !env_var_names.is_empty() {
+            out_buf.push_str("env_vars = [")
+            let first_var = true
+            for name in env_var_names {
+                if !first_var {
+                    out_buf.push_str(", ")
+                }
+                first_var = false
+                push_toml_string(mut out_buf, name)
+            }
+            out_buf.push_str("]\n")
+        }
+
+        // Headers are supported by Codex for HTTP servers (`http_headers` / `env_http_headers`).
+        if has_url && !server.headers.is_empty() {
+            let safe_headers: Vec<sweat.types.EnvVar> = []
+            let env_headers: Vec<sweat.types.EnvVar> = []
+            for h in server.headers {
+                if !is_toml_bare_key(h.key) {
+                    let msg = "skipped header '${h.key}' of MCP server '${server.id}' in ${dest.rel_path}: invalid header name"
+                    if !warnings.contains(msg) {
+                        warnings.push(msg)
+                    }
+                    continue
+                }
+                if is_secret_env_value(h.key, h.value) || is_secret_env_key(h.key) {
+                    env_headers.push(h.clone())
+                    let var_name = derive_header_env_var(server.id, h.key)
+                    let msg = "MCP server '${server.id}' in ${dest.rel_path}: header '${h.key}' contains a credential and was not written in plain text; set it with env_http_headers = { ${h.key} = ${var_name} } and export ${var_name}"
+                    if !warnings.contains(msg) {
+                        warnings.push(msg)
+                    }
+                } else {
+                    safe_headers.push(h.clone())
+                }
+            }
+            if !safe_headers.is_empty() {
+                out_buf.push_str("\n[mcp_servers.")
+                push_toml_key(mut out_buf, server.id)
+                out_buf.push_str(".http_headers]\n")
+                for h in safe_headers {
+                    push_toml_key(mut out_buf, h.key)
+                    out_buf.push_str(" = ")
+                    push_toml_string(mut out_buf, h.value)
+                    out_buf.push_str("\n")
+                }
+            }
+            if !env_headers.is_empty() {
+                out_buf.push_str("\n[mcp_servers.")
+                push_toml_key(mut out_buf, server.id)
+                out_buf.push_str(".env_http_headers]\n")
+                for h in env_headers {
+                    push_toml_key(mut out_buf, h.key)
+                    out_buf.push_str(" = ")
+                    push_toml_string(mut out_buf, derive_header_env_var(server.id, h.key))
+                    out_buf.push_str("\n")
+                }
+            }
+        }
+
+        if !safe_env.is_empty() {
+            out_buf.push_str("\n[mcp_servers.")
+            push_toml_key(mut out_buf, server.id)
+            out_buf.push_str(".env]\n")
+            for pair in safe_env {
+                push_toml_key(mut out_buf, pair.key)
+                out_buf.push_str(" = ")
+                push_toml_string(mut out_buf, pair.value)
+                out_buf.push_str("\n")
+            }
+        }
+
+        // The server block is complete; only now append it to the managed section.
         if count == 0u64 {
             out.push_str(TOML_START_MARKER)
             out.push_str("\n# Managed by Sweat Hub (sweat sync ")
             out.push_str(dest.target)
             out.push_str("). Do not edit inside these markers.\n")
         }
-        out.push_str("\n[mcp_servers.")
-        push_toml_key(mut out, server.id)
-        out.push_str("]\n")
-
-        if !server.url.is_empty() {
-            out.push_str("url = ")
-            push_toml_string(mut out, server.url)
-            out.push_str("\n")
-        } else {
-            out.push_str("command = ")
-            push_toml_string(mut out, server.command)
-            out.push_str("\nargs = [")
-            let first_arg = true
-            for arg in server.args {
-                if !first_arg {
-                    out.push_str(", ")
-                }
-                first_arg = false
-                push_toml_string(mut out, arg)
-            }
-            out.push_str("]\n")
-        }
-        out.push_str("enabled = true\n")
-
-        if !server.env.is_empty() {
-            out.push_str("\n[mcp_servers.")
-            push_toml_key(mut out, server.id)
-            out.push_str(".env]\n")
-            for pair in server.env {
-                push_toml_key(mut out, pair.key)
-                out.push_str(" = ")
-                push_toml_string(mut out, pair.value)
-                out.push_str("\n")
-            }
-        }
+        out.push_str("\n")
+        out.push_str(out_buf.to_str()?)
+        emitted_keys.push(norm_key)
         count += 1u64
     }
 
-    let markers = ManagedMarkers { start: TOML_START_MARKER, end: TOML_END_MARKER }
     if count == 0u64 {
         if exists && existing.contains(TOML_START_MARKER) && existing.contains(TOML_END_MARKER) {
             let cleared = merge_managed_section(existing, markers, "")
+            let cleared_check = validate_toml_document(cleared)
+            if !cleared_check.ok {
+                fail TomlSyncError {
+                    path: dest.rel_path.clone(),
+                    line: cleared_check.line,
+                    col: cleared_check.col,
+                    message: "clearing the managed block in ${dest.rel_path} would produce invalid TOML: ${cleared_check.message}",
+                }
+            }
             std.sys.write_text(cfg_path, cleared)?
             files_written.push(dest.rel_path.clone())
         }
@@ -1013,6 +1732,28 @@ priv fn sync_toml_mcp_file(
     out.push_str(TOML_END_MARKER)
     let section = out.to_str()?
     let merged = merge_managed_section(existing, markers, section)
+    // Strict TOML validation of the full final document before touching the disk.
+    let check = validate_toml_document(merged)
+    if !check.ok {
+        fail TomlSyncError {
+            path: dest.rel_path.clone(),
+            line: check.line,
+            col: check.col,
+            message: "${check.message} (refusing to write invalid TOML; ${dest.rel_path} was left untouched)",
+        }
+    }
+    // Also make sure the managed block itself never duplicates a manual table.
+    let merged_outside = strip_managed_block(existing, markers)
+    for key in existing_toml_mcp_keys(merged_outside) {
+        if emitted_keys.contains(key) {
+            fail TomlSyncError {
+                path: dest.rel_path.clone(),
+                line: 0u64,
+                col: 0u64,
+                message: "refusing to write ${dest.rel_path}: managed MCP server '${key}' collides with a manual table",
+            }
+        }
+    }
     ensure_parent_dir(cfg_path)?
     std.sys.write_text(cfg_path, merged)?
     files_written.push(dest.rel_path.clone())

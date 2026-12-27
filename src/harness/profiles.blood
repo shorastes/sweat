@@ -751,11 +751,16 @@ pub fn install_profile(
     let fetcher = sweat.core.resolve_fetcher_path(opts.fetcher_path)?
 
     let parsed = sweat.core.parse_source(trimmed)?
+    if sweat.core.is_mcp_scheme(parsed.scheme) {
+        fail .InvalidArgs {
+            message: "profile source '${parsed.raw}' must be a github: locator or profile registry ID, not '${parsed.scheme}:'",
+        }
+    }
     let profile_id = parsed.slug.clone()
     let canonical_source = parsed.raw.clone()
     let entry_ep = ""
 
-    if !parsed.is_github {
+    if parsed.scheme == "registry" {
         let .Some(entry) = sweat.core.get_registry_entry(db_path, parsed.raw)? else {
             fail .NotFound {
                 message: "profile '${parsed.raw}' not found in local registry index (run 'sweat update' or pass github:owner/repo[@ref]/path)",
@@ -765,6 +770,11 @@ pub fn install_profile(
         canonical_source = entry.source.clone()
         entry_ep = entry.entrypoint.clone()
         parsed = sweat.core.parse_source(entry.source)?
+        if !parsed.is_github {
+            fail .InvalidArgs {
+                message: "registry entry '${entry.id}' uses '${parsed.scheme}:' and cannot be installed as a markdown profile",
+            }
+        }
         if !entry.git_ref.is_empty() && parsed.git_ref.is_empty() {
             parsed.git_ref = entry.git_ref.clone()
         }

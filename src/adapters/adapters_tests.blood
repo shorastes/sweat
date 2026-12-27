@@ -288,8 +288,11 @@ test "codex sync exports AGENTS.md, .agents/skills, and .codex/config.toml" {
         assert toml_first.contains("[mcp_servers.filesystem]")
         assert toml_first.contains("command = \"npx\"")
         assert toml_first.contains("args = [\"-y\", \"@modelcontextprotocol/server-filesystem\", \".\"]")
-        assert toml_first.contains("[mcp_servers.github.env]")
-        assert toml_first.contains(r#"GITHUB_PERSONAL_ACCESS_TOKEN = "${GITHUB_TOKEN}""#)
+        // The GitHub credential is never written literally: it is forwarded via env_vars.
+        assert toml_first.contains("[mcp_servers.github]")
+        assert toml_first.contains("env_vars = [\"GITHUB_PERSONAL_ACCESS_TOKEN\"]")
+        assert !toml_first.contains("[mcp_servers.github.env]")
+        assert !toml_first.contains(r#"${GITHUB_TOKEN}"#)
         assert toml_first.contains("[mcp_servers.remote-docs]")
         assert toml_first.contains("url = \"https://mcp.example.com/sse\"")
         assert !toml_first.contains("disabled-mcp")
@@ -659,7 +662,9 @@ test "grok sync exports AGENTS.md, .grok/skills, .grok/plugins, and .grok/config
         assert toml_first.contains("sweat sync grok")
         assert toml_first.contains("[mcp_servers.filesystem]")
         assert toml_first.contains("command = \"npx\"")
-        assert toml_first.contains("[mcp_servers.github.env]")
+        assert toml_first.contains("[mcp_servers.github]")
+        assert toml_first.contains("env_vars = [\"GITHUB_PERSONAL_ACCESS_TOKEN\"]")
+        assert !toml_first.contains(r#"${GITHUB_TOKEN}"#)
         assert toml_first.contains("[mcp_servers.remote-docs]")
         assert toml_first.contains("url = \"https://mcp.example.com/sse\"")
         assert !toml_first.contains("disabled-mcp")
@@ -976,5 +981,411 @@ test "opencode sync targets .config/opencode in global roots and merges jsonc cl
         let root = std.json.Cursor.new(cfg_bytes.view_of())
         assert root.field("theme")?.as_str()? == "dark"
         assert root.field("mcp")?.opt_field("filesystem")?.is_some()
+    }
+}
+
+test "toml validator accepts a realistic codex config and rejects duplicate tables" {
+    let valid = r#"
+model = "o3"
+approval_policy = "on-request"
+notify = [ "C:\\Program Files\\node.exe", "turn-ended" ]
+
+[model_providers.arena]
+name = "Arena"
+base_url = "https://api.arena.ai/v1"
+wire_api = "responses"
+env_key = "ARENA_API_KEY"
+requires_openai_auth = false
+
+[mcp_servers.filesystem]
+command = 'C:\\Program Files\\nodejs\\npx.cmd'
+args = ["-y", "@modelcontextprotocol/server-filesystem", 'C:\\Users\\me\\Docs']
+
+[mcp_servers.Roblox_Studio]
+command = "cmd.exe"
+args = ["/c", 'cd /d %LOCALAPPDATA%\\Roblox && .\\mcp.bat']
+
+[mcp_servers.zword.env]
+ZWORD_STORE = 'C:\\Users\\me\\store-codex'
+PORT = 9333
+RATIO = 0.5
+ENABLED = true
+CREATED = 2024-01-02T03:04:05Z
+
+[mcp_servers.node_repl]
+args = []
+command = 'node_repl.exe'
+env_vars = ["BROWSER_USE_ACCESS_PIPE_PATH", "CODEX_HOME"]
+
+# trailing comment
+[[skills.config]]
+path = 'C:\\Users\\me\\.agents\\skills\\a\\SKILL.md'
+enabled = false
+[[skills.config]]
+path = "C:\\Users\\me\\.agents\\skills\\b\\SKILL.md"
+enabled = true
+
+[plugins."visualize@openai-bundled"]
+enabled = true
+
+[projects."c:\\users\\me\\proj"]
+trust_level = "trusted"
+"#
+    let res = validate_toml_document(valid)
+    assert res.message == ""
+    assert res.ok
+
+    let dup_headers = """
+[mcp_servers.Roblox_Studio]
+command = "cmd.exe"
+
+[mcp_servers.Roblox_Studio]
+command = "cmd.exe"
+"""
+    let dup_res = validate_toml_document(dup_headers)
+    assert !dup_res.ok
+    assert dup_res.message.contains("declared more than once")
+    assert dup_res.line == 5u64
+
+    let dup_keys = """
+[mcp_servers.x]
+command = "a"
+command = "b"
+"""
+    let dup_keys_res = validate_toml_document(dup_keys)
+    assert !dup_keys_res.ok
+    assert dup_keys_res.message.contains("defined more than once")
+
+    let unterminated = """
+[mcp_servers.x]
+command = "npx
+"""
+    let un_res = validate_toml_document(unterminated)
+    assert !un_res.ok
+    assert un_res.message.contains("unterminated")
+
+    let bad_syntax = """
+[mcp_servers.x
+command = "npx"
+"""
+    let bad_res = validate_toml_document(bad_syntax)
+    assert !bad_res.ok
+    assert bad_res.message.contains("']'")
+
+    let no_value = """
+[mcp_servers.x]
+command =
+"""
+    let nv_res = validate_toml_document(no_value)
+    assert !nv_res.ok
+
+    let paths = toml_table_paths(valid)
+    assert paths.len() >= 7u64
+    let saw_roblox = false
+    for p in paths {
+        if p.len() == 2u64 && p[0] == "mcp_servers" && p[1] == "Roblox_Studio" {
+            saw_roblox = true
+        }
+    }
+    assert saw_roblox
+}
+
+/// Builds a manifest with the tricky MCP shapes the Codex sync must handle.
+priv fn tricky_mcp_manifest() -> sweat.types.Manifest {
+    sweat.types.Manifest {
+        version: 1,
+        registry_url: "https://example.com/registry.json",
+        instructions: [],
+        skills: [],
+        plugins: [],
+        mcp_servers: [
+            sweat.types.McpServer {
+                id: "Roblox_Studio",
+                command: "cmd.exe",
+                args: ["/c", "cd /d %LOCALAPPDATA%\\Roblox && .\\mcp.bat"],
+                env: [],
+                url: "",
+                enabled: true,
+                description: "Manual duplicate must not be re-emitted",
+            },
+            sweat.types.McpServer {
+                id: "roblox-studio",
+                command: "cmd.exe",
+                args: ["/c", "mcp.bat"],
+                env: [],
+                url: "",
+                enabled: true,
+                description: "Separator variant of the manual server",
+            },
+            sweat.types.McpServer {
+                id: "vercel",
+                command: "",
+                args: [],
+                env: [],
+                url: "https://mcp.vercel.com",
+                enabled: true,
+                description: "Remote HTTP MCP",
+            },
+            sweat.types.McpServer {
+                id: "forge-mcp",
+                command: "",
+                args: [],
+                env: [],
+                url: "https://forgegui.com/mcp",
+                enabled: true,
+                description: "Remote HTTP MCP with header",
+                headers: [sweat.types.EnvVar { key: "X-Forge-Client", value: "sweat" }],
+            },
+            sweat.types.McpServer {
+                id: "empty-command",
+                command: "",
+                args: [],
+                env: [],
+                url: "",
+                enabled: true,
+                description: "Incomplete server: no command and no url",
+            },
+            sweat.types.McpServer {
+                id: "zword",
+                command: "zword-mcp.exe",
+                args: [
+                    "--store",
+                    "C:\\Users\\me\\AppData\\Local\\GDC\\Zword\\store-antigravity",
+                    "--tools",
+                    "compact",
+                ],
+                env: [],
+                url: "",
+                enabled: true,
+                description: "Antigravity store path must be rewritten",
+            },
+            sweat.types.McpServer {
+                id: "mcp-toolbox-for-databases",
+                command: "npx",
+                args: [
+                    "-y",
+                    "@toolbox-sdk/server@>=0.26.0",
+                    "--tools-file=",
+                    "--stdio",
+                    "--user-agent-metadata",
+                    "antigravity",
+                ],
+                env: [],
+                url: "",
+                enabled: true,
+                description: "Antigravity flags and empty flag values must be dropped",
+            },
+            sweat.types.McpServer {
+                id: "github-mcp-server",
+                command: "docker",
+                args: ["run", "-i", "--rm", "-e", "GITHUB_PERSONAL_ACCESS_TOKEN", "ghcr.io/github/github-mcp-server"],
+                env: [sweat.types.EnvVar { key: "GITHUB_PERSONAL_ACCESS_TOKEN", value: "ghp_FAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE" }],
+                url: "",
+                enabled: true,
+                description: "Secret must not be written in plain text",
+            },
+            sweat.types.McpServer {
+                id: "godot",
+                command: "godot-mcp.exe",
+                args: [],
+                env: [sweat.types.EnvVar { key: "GODOT_DEBUG_PORT", value: "9333" }],
+                url: "",
+                enabled: true,
+                description: "Non-secret env stays in .env",
+            },
+        ],
+    }
+}
+
+priv fn count_occurrences(haystack: str, needle: str) -> u64 {
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < haystack.len() {
+        let found = (try haystack.find_from(needle, at)).ok()
+        if found is .Some(idx) {
+            count += 1u64
+            at = idx + needle.len()
+        } else {
+            break
+        }
+    }
+    count
+}
+
+test "codex sync never duplicates a manual mcp table and keeps it intact" {
+    provide { std.sys.MemFs } {
+        let pkgs = "/home/user/.sweat/packages"
+        let proj = "/work/codex-dup"
+        seed_packages(pkgs)?
+        std.sys.Fs.make_dir_all("$proj/.codex")?
+        let manual = r#"model = "o3"
+
+[mcp_servers.Roblox_Studio]
+command = "cmd.exe"
+args = ["/c", "manual-roblox"]
+
+[mcp_servers.blender]
+command = "uvx"
+args = ["mcp-for-blender"]
+"#
+        std.sys.write_text("$proj/.codex/config.toml", manual)?
+
+        let summary = sync_codex(tricky_mcp_manifest(), pkgs, proj)?
+        let toml_text = std.sys.Fs.read_text("$proj/.codex/config.toml")?
+
+        // (d) the final document must always be valid TOML
+        let check = validate_toml_document(toml_text)
+        assert check.ok
+        assert check.message == ""
+
+        // (a) the manual Roblox_Studio is kept once, never re-emitted in the managed block
+        assert count_occurrences(toml_text, "[mcp_servers.Roblox_Studio]") == 1u64
+        assert toml_text.contains("manual-roblox")
+        // separator/case variant collides with the manual server too
+        assert !toml_text.contains("[mcp_servers.roblox-studio]")
+        // the managed block starts after the manual content
+        let marker_idx = (try toml_text.find("# sweat:start")).ok() ?? 0u64
+        let manual_idx = (try toml_text.find("[mcp_servers.Roblox_Studio]")).ok() ?? 0u64
+        assert manual_idx < marker_idx
+
+        // (b) remote servers keep their url (and non-secret headers)
+        assert toml_text.contains("[mcp_servers.vercel]")
+        assert toml_text.contains("url = \"https://mcp.vercel.com\"")
+        assert !toml_text.contains("config.toml: no command")
+        assert toml_text.contains("[mcp_servers.forge-mcp]")
+        assert toml_text.contains("url = \"https://forgegui.com/mcp\"")
+        assert toml_text.contains("[mcp_servers.forge-mcp.http_headers]")
+        assert toml_text.contains("X-Forge-Client = \"sweat\"")
+
+        // (c) a server with an empty command and no url is skipped, never enabled
+        assert !toml_text.contains("[mcp_servers.empty-command]")
+        assert !toml_text.contains("command = \"\"")
+        let empty_warned = for w in summary.warnings {
+            if w.contains("empty-command") { break true }
+        } else { false }
+        assert empty_warned
+
+        // other-client artifacts are not leaked into Codex
+        assert !toml_text.contains("store-antigravity")
+        assert toml_text.contains("store-codex")
+        assert !toml_text.contains("--tools-file=")
+        assert !toml_text.contains("--user-agent-metadata")
+        assert !toml_text.contains("antigravity")
+
+        // credentials are never written in clear text; env_vars is used instead
+        assert !toml_text.contains("ghp_")
+        assert toml_text.contains("env_vars = [\"GITHUB_PERSONAL_ACCESS_TOKEN\"]")
+        // non-secret env vars remain in [mcp_servers.<id>.env]
+        assert toml_text.contains("[mcp_servers.godot.env]")
+        assert toml_text.contains("GODOT_DEBUG_PORT = \"9333\"")
+    }
+}
+
+test "codex sync warns about colliding manual tables and stays idempotent" {
+    provide { std.sys.MemFs } {
+        let pkgs = "/home/user/.sweat/packages"
+        let proj = "/work/codex-idem"
+        seed_packages(pkgs)?
+        std.sys.Fs.make_dir_all("$proj/.codex")?
+        std.sys.write_text(
+            "$proj/.codex/config.toml",
+            "model = \"o3\"\n\n[mcp_servers.Roblox_Studio]\ncommand = \"cmd.exe\"\n",
+        )?
+
+        let first = sync_codex(tricky_mcp_manifest(), pkgs, proj)?
+        let toml_first = std.sys.Fs.read_text("$proj/.codex/config.toml")?
+        let warned = for w in first.warnings {
+            if w.contains("Roblox_Studio") && w.contains("manual") { break true }
+        } else { false }
+        assert warned
+        assert validate_toml_document(toml_first).ok
+
+        let second = sync_codex(tricky_mcp_manifest(), pkgs, proj)?
+        let toml_second = std.sys.Fs.read_text("$proj/.codex/config.toml")?
+        assert toml_second == toml_first
+        assert second.mcp_servers_synced == first.mcp_servers_synced
+        assert validate_toml_document(toml_second).ok
+    }
+}
+
+test "codex sync aborts without writing when the existing file is invalid TOML" {
+    provide { std.sys.MemFs } {
+        let pkgs = "/home/user/.sweat/packages"
+        let proj = "/work/codex-invalid"
+        seed_packages(pkgs)?
+        std.sys.Fs.make_dir_all("$proj/.codex")?
+        let broken = "model = \"o3\"\n[mcp_servers.x\ncommand = \"npx\"\n"
+        std.sys.write_text("$proj/.codex/config.toml", broken)?
+
+        let aborted = try {
+            let _ = sync_codex(sample_manifest(), pkgs, proj)?
+            ""
+        } catch {
+            std.sys.IoError { .. } => "unexpected io error",
+            std.Malformed { .. } => "unexpected malformed error",
+            TomlSyncError { message, .. } => message,
+        }
+        assert aborted.contains("not valid TOML")
+        assert aborted.contains("expected ']'")
+        // the original file is untouched after the aborted sync
+        assert std.sys.Fs.read_text("$proj/.codex/config.toml")? == broken
+        let intact = validate_toml_document(std.sys.Fs.read_text("$proj/.codex/config.toml")?)
+        assert !intact.ok
+    }
+}
+
+test "codex sync filters servers by target and validates json/opencode output" {
+    provide { std.sys.MemFs } {
+        let pkgs = "/home/user/.sweat/packages"
+        let proj = "/work/codex-targets"
+        seed_packages(pkgs)?
+        let manifest = sweat.types.Manifest {
+            version: 1,
+            registry_url: "https://example.com/registry.json",
+            instructions: [],
+            skills: [],
+            plugins: [],
+            mcp_servers: [
+                sweat.types.McpServer {
+                    id: "only-codex",
+                    command: "npx",
+                    args: ["-y", "only-codex"],
+                    env: [],
+                    url: "",
+                    enabled: true,
+                    description: "",
+                    targets: ["codex"],
+                },
+                sweat.types.McpServer {
+                    id: "only-claude",
+                    command: "npx",
+                    args: ["--tools-file=", "--user-agent-metadata", "antigravity", "x"],
+                    env: [],
+                    url: "",
+                    enabled: true,
+                    description: "",
+                    targets: ["claude"],
+                },
+            ],
+        }
+        let codex = sync_codex(manifest, pkgs, proj)?
+        let codex_toml = std.sys.Fs.read_text("$proj/.codex/config.toml")?
+        assert validate_toml_document(codex_toml).ok
+        assert codex_toml.contains("[mcp_servers.only-codex]")
+        assert !codex_toml.contains("only-claude")
+        assert codex.mcp_servers_synced == 1u64
+
+        let claude = sync_claude(manifest, pkgs, proj)?
+        let claude_json = std.sys.Fs.read_text("$proj/.mcp.json")?
+        let cb = std.bytes.of_str(claude_json)
+        let root = std.json.Cursor.new(cb.view_of())
+        let servers = root.field("mcpServers")?
+        assert !claude_json.contains("only-codex")
+        let local = servers.field("only-claude")?
+        assert local.field("command")?.as_str()? == "npx"
+        // leaked antigravity flags are stripped for other targets too
+        assert !claude_json.contains("--tools-file=")
+        assert !claude_json.contains("antigravity")
+        assert claude.mcp_servers_synced == 1u64
     }
 }

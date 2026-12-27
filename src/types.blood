@@ -30,6 +30,12 @@ pub struct McpServer {
     pub url: str
     pub enabled: bool
     pub description: str
+    @std.Json(omit_empty)
+    pub headers: Vec<EnvVar> = []
+    @std.Json(omit_empty)
+    pub env_vars: Vec<str> = []
+    @std.Json(omit_empty)
+    pub targets: Vec<str> = []
 }
 
 /// A custom LLM router endpoint declared under `routers:` in sweat.yaml.
@@ -160,6 +166,8 @@ pub struct SyncSummary {
     pub plugins_synced: u64
     pub mcp_servers_synced: u64
     pub files_written: Vec<str>
+    @std.Json(omit_empty)
+    pub warnings: Vec<str> = []
 }
 
 test "types json round-trip" {

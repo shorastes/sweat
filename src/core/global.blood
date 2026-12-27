@@ -555,6 +555,8 @@ priv fn parse_json_mcp_entry(id: str, entry_raw: str, target: str) -> sweat.type
     let command = ""
     let args: Vec<str> = []
     let env: Vec<sweat.types.EnvVar> = []
+    let headers: Vec<sweat.types.EnvVar> = []
+    let env_vars: Vec<str> = []
     let url = ""
     let enabled = true
 
@@ -565,11 +567,11 @@ priv fn parse_json_mcp_entry(id: str, entry_raw: str, target: str) -> sweat.type
                 let parsed = parse_json_value(f.raw)
                 if parsed is .Some(v) {
                     if v.as_str() is .Some(s) {
-                        command = s
+                        command = s.trim()
                     } else if v.is_array() {
                         let parts = json_str_array_of_raw(f.raw)
                         if !parts.is_empty() {
-                            command = parts[0].clone()
+                            command = parts[0].trim()
                             for i in 1..parts.len() {
                                 args.push(parts[i].clone())
                             }
@@ -596,10 +598,30 @@ priv fn parse_json_mcp_entry(id: str, entry_raw: str, target: str) -> sweat.type
                 } else {
                     env = json_object_env_of_raw(f.raw)
                 }
-            } else if f.key == "url" {
-                url = json_str_of_raw(f.raw)
+            } else if f.key == "headers" || f.key == "http_headers" {
+                let more = json_object_env_of_raw(f.raw)
+                for h in more {
+                    headers.push(h.clone())
+                }
+            } else if f.key == "env_vars" || f.key == "envVars" {
+                let names = json_str_array_of_raw(f.raw)
+                for n in names {
+                    let trimmed = n.trim()
+                    if !trimmed.is_empty() && !env_vars.contains(trimmed) {
+                        env_vars.push(trimmed)
+                    }
+                }
+            } else if f.key == "url" || f.key == "serverUrl" || f.key == "httpUrl" || f.key == "server_url" || f.key == "endpoint" {
+                let candidate = json_str_of_raw(f.raw).trim()
+                if !candidate.is_empty() && url.is_empty() {
+                    url = candidate
+                }
             } else if f.key == "enabled" {
                 enabled = json_bool_of_raw(f.raw, true)
+            } else if f.key == "disabled" {
+                if json_bool_of_raw(f.raw, false) {
+                    enabled = false
+                }
             }
         }
     }
@@ -612,6 +634,9 @@ priv fn parse_json_mcp_entry(id: str, entry_raw: str, target: str) -> sweat.type
         url,
         enabled,
         description: "Imported from $target",
+        headers,
+        env_vars,
+        targets: [],
     }
 }
 
@@ -807,6 +832,8 @@ priv fn parse_toml_mcp_servers(text: str, target: str) -> Vec<sweat.types.McpSer
     let servers: Vec<sweat.types.McpServer> = []
     let in_section = false
     let in_env = false
+    let in_headers = false
+    let in_env_headers = false
     let current_idx: u64 = 0
 
     for raw_line in text.split("\n") {
@@ -823,6 +850,30 @@ priv fn parse_toml_mcp_servers(text: str, target: str) -> Vec<sweat.types.McpSer
                     if find_mcp_index(servers, base_id) is .Some(idx) {
                         current_idx = idx
                         in_env = true
+                        in_headers = false
+                        in_env_headers = false
+                        in_section = true
+                    } else {
+                        in_section = false
+                    }
+                } else if rest.ends_with(".http_headers") {
+                    let base_id = strip_toml_key_quotes(rest[0..(rest.len() - 13)].clone())
+                    if find_mcp_index(servers, base_id) is .Some(idx) {
+                        current_idx = idx
+                        in_env = false
+                        in_headers = true
+                        in_env_headers = false
+                        in_section = true
+                    } else {
+                        in_section = false
+                    }
+                } else if rest.ends_with(".env_http_headers") {
+                    let base_id = strip_toml_key_quotes(rest[0..(rest.len() - 17)].clone())
+                    if find_mcp_index(servers, base_id) is .Some(idx) {
+                        current_idx = idx
+                        in_env = false
+                        in_headers = false
+                        in_env_headers = true
                         in_section = true
                     } else {
                         in_section = false
@@ -845,6 +896,8 @@ priv fn parse_toml_mcp_servers(text: str, target: str) -> Vec<sweat.types.McpSer
                         })
                     }
                     in_env = false
+                    in_headers = false
+                    in_env_headers = false
                     in_section = true
                 }
             } else {
@@ -864,12 +917,32 @@ priv fn parse_toml_mcp_servers(text: str, target: str) -> Vec<sweat.types.McpSer
                     key,
                     value: parse_toml_string_literal(val),
                 })
+            } else if in_headers {
+                servers[current_idx].headers.push(sweat.types.EnvVar {
+                    key,
+                    value: parse_toml_string_literal(val),
+                })
+            } else if in_env_headers {
+                let header_name = strip_toml_key_quotes(key)
+                let var_name = parse_toml_string_literal(val)
+                if !var_name.is_empty() && !servers[current_idx].env_vars.contains(var_name) {
+                    servers[current_idx].env_vars.push(var_name)
+                }
+                let _ = header_name
             } else if key == "command" {
                 servers[current_idx].command = parse_toml_string_literal(val)
             } else if key == "url" {
                 servers[current_idx].url = parse_toml_string_literal(val)
             } else if key == "args" {
                 servers[current_idx].args = parse_toml_string_array(val)
+            } else if key == "env_vars" || key == "envVars" {
+                let names = parse_toml_string_array(val)
+                for n in names {
+                    let trimmed = n.trim()
+                    if !trimmed.is_empty() && !servers[current_idx].env_vars.contains(trimmed) {
+                        servers[current_idx].env_vars.push(trimmed)
+                    }
+                }
             } else if key == "enabled" {
                 servers[current_idx].enabled = val == "true"
             }
@@ -974,6 +1047,40 @@ priv fn parse_hermes_mcp_servers(text: str, target: str) -> Vec<sweat.types.McpS
                         srv.env.push(sweat.types.EnvVar { key: ek, value: ev })
                     }
                     e_cur = doc.next_child(env_id, ev_raw)
+                }
+            }
+        }
+        if doc.get(v_id, "headers") is .Some(headers_raw) {
+            let headers_id = resolve_yaml_node(doc, headers_raw)
+            if doc.kind(headers_id) is .Map {
+                let h_cur = doc.first_child(headers_id)
+                while h_cur is .Some(hk_raw) {
+                    let hv_opt = doc.next_child(headers_id, hk_raw)
+                    if hv_opt is .None {
+                        break
+                    }
+                    let .Some(hv_raw) = hv_opt else { break }
+                    let hk = doc.as_str(resolve_yaml_node(doc, hk_raw)) ?? ""
+                    let hv = doc.as_str(resolve_yaml_node(doc, hv_raw)) ?? ""
+                    if !hk.is_empty() {
+                        srv.headers.push(sweat.types.EnvVar { key: hk, value: hv })
+                    }
+                    h_cur = doc.next_child(headers_id, hv_raw)
+                }
+            }
+        }
+        if doc.get(v_id, "env_vars") is .Some(evars_raw) {
+            let evars_id = resolve_yaml_node(doc, evars_raw)
+            if doc.kind(evars_id) is .Seq {
+                let v_cur = doc.first_child(evars_id)
+                while v_cur is .Some(vr_raw) {
+                    if doc.as_str(resolve_yaml_node(doc, vr_raw)) is .Some(v_name) {
+                        let trimmed = v_name.trim()
+                        if !trimmed.is_empty() && !srv.env_vars.contains(trimmed) {
+                            srv.env_vars.push(trimmed)
+                        }
+                    }
+                    v_cur = doc.next_child(evars_id, vr_raw)
                 }
             }
         }
@@ -1302,6 +1409,10 @@ pub fn sync_global_from(
             }
             std.Malformed { .. } => {
                 fail .ManifestError { message: "$target global sync failed due to malformed content" }
+            }
+            sweat.adapters.TomlSyncError { path, line, col, message } => {
+                let where = if line > 0u64 { " at line $line, column $col" } else { "" }
+                fail .ManifestError { message: "$target global sync aborted: $path$where: $message" }
             }
         }
         record_sync(db_path, global_root, summary, now_rfc3339())?

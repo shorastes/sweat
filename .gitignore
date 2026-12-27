@@ -3,6 +3,7 @@
 /src-tauri/binaries/*
 !/src-tauri/binaries/.gitkeep
 *.exe
+*.msi
 sweat
 .blood/
 .blood-cache
@@ -16,7 +17,6 @@ sweat.db-journal
 /an-lise-do-projeto-e-atualiza-es-futuras.json
 /Sweat Hub — Arquitetura, Meta-Harness e Roadmap (1).md
 /sweatlogo.jpeg
-/registry.json
 /examples/.*
 /examples/AGENTS.md
 /examples/CLAUDE.md

@@ -1,6 +1,6 @@
 namespace sweat.core
 
-pub const SWEAT_VERSION: str = "0.1.2"
+pub const SWEAT_VERSION: str = "0.1.3"
 
 priv fn is_ascii_letter_byte(b: u8) -> bool {
     (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
@@ -42,7 +42,12 @@ pub enum Command {
     Version
     Init
     Update
-    Search { term: str }
+    Search {
+        term: str
+        category: str = ""
+        kind: str = ""
+    }
+    Categories
     Add { source: str }
     List
     Import {
@@ -175,6 +180,20 @@ pub struct SearchOutput {
     pub results: Vec<RegistryEntry>
 }
 
+/// JSON payload for `sweat categories --json`.
+@derive(std.Json, Eq, Show)
+pub struct CategoriesOutput {
+    pub count: u64
+    pub categories: Vec<RegistryCategorySummary>
+}
+
+/// One registry category with how many entries it holds.
+@derive(std.Json, Eq, Show)
+pub struct RegistryCategorySummary {
+    pub category: str
+    pub count: u64
+}
+
 /// JSON payload for `sweat list --json`.
 @derive(std.Json, Eq, Show)
 pub struct ListOutput {
@@ -236,8 +255,10 @@ USAGE:
 COMMANDS:
   init                       Create sweat.yaml, ~/.sweat/global.yaml and initialize ~/.sweat/
   update                     Fetch configured registry into ~/.sweat/index.db (ETag cached)
-  search <term>              Search cached registry entries instantaneously offline
-  add <source>               Install a registry ID or github:owner/repo[@ref][/path]
+  search [term] [--category <name>] [--kind skill|instruction|plugin|mcp]
+                             Search cached registry entries by keyword, tag, or category
+  categories                 List all registry categories and their entry counts
+  add <source>               Install a registry ID, github:owner/repo[@ref][/path], or npm:/pypi:/docker:/remote: MCP
   list                       List all items in sweat.yaml with active/inactive status
   import <agent> [--no-sync] Import skills and MCPs from an existing agent into ~/.sweat/global.yaml
   detect                     Auto-detect installed/configured agents and their items
@@ -353,6 +374,10 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
     let no_tty_mode = false
     let global_flag = false
     let import_no_sync = false
+    let search_category = ""
+    let saw_search_category = false
+    let search_kind = ""
+    let saw_search_kind = false
     let help_requested = false
     let version_requested = false
     let positionals: Vec<str> = []
@@ -494,6 +519,30 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
         if arg == "--refresh" {
             mcp_refresh = true
             i += 1
+            continue
+        }
+        if arg == "--category" {
+            if i + 1 >= args.len() {
+                fail .InvalidArgs { message: "--category requires a category name (e.g. 'blood', 'mcp', 'skills')" }
+            }
+            search_category = to_ascii_lower(args[i + 1].trim())
+            if search_category.is_empty() {
+                fail .InvalidArgs { message: "--category cannot be empty" }
+            }
+            saw_search_category = true
+            i += 2
+            continue
+        }
+        if arg == "--kind" {
+            if i + 1 >= args.len() {
+                fail .InvalidArgs { message: "--kind requires one of: skill, instruction, plugin, mcp" }
+            }
+            search_kind = to_ascii_lower(args[i + 1].trim())
+            if search_kind != "skill" && search_kind != "instruction" && search_kind != "plugin" && search_kind != "mcp" {
+                fail .InvalidArgs { message: "unsupported --kind '${args[i + 1]}' (expected one of: skill, instruction, plugin, mcp)" }
+            }
+            saw_search_kind = true
+            i += 2
             continue
         }
         if arg == "--args" {
@@ -693,6 +742,9 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
     let sub = positionals[0].clone()
     if import_no_sync && sub != "import" {
         fail .InvalidArgs { message: "'--no-sync' is only valid with 'sweat import'" }
+    }
+    if (saw_search_category || saw_search_kind) && sub != "search" {
+        fail .InvalidArgs { message: "'--category' and '--kind' are only valid with 'sweat search'" }
     }
     if sub == "ui" {
         if positionals.len() > 1 {
@@ -1034,15 +1086,24 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
         return ParsedCli { opts, cmd: .Update }
     }
     if sub == "search" {
-        if positionals.len() < 2 {
-            fail .InvalidArgs { message: "usage: sweat search <term>" }
+        if positionals.len() < 2 && !saw_search_category && !saw_search_kind {
+            fail .InvalidArgs { message: "usage: sweat search [term] [--category <name>] [--kind skill|instruction|plugin|mcp]" }
         }
         let terms = positionals.slice(1, positionals.len())
-        return ParsedCli { opts, cmd: .Search { term: std.text.join(terms, " ") } }
+        return ParsedCli {
+            opts,
+            cmd: .Search {
+                term: std.text.join(terms, " "),
+                category: search_category,
+                kind: search_kind,
+            },
+        }
     }
     if sub == "add" {
         if positionals.len() != 2 {
-            fail .InvalidArgs { message: "usage: sweat add <registry-id | github:owner/repo[@ref][/path]>" }
+            fail .InvalidArgs {
+                message: "usage: sweat add <registry-id | github:owner/repo[@ref][/path] | npm:<pkg> | pypi:<pkg> | docker:<image> | remote:<url>>",
+            }
         }
         return ParsedCli { opts, cmd: .Add { source: positionals[1].clone() } }
     }
@@ -1051,6 +1112,12 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
             fail .InvalidArgs { message: "'sweat list' takes no positional arguments" }
         }
         return ParsedCli { opts, cmd: .List }
+    }
+    if sub == "categories" || sub == "cats" {
+        if positionals.len() > 1 {
+            fail .InvalidArgs { message: "'sweat categories' takes no positional arguments" }
+        }
+        return ParsedCli { opts, cmd: .Categories }
     }
     if sub == "import" {
         if positionals.len() != 2 {
@@ -1368,10 +1435,13 @@ priv fn cmd_update(opts: GlobalOpts) needs { std.sys.Fs, std.sys.Env, std.sys.Pr
     }
 }
 
-priv fn cmd_search(opts: GlobalOpts, term: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { CoreError } {
+priv fn cmd_search(opts: GlobalOpts, term: str, category: str, kind: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { CoreError } {
     let home = resolve_home_dir(opts)?
     let db_path = ensure_home_layout(home)?
-    let results = search_registry(db_path, term)?
+    let results = search_registry_filtered(
+        db_path,
+        RegistryFilter { term: term.clone(), category: category.clone(), kind: kind.clone() },
+    )?
 
     if opts.json {
         let count = results.len()
@@ -1385,18 +1455,54 @@ priv fn cmd_search(opts: GlobalOpts, term: str) needs { std.sys.Fs, std.sys.Env,
     }
 
     if results.is_empty() {
-        write_stdout("No registry packages found matching '$term'. Run 'sweat update' to refresh the index.\n")?
+        let filter_desc = if !category.is_empty() || !kind.is_empty() {
+            " (category='$category' kind='$kind')"
+        } else {
+            ""
+        }
+        write_stdout("No registry packages found matching '$term'$filter_desc. Run 'sweat update' to refresh the index.\n")?
         return
     }
     write_stdout("Found ${results.len()} package(s) matching '$term':\n")?
     for item in results {
         let title = if item.name.is_empty() { item.id } else { item.name }
-        write_stdout("  ${item.id}  [${item.kind}]  $title\n")?
+        let cat_part = if item.category.is_empty() { "" } else { "  #${item.category}" }
+        write_stdout("  ${item.id}  [${item.kind}]$cat_part  $title\n")?
         if !item.description.is_empty() {
             write_stdout("    ${item.description}\n")?
         }
+        if !item.keywords.is_empty() {
+            write_stdout("    keywords: ${std.text.join(item.keywords, ", ")}\n")?
+        }
         write_stdout("    source: ${item.source}\n")?
     }
+}
+
+priv fn cmd_categories(opts: GlobalOpts) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { CoreError } {
+    let home = resolve_home_dir(opts)?
+    let db_path = ensure_home_layout(home)?
+    let counts = list_registry_category_counts(db_path)?
+
+    let summaries: Vec<RegistryCategorySummary> = []
+    for c in counts {
+        summaries.push(RegistryCategorySummary { category: c.category, count: c.count })
+    }
+
+    if opts.json {
+        let count = summaries.len()
+        let out = CategoriesOutput { count, categories: summaries }
+        write_json_envelope("categories", std.json.encode(out))?
+        return
+    }
+    if summaries.is_empty() {
+        write_stdout("No categories indexed yet. Run 'sweat update' to refresh the registry index.\n")?
+        return
+    }
+    write_stdout("Registry categories (${summaries.len()}):\n")?
+    for s in summaries {
+        write_stdout("  ${s.category}  (${s.count})\n")?
+    }
+    write_stdout("Use 'sweat search <term> --category <name>' to filter by category.\n")?
 }
 
 priv fn copy_dir_recursive(src: str, dst: str) needs { std.sys.Fs } fails { CoreError } {
@@ -1432,7 +1538,71 @@ priv fn copy_dir_recursive(src: str, dst: str) needs { std.sys.Fs } fails { Core
     }
 }
 
-/// Executes the core `add` pipeline (registry lookup or GitHub source -> fetcher -> store -> sweat.yaml).
+priv fn build_mcp_server_from_source(
+    id: str,
+    parsed: ParsedSource,
+    description: str,
+) -> sweat.types.McpServer fails { CoreError } {
+    if parsed.scheme == "npm" {
+        return sweat.types.McpServer {
+            id: id.clone(),
+            command: "npx",
+            args: ["-y", parsed.target.clone()],
+            env: [],
+            url: "",
+            enabled: true,
+            description: description.clone(),
+            headers: [],
+            env_vars: [],
+            targets: [],
+        }
+    }
+    if parsed.scheme == "pypi" {
+        return sweat.types.McpServer {
+            id: id.clone(),
+            command: "uvx",
+            args: [parsed.target.clone()],
+            env: [],
+            url: "",
+            enabled: true,
+            description: description.clone(),
+            headers: [],
+            env_vars: [],
+            targets: [],
+        }
+    }
+    if parsed.scheme == "docker" {
+        return sweat.types.McpServer {
+            id: id.clone(),
+            command: "docker",
+            args: ["run", "-i", "--rm", parsed.target.clone()],
+            env: [],
+            url: "",
+            enabled: true,
+            description: description.clone(),
+            headers: [],
+            env_vars: [],
+            targets: [],
+        }
+    }
+    if parsed.scheme == "remote" {
+        return sweat.types.McpServer {
+            id: id.clone(),
+            command: "",
+            args: [],
+            env: [],
+            url: parsed.target.clone(),
+            enabled: true,
+            description: description.clone(),
+            headers: [],
+            env_vars: [],
+            targets: [],
+        }
+    }
+    fail .InvalidArgs { message: "unsupported MCP source scheme '${parsed.scheme}'" }
+}
+
+/// Executes the core `add` pipeline (registry lookup, MCP scheme config, or GitHub fetch -> store -> sweat.yaml).
 pub fn run_add(
     opts: GlobalOpts,
     raw_source: str,
@@ -1440,7 +1610,6 @@ pub fn run_add(
     let home = resolve_home_dir(opts)?
     let db_path = ensure_home_layout(home)?
     let packages_dir = std.path.join(home, "packages")
-    let fetcher = resolve_fetcher_path(opts.fetcher_path)?
 
     let parsed = parse_source(raw_source)?
     let reg_kind = ""
@@ -1448,10 +1617,10 @@ pub fn run_add(
     let pkg_id = parsed.slug.clone()
     let canonical_source = parsed.raw.clone()
 
-    if !parsed.is_github {
+    if parsed.scheme == "registry" {
         let .Some(entry) = get_registry_entry(db_path, parsed.raw)? else {
             fail .NotFound {
-                message: "package '${parsed.raw}' not found in local registry index (run 'sweat update' or pass github:owner/repo)",
+                message: "package '${parsed.raw}' not found in local registry index (run 'sweat update' or pass github:owner/repo, npm:<pkg>, pypi:<pkg>, docker:<image>, or remote:<url>)",
             }
         }
         pkg_id = entry.id.clone()
@@ -1459,14 +1628,44 @@ pub fn run_add(
         reg_desc = entry.description.clone()
         canonical_source = entry.source.clone()
         parsed = parse_source(entry.source)?
-        if !entry.git_ref.is_empty() && parsed.git_ref.is_empty() {
-            parsed.git_ref = entry.git_ref.clone()
+        if parsed.scheme == "registry" {
+            fail .InvalidArgs {
+                message: "registry entry '${entry.id}' has unsupported source '${entry.source}'",
+            }
         }
-        if !entry.path.is_empty() && parsed.path.is_empty() {
-            parsed.path = entry.path.clone()
-            parsed.is_direct_file = is_known_file_path(entry.path)
+        if parsed.is_github {
+            if !entry.git_ref.is_empty() && parsed.git_ref.is_empty() {
+                parsed.git_ref = entry.git_ref.clone()
+            }
+            if !entry.path.is_empty() && parsed.path.is_empty() {
+                parsed.path = entry.path.clone()
+                parsed.is_direct_file = is_known_file_path(entry.path)
+            }
         }
     }
+
+    if is_mcp_scheme(parsed.scheme) {
+        let srv = build_mcp_server_from_source(pkg_id, parsed, reg_desc)?
+        let manifest = if fs_exists(opts.manifest_path) {
+            read_manifest_file(opts.manifest_path)?
+        } else {
+            default_manifest()
+        }
+        upsert_mcp_server(mut manifest, move srv)
+        write_manifest_file(opts.manifest_path, manifest)?
+
+        return AddResult {
+            id: pkg_id,
+            kind: "mcp",
+            source: canonical_source,
+            git_ref: "",
+            file_count: 0u64,
+            dest_dir: "",
+            strategy: "mcp-config",
+        }
+    }
+
+    let fetcher = resolve_fetcher_path(opts.fetcher_path)?
 
     // If git_ref is already known, fetch directly into <packages_dir>/<id>/<git_ref>.
     // If git_ref is omitted, fetch into a staging cache dir first, then place under <packages_dir>/<id>/<resolved_ref>.
@@ -1582,6 +1781,11 @@ priv fn cmd_add(opts: GlobalOpts, raw_source: str) needs { std.sys.Fs, std.sys.E
     let added = run_add(opts, raw_source)?
     if opts.json {
         write_json_envelope("add", std.json.encode(added))?
+        return
+    }
+    if added.strategy == "mcp-config" {
+        write_stdout("Added ${added.id} [${added.kind}] via ${added.strategy} (${added.source})\n")?
+        write_stdout("  manifest: ${opts.manifest_path}\n")?
         return
     }
     write_stdout("Added ${added.id} [${added.kind}] via ${added.strategy} (${added.file_count} file(s), ref=${added.git_ref})\n")?
@@ -1703,6 +1907,10 @@ pub fn run_sync(
         std.Malformed { .. } => {
             fail .ManifestError { message: "$target sync failed due to malformed UTF-8 or JSON content" }
         }
+        sweat.adapters.TomlSyncError { path, line, col, message } => {
+            let where = if line > 0u64 { " at line $line, column $col" } else { "" }
+            fail .ManifestError { message: "$target sync aborted: $path$where: $message" }
+        }
     }
 
     record_sync(db_path, sync_dir, summary, now_rfc3339())?
@@ -1720,6 +1928,9 @@ priv fn print_sync_summary(summary: sweat.types.SyncSummary, heading: str) needs
         for f in summary.files_written {
             write_stdout("    - $f\n")?
         }
+    }
+    for w in summary.warnings {
+        std.sys.Stdio.eprintln("warning: $w")
     }
 }
 
@@ -2101,9 +2312,10 @@ priv fn dispatch(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Proces
         },
         .Init => cmd_init(opts)?,
         .Update => cmd_update(opts)?,
-        .Search { term } => cmd_search(opts, term)?,
+        .Search { term, category, kind } => cmd_search(opts, term, category, kind)?,
         .Add { source } => cmd_add(opts, source)?,
         .List => cmd_list(opts)?,
+        .Categories => cmd_categories(opts)?,
         .Import { agent, no_sync } => cmd_import(opts, agent, no_sync)?,
         .Detect => cmd_detect(opts)?,
         .Sync { target } => cmd_sync(opts, target)?,

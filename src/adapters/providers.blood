@@ -322,7 +322,7 @@ pub fn sync_target(
     manifest: sweat.types.Manifest,
     packages_dir: str,
     project_dir: str,
-) -> sweat.types.SyncSummary needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+) -> sweat.types.SyncSummary needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, TomlSyncError } {
     if target == "opencode" {
         return sync_opencode(manifest, packages_dir, project_dir)?
     }
@@ -411,14 +411,17 @@ priv fn sync_json_provider(
         mut files_written,
     )?
 
+    let warnings: Vec<str> = []
     let mcp_servers_synced = sync_mcp_json_file(
         manifest,
         project_dir,
         McpJsonTarget {
+            target: spec.target.clone(),
             rel_path: spec.mcp_path.clone(),
             entry_kind: spec.mcp_kind,
         },
         mut files_written,
+        mut warnings,
     )?
 
     sweat.types.SyncSummary {
@@ -428,6 +431,7 @@ priv fn sync_json_provider(
         plugins_synced: plugins_synced,
         mcp_servers_synced: mcp_servers_synced,
         files_written: files_written,
+        warnings: warnings,
     }
 }
 
@@ -493,7 +497,8 @@ pub fn sync_hermes(
         mut files_written,
     )?
 
-    let mcp_servers_synced = sync_hermes_mcp(manifest, project_dir, mut files_written)?
+    let warnings: Vec<str> = []
+    let mcp_servers_synced = sync_hermes_mcp(manifest, project_dir, mut files_written, mut warnings)?
 
     sweat.types.SyncSummary {
         target: "hermes",
@@ -502,6 +507,7 @@ pub fn sync_hermes(
         plugins_synced: plugins_synced,
         mcp_servers_synced: mcp_servers_synced,
         files_written: files_written,
+        warnings: warnings,
     }
 }
 
@@ -509,20 +515,55 @@ priv fn sync_hermes_mcp(
     manifest: sweat.types.Manifest,
     project_dir: str,
     mut files_written: Vec<str>,
+    mut warnings: Vec<str>,
 ) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let rel_path = ".hermes/config.yaml"
     let cfg_path = path_join(project_dir, rel_path)
     let exists = std.sys.Fs.exists(cfg_path)?
     let existing = if exists { std.sys.Fs.read_text(cfg_path)? } else { "" }
+    let markers = ManagedMarkers { start: TOML_START_MARKER, end: TOML_END_MARKER }
+    let outside = strip_managed_block(existing, markers)
+    let existing_keys = existing_yaml_mcp_keys(outside)
 
     let out = std.bytes.Bytes.new()
     let count: u64 = 0
+    let emitted_keys: Vec<str> = []
 
     for server in manifest.mcp_servers {
         if !server.enabled {
             continue
         }
         validate_item_id(server.id)?
+        if !server.targets.is_empty() && !server.targets.contains("hermes") {
+            continue
+        }
+        let norm_key = normalize_mcp_key(server.id)
+        if existing_keys.contains(norm_key) || emitted_keys.contains(norm_key) {
+            let msg = "skipped MCP server '${server.id}' in ${rel_path}: a manual entry with the same name already exists outside the managed block"
+            if !warnings.contains(msg) {
+                warnings.push(msg)
+            }
+            continue
+        }
+        let has_url = is_valid_http_url(server.url)
+        let has_command = !server.command.trim().is_empty()
+        if !has_url && !has_command {
+            let reason = if !server.url.trim().is_empty() { "invalid url '${server.url}'" } else { "no command and no url" }
+            let msg = "skipped MCP server '${server.id}' in ${rel_path}: $reason"
+            if !warnings.contains(msg) {
+                warnings.push(msg)
+            }
+            continue
+        }
+        for pair in server.env {
+            if is_secret_env_value(pair.key, pair.value) {
+                let msg = "MCP server '${server.id}' in ${rel_path}: '${pair.key}' looks like a credential and is written in plain text; prefer referencing it from the environment"
+                if !warnings.contains(msg) {
+                    warnings.push(msg)
+                }
+            }
+        }
+        emitted_keys.push(norm_key)
         if count == 0u64 {
             out.push_str(TOML_START_MARKER)
             out.push_str("\n# Managed by Sweat Hub (sweat sync hermes). Do not edit inside these markers.\n")
@@ -532,19 +573,20 @@ priv fn sync_hermes_mcp(
         push_yaml_scalar(mut out, server.id)
         out.push_str(":\n")
 
-        if !server.url.is_empty() {
+        if has_url {
             out.push_str("    url: ")
-            push_yaml_scalar(mut out, server.url)
+            push_yaml_scalar(mut out, server.url.trim())
             out.push_str("\n")
         } else {
             out.push_str("    command: ")
-            push_yaml_scalar(mut out, server.command)
+            push_yaml_scalar(mut out, server.command.trim())
             out.push_str("\n")
-            if server.args.is_empty() {
+            let sanitized_args = sanitize_mcp_args(server.args, "hermes")
+            if sanitized_args.is_empty() {
                 out.push_str("    args: []\n")
             } else {
                 out.push_str("    args:\n")
-                for arg in server.args {
+                for arg in sanitized_args {
                     out.push_str("      - ")
                     push_yaml_scalar(mut out, arg)
                     out.push_str("\n")
@@ -564,7 +606,6 @@ priv fn sync_hermes_mcp(
         count += 1u64
     }
 
-    let markers = ManagedMarkers { start: TOML_START_MARKER, end: TOML_END_MARKER }
     if count == 0u64 {
         if exists && existing.contains(TOML_START_MARKER) && existing.contains(TOML_END_MARKER) {
             let cleared = merge_managed_section(existing, markers, "")
@@ -618,7 +659,7 @@ pub fn sync_grok(
     manifest: sweat.types.Manifest,
     packages_dir: str,
     project_dir: str,
-) -> sweat.types.SyncSummary needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+) -> sweat.types.SyncSummary needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, TomlSyncError } {
     let files_written: Vec<str> = []
 
     let instructions_synced = sync_instructions_file(
@@ -645,11 +686,13 @@ pub fn sync_grok(
         mut files_written,
     )?
 
+    let warnings: Vec<str> = []
     let mcp_servers_synced = sync_toml_mcp_file(
         manifest,
         project_dir,
         TomlMcpTarget { target: "grok", rel_path: ".grok/config.toml" },
         mut files_written,
+        mut warnings,
     )?
 
     sweat.types.SyncSummary {
@@ -659,6 +702,7 @@ pub fn sync_grok(
         plugins_synced: plugins_synced,
         mcp_servers_synced: mcp_servers_synced,
         files_written: files_written,
+        warnings: warnings,
     }
 }
 

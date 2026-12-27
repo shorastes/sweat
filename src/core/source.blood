@@ -1,9 +1,11 @@
 namespace sweat.core
 
-/// Parsed package source specification (either a direct `github:...` locator or a registry package ID).
+/// Parsed package source specification (`github:...`, MCP `npm:`/`pypi:`/`docker:`/`remote:`, or registry ID).
 @derive(Eq, Show)
 pub struct ParsedSource {
     pub is_github: bool
+    pub scheme: str = "registry"
+    pub target: str = ""
     pub raw: str
     pub owner: str
     pub repo: str
@@ -11,6 +13,11 @@ pub struct ParsedSource {
     pub path: str
     pub slug: str
     pub is_direct_file: bool
+}
+
+/// Returns true if `scheme` is a supported direct MCP package or remote endpoint scheme.
+pub fn is_mcp_scheme(scheme: str) -> bool {
+    scheme == "npm" || scheme == "pypi" || scheme == "docker" || scheme == "remote"
 }
 
 /// Checks whether a repository path looks like a known single file to fetch via `fetch_file`.
@@ -136,28 +143,348 @@ pub fn derive_slug(repo: str, path: str) -> str {
     }
 }
 
+priv fn is_ascii_alnum_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn find_byte_from(s: str, needle: u8, start: u64) -> Option<u64> {
+    let i = start
+    while i < s.len() {
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn is_valid_npm_package(pkg: str) -> bool {
+    if pkg.is_empty() || pkg.contains("..") || pkg.contains("//") {
+        return false
+    }
+    let first = pkg.byte(0u64)
+    let last = pkg.byte(pkg.len() - 1u64)
+    if first == 45u8 || first == 46u8 || first == 47u8 || last == 47u8 || last == 64u8 {
+        return false
+    }
+    for i in 0..pkg.len() {
+        let b = pkg.byte(i)
+        let ok = is_ascii_alnum_byte(b)
+            || b == 45u8
+            || b == 95u8
+            || b == 46u8
+            || b == 47u8
+            || b == 64u8
+        if !ok {
+            return false
+        }
+    }
+
+    let name = pkg.clone()
+    if find_byte_from(pkg, 64u8, 1u64) is .Some(ver_at) {
+        if find_byte_from(pkg, 64u8, ver_at + 1u64) is .Some(_) {
+            return false
+        }
+        let ver = pkg[(ver_at + 1u64)..pkg.len()].clone()
+        if ver.is_empty() || ver.contains("/") {
+            return false
+        }
+        name = pkg[0u64..ver_at].clone()
+    }
+    if name.is_empty() {
+        return false
+    }
+
+    if name.starts_with("@") {
+        let .Some(slash_idx) = find_byte_from(name, 47u8, 1u64) else {
+            return false
+        }
+        let scope = name[1u64..slash_idx].clone()
+        let sub = name[(slash_idx + 1u64)..name.len()].clone()
+        if scope.is_empty() || sub.is_empty() || sub.contains("/") || sub.contains("@") {
+            return false
+        }
+        let sb = scope.byte(0u64)
+        let nb = sub.byte(0u64)
+        if sb == 45u8 || sb == 46u8 || nb == 45u8 || nb == 46u8 {
+            return false
+        }
+        return true
+    }
+
+    !name.contains("/") && !name.contains("@")
+}
+
+priv fn derive_npm_slug(pkg: str) -> str {
+    let base = if find_byte_from(pkg, 64u8, 1u64) is .Some(ver_at) {
+        pkg[0u64..ver_at].clone()
+    } else {
+        pkg.clone()
+    }
+    sanitize_slug(base.replace(".", "-"))
+}
+
+priv fn is_valid_pypi_package(pkg: str) -> bool {
+    if pkg.is_empty() || pkg.contains("..") {
+        return false
+    }
+    if !is_ascii_alnum_byte(pkg.byte(0u64)) {
+        return false
+    }
+    let last = pkg.byte(pkg.len() - 1u64)
+    if last == 61u8 || last == 45u8 || last == 46u8 {
+        return false
+    }
+    for i in 0..pkg.len() {
+        let b = pkg.byte(i)
+        let ok = is_ascii_alnum_byte(b) || b == 45u8 || b == 95u8 || b == 46u8 || b == 61u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn derive_pypi_slug(pkg: str) -> str {
+    let base = if find_byte_from(pkg, 61u8, 0u64) is .Some(eq_idx) {
+        pkg[0u64..eq_idx].clone()
+    } else {
+        pkg.clone()
+    }
+    sanitize_slug(base.replace(".", "-"))
+}
+
+priv fn is_valid_docker_image(image: str) -> bool {
+    if image.is_empty() || image.contains("..") || image.contains("//") {
+        return false
+    }
+    if !is_ascii_alnum_byte(image.byte(0u64)) {
+        return false
+    }
+    let last = image.byte(image.len() - 1u64)
+    if last == 47u8 || last == 58u8 || last == 64u8 || last == 45u8 || last == 46u8 {
+        return false
+    }
+    for i in 0..image.len() {
+        let b = image.byte(i)
+        let ok = is_ascii_alnum_byte(b)
+            || b == 45u8
+            || b == 95u8
+            || b == 46u8
+            || b == 47u8
+            || b == 58u8
+            || b == 64u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn derive_docker_slug(image: str) -> str {
+    let clean = trim_char(image.trim(), 47u8)
+    let leaf = clean.clone()
+    for part in clean.split("/") {
+        if !part.is_empty() {
+            leaf = part.clone()
+        }
+    }
+    if find_byte_from(leaf, 64u8, 0u64) is .Some(at_idx) {
+        leaf = leaf[0u64..at_idx].clone()
+    }
+    if find_byte_from(leaf, 58u8, 0u64) is .Some(col_idx) {
+        leaf = leaf[0u64..col_idx].clone()
+    }
+    sanitize_slug(leaf.replace(".", "-"))
+}
+
+priv fn is_valid_port_str(port_s: str) -> bool {
+    if port_s.is_empty() || port_s.len() > 5u64 {
+        return false
+    }
+    for i in 0..port_s.len() {
+        let b = port_s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    let port_opt: Option<u64> = try { .Some(std.num.parse_u64(port_s)?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+    match port_opt {
+        .Some(p) => p >= 1u64 && p <= 65535u64,
+        .None => false,
+    }
+}
+
+priv fn validate_remote_url(url: str) -> Option<str> {
+    let lower = to_ascii_lower(url)
+    let prefix_len: u64 = if lower.starts_with("https://") {
+        8u64
+    } else if lower.starts_with("http://") {
+        7u64
+    } else {
+        return .None
+    }
+
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 32u8
+            || b >= 127u8
+            || b == 92u8
+            || b == 34u8
+            || b == 39u8
+            || b == 60u8
+            || b == 62u8
+            || b == 96u8
+            || b == 123u8
+            || b == 125u8
+        {
+            return .None
+        }
+    }
+
+    let auth_end = url.len()
+    let j = prefix_len
+    while j < url.len() {
+        let b = url.byte(j)
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            auth_end = j
+            break
+        }
+        j += 1u64
+    }
+    let authority = url[prefix_len..auth_end].clone()
+    if authority.is_empty() || authority.contains("@") {
+        return .None
+    }
+
+    let host = authority.clone()
+    if find_byte_from(authority, 58u8, 0u64) is .Some(cidx) {
+        host = authority[0u64..cidx].clone()
+        let port_s = authority[(cidx + 1u64)..authority.len()].clone()
+        if !is_valid_port_str(port_s) {
+            return .None
+        }
+    }
+    if host.is_empty() || host.contains("..") {
+        return .None
+    }
+    let hf = host.byte(0u64)
+    let hl = host.byte(host.len() - 1u64)
+    if hf == 45u8 || hf == 46u8 || hl == 45u8 || hl == 46u8 {
+        return .None
+    }
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if !(is_ascii_alnum_byte(b) || b == 45u8 || b == 46u8) {
+            return .None
+        }
+    }
+    .Some(host)
+}
+
+priv fn parse_mcp_scheme_source(scheme: str, target: str, raw: str) -> ParsedSource fails { CoreError } {
+    if scheme == "npm" {
+        if !is_valid_npm_package(target) {
+            fail .InvalidArgs {
+                message: "invalid npm MCP source '$raw': expected npm:<package> (e.g. npm:@stripe/mcp)",
+            }
+        }
+        return ParsedSource {
+            is_github: false,
+            scheme: "npm",
+            target: target.clone(),
+            raw: "npm:$target",
+            owner: "",
+            repo: "",
+            git_ref: "",
+            path: "",
+            slug: derive_npm_slug(target),
+            is_direct_file: false,
+        }
+    }
+    if scheme == "pypi" {
+        if !is_valid_pypi_package(target) {
+            fail .InvalidArgs {
+                message: "invalid pypi MCP source '$raw': expected pypi:<package> (e.g. pypi:snowflake-labs-mcp)",
+            }
+        }
+        return ParsedSource {
+            is_github: false,
+            scheme: "pypi",
+            target: target.clone(),
+            raw: "pypi:$target",
+            owner: "",
+            repo: "",
+            git_ref: "",
+            path: "",
+            slug: derive_pypi_slug(target),
+            is_direct_file: false,
+        }
+    }
+    if scheme == "docker" {
+        if !is_valid_docker_image(target) {
+            fail .InvalidArgs {
+                message: "invalid docker MCP source '$raw': expected docker:<image> (e.g. docker:docker.io/hashicorp/terraform-mcp-server)",
+            }
+        }
+        return ParsedSource {
+            is_github: false,
+            scheme: "docker",
+            target: target.clone(),
+            raw: "docker:$target",
+            owner: "",
+            repo: "",
+            git_ref: "",
+            path: "",
+            slug: derive_docker_slug(target),
+            is_direct_file: false,
+        }
+    }
+    let .Some(host) = validate_remote_url(target) else {
+        fail .InvalidArgs {
+            message: "invalid remote MCP source '$raw': expected remote:http(s)://<host>[/path]",
+        }
+    }
+    ParsedSource {
+        is_github: false,
+        scheme: "remote",
+        target: target.clone(),
+        raw: "remote:$target",
+        owner: "",
+        repo: "",
+        git_ref: "",
+        path: "",
+        slug: sanitize_slug(host.replace(".", "-")),
+        is_direct_file: false,
+    }
+}
+
 /// Parses a package source argument for `sweat add <source>`.
 ///
-/// Supported direct GitHub forms:
-/// - `github:owner/repo`
-/// - `github:owner/repo@ref`
-/// - `github:owner/repo/path/to/item`
-/// - `github:owner/repo@ref/path/to/item`
+/// Supported direct forms:
+/// - `github:owner/repo[@ref][/path]`
+/// - `npm:<package>`
+/// - `pypi:<package>`
+/// - `docker:<image>`
+/// - `remote:<http(s)://url>`
 ///
-/// Any non-`github:` value is treated as a registry package ID.
+/// Any scheme-less value (without `:`) is treated as a registry package ID.
 pub fn parse_source(input: str) -> ParsedSource fails { CoreError } {
     let raw = input.trim()
     if raw.is_empty() {
         fail .InvalidArgs { message: "source cannot be empty" }
     }
-    if !raw.starts_with("github:") {
-        if raw.contains(":") && !raw.starts_with("github:") {
-            fail .InvalidArgs {
-                message: "unsupported source scheme '$raw' (expected registry ID or github:owner/repo[@ref][/path])",
-            }
-        }
+    let colon_opt = find_byte_from(raw, 58u8, 0u64)
+    let .Some(colon_idx) = colon_opt else {
         return ParsedSource {
             is_github: false,
+            scheme: "registry",
+            target: "",
             raw,
             owner: "",
             repo: "",
@@ -168,7 +495,20 @@ pub fn parse_source(input: str) -> ParsedSource fails { CoreError } {
         }
     }
 
-    let spec = trim_char(raw[7..raw.len()].clone(), 47)
+    let scheme = to_ascii_lower(raw[0u64..colon_idx].clone())
+    let after_colon = raw[(colon_idx + 1u64)..raw.len()].trim()
+
+    if is_mcp_scheme(scheme) {
+        return parse_mcp_scheme_source(scheme, after_colon, raw)?
+    }
+
+    if scheme != "github" {
+        fail .InvalidArgs {
+            message: "unsupported source scheme '$raw' (expected registry ID or github:, npm:, pypi:, docker:, remote:)",
+        }
+    }
+
+    let spec = trim_char(after_colon, 47u8)
     if spec.is_empty() {
         fail .InvalidArgs { message: "invalid GitHub source '$raw': missing owner/repo" }
     }
@@ -227,6 +567,8 @@ pub fn parse_source(input: str) -> ParsedSource fails { CoreError } {
 
     ParsedSource {
         is_github: true,
+        scheme: "github",
+        target: spec,
         raw,
         owner,
         repo,

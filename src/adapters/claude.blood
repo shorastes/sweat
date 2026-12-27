@@ -36,7 +36,8 @@ pub fn sync_claude(
         mut files_written,
     )?
 
-    let mcp_servers_synced = sync_claude_mcp(manifest, project_dir, mut files_written)?
+    let warnings: Vec<str> = []
+    let mcp_servers_synced = sync_claude_mcp(manifest, project_dir, mut files_written, mut warnings)?
 
     sweat.types.SyncSummary {
         target: "claude",
@@ -45,6 +46,7 @@ pub fn sync_claude(
         plugins_synced: plugins_synced,
         mcp_servers_synced: mcp_servers_synced,
         files_written: files_written,
+        warnings: warnings,
     }
 }
 
@@ -52,14 +54,17 @@ priv fn sync_claude_mcp(
     manifest: sweat.types.Manifest,
     project_dir: str,
     mut files_written: Vec<str>,
+    mut warnings: Vec<str>,
 ) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     sync_mcp_json_file(
         manifest,
         project_dir,
         McpJsonTarget {
+            target: "claude",
             rel_path: ".mcp.json",
             entry_kind: .StandardMcpServers,
         },
         mut files_written,
+        mut warnings,
     )?
 }

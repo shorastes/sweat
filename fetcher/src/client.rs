@@ -119,30 +119,15 @@ impl FetcherClient {
                 Some(p) => normalize_repo_path(p)?,
                 None => "registry.json".to_string(),
             };
-            let refs = candidate_refs(non_empty(&req.git_ref));
-            let mut last_not_found: Option<FetcherError> = None;
-            let mut found: Option<(String, HttpResponse)> = None;
-
-            for git_ref in refs {
+            let mut candidates = Vec::new();
+            for git_ref in candidate_refs(non_empty(&req.git_ref)) {
                 let url = build_raw_github_url(owner, repo, &git_ref, &path)?;
-                let r = self.get_with_optional_etag(&url, etag_in).await?;
-                if r.status() == StatusCode::NOT_FOUND {
-                    last_not_found = Some(self.map_error_status(&url, r).await);
-                    continue;
-                }
-                found = Some((url, r));
-                break;
+                candidates.push((git_ref, url));
             }
-
-            match found {
-                Some(pair) => pair,
-                None => {
-                    return Err(last_not_found.unwrap_or(FetcherError::NotFound {
-                        message: "registry not found".to_string(),
-                        http_status: Some(404),
-                    }));
-                }
-            }
+            let (_, url, r) = self
+                .get_first_found(candidates, etag_in, "registry not found")
+                .await?;
+            (url, r)
         };
 
         let status = resp.status();
@@ -199,30 +184,19 @@ impl FetcherClient {
             .ok_or_else(|| FetcherError::InvalidRequest("invalid file path".to_string()))?;
         validate_dest_filename(filename)?;
 
-        let refs = candidate_refs(non_empty(&req.git_ref));
-        let mut last_not_found: Option<FetcherError> = None;
-        let mut resolved: Option<(String, String, HttpResponse)> = None;
-
-        for git_ref in refs {
+        let mut candidates = Vec::new();
+        for git_ref in candidate_refs(non_empty(&req.git_ref)) {
             let url = build_raw_github_url(owner, repo, &git_ref, &norm_path)?;
-            let resp = self.get_with_optional_etag(&url, None).await?;
-            if resp.status() == StatusCode::NOT_FOUND {
-                last_not_found = Some(self.map_error_status(&url, resp).await);
-                continue;
-            }
-            resolved = Some((git_ref, url, resp));
-            break;
+            candidates.push((git_ref, url));
         }
 
-        let (resolved_ref, source_url, resp) = match resolved {
-            Some(triple) => triple,
-            None => {
-                return Err(last_not_found.unwrap_or(FetcherError::NotFound {
-                    message: format!("file '{norm_path}' not found in {owner}/{repo}"),
-                    http_status: Some(404),
-                }));
-            }
-        };
+        let (resolved_ref, source_url, resp) = self
+            .get_first_found(
+                candidates,
+                None,
+                &format!("file '{norm_path}' not found in {owner}/{repo}"),
+            )
+            .await?;
 
         if !resp.status().is_success() {
             return Err(self.map_error_status(&source_url, resp).await);
@@ -266,57 +240,15 @@ impl FetcherClient {
 
         // Build ordered (resolved_ref, codeload_url) candidates:
         // - If git_ref specified: try /tar.gz/refs/heads/{ref}, fallback to /tar.gz/{ref} (tags/SHAs).
-        // - If git_ref omitted/empty: try main, then master via /tar.gz/refs/heads/{ref}.
-        let mut candidates: Vec<(String, String)> = Vec::new();
-        if let Some(git_ref) = explicit_ref {
-            if git_ref.starts_with("refs/") {
-                candidates.push((
-                    git_ref.to_string(),
-                    build_codeload_direct_url(owner, repo, git_ref)?,
-                ));
-            } else {
-                candidates.push((
-                    git_ref.to_string(),
-                    build_codeload_head_url(owner, repo, git_ref)?,
-                ));
-                candidates.push((
-                    git_ref.to_string(),
-                    build_codeload_direct_url(owner, repo, git_ref)?,
-                ));
-            }
-        } else {
-            candidates.push((
-                "main".to_string(),
-                build_codeload_head_url(owner, repo, "main")?,
-            ));
-            candidates.push((
-                "master".to_string(),
-                build_codeload_head_url(owner, repo, "master")?,
-            ));
-        }
-
-        let mut last_not_found: Option<FetcherError> = None;
-        let mut resolved: Option<(String, String, HttpResponse)> = None;
-
-        for (ref_name, url) in candidates {
-            let resp = self.get_with_optional_etag(&url, None).await?;
-            if resp.status() == StatusCode::NOT_FOUND {
-                last_not_found = Some(self.map_error_status(&url, resp).await);
-                continue;
-            }
-            resolved = Some((ref_name, url, resp));
-            break;
-        }
-
-        let (resolved_ref, source_url, resp) = match resolved {
-            Some(triple) => triple,
-            None => {
-                return Err(last_not_found.unwrap_or(FetcherError::NotFound {
-                    message: format!("repository tarball not found for {owner}/{repo}"),
-                    http_status: Some(404),
-                }));
-            }
-        };
+        // - If git_ref omitted/empty: try main, master, then dev via /tar.gz/refs/heads/{ref}.
+        let candidates = build_repo_candidates(owner, repo, explicit_ref)?;
+        let (resolved_ref, source_url, resp) = self
+            .get_first_found(
+                candidates,
+                None,
+                &format!("repository tarball not found for {owner}/{repo}"),
+            )
+            .await?;
 
         if !resp.status().is_success() {
             return Err(self.map_error_status(&source_url, resp).await);
@@ -637,6 +569,27 @@ impl FetcherClient {
         Ok((bytes, mime_type))
     }
 
+    async fn get_first_found(
+        &self,
+        candidates: Vec<(String, String)>,
+        etag: Option<&str>,
+        not_found_fallback: &str,
+    ) -> Result<(String, String, HttpResponse), FetcherError> {
+        let mut last_not_found: Option<FetcherError> = None;
+        for (ref_name, url) in candidates {
+            let resp = self.get_with_optional_etag(&url, etag).await?;
+            if resp.status() == StatusCode::NOT_FOUND {
+                last_not_found = Some(self.map_error_status(&url, resp).await);
+                continue;
+            }
+            return Ok((ref_name, url, resp));
+        }
+        Err(last_not_found.unwrap_or(FetcherError::NotFound {
+            message: not_found_fallback.to_string(),
+            http_status: Some(404),
+        }))
+    }
+
     async fn get_with_optional_etag(
         &self,
         url: &str,
@@ -771,8 +724,39 @@ fn convert_wsl_mnt_path(raw: &str) -> Option<String> {
 fn candidate_refs(explicit: Option<&str>) -> Vec<String> {
     match explicit {
         Some(r) => vec![r.to_string()],
-        None => vec!["main".to_string(), "master".to_string()],
+        None => vec!["main".to_string(), "master".to_string(), "dev".to_string()],
     }
+}
+
+fn build_repo_candidates(
+    owner: &str,
+    repo: &str,
+    explicit_ref: Option<&str>,
+) -> Result<Vec<(String, String)>, FetcherError> {
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    if let Some(git_ref) = explicit_ref {
+        if git_ref.starts_with("refs/") {
+            candidates.push((
+                git_ref.to_string(),
+                build_codeload_direct_url(owner, repo, git_ref)?,
+            ));
+        } else {
+            candidates.push((
+                git_ref.to_string(),
+                build_codeload_head_url(owner, repo, git_ref)?,
+            ));
+            candidates.push((
+                git_ref.to_string(),
+                build_codeload_direct_url(owner, repo, git_ref)?,
+            ));
+        }
+    } else {
+        for default_ref in candidate_refs(None) {
+            let url = build_codeload_head_url(owner, repo, &default_ref)?;
+            candidates.push((default_ref, url));
+        }
+    }
+    Ok(candidates)
 }
 
 fn is_github_host(url: &Url) -> bool {
@@ -1881,5 +1865,116 @@ mod tests {
                 "failed image generation must not write output_path"
             );
         }
+    }
+
+    #[test]
+    fn default_branch_candidates_include_main_master_and_dev() {
+        assert_eq!(candidate_refs(None), vec!["main", "master", "dev"]);
+        assert_eq!(candidate_refs(Some("release")), vec!["release"]);
+
+        let repo_default = build_repo_candidates("anomalyco", "blood", None).unwrap();
+        assert_eq!(
+            repo_default,
+            vec![
+                (
+                    "main".to_string(),
+                    "https://codeload.github.com/anomalyco/blood/tar.gz/refs/heads/main"
+                        .to_string(),
+                ),
+                (
+                    "master".to_string(),
+                    "https://codeload.github.com/anomalyco/blood/tar.gz/refs/heads/master"
+                        .to_string(),
+                ),
+                (
+                    "dev".to_string(),
+                    "https://codeload.github.com/anomalyco/blood/tar.gz/refs/heads/dev"
+                        .to_string(),
+                ),
+            ]
+        );
+
+        let repo_explicit = build_repo_candidates("anomalyco", "blood", Some("v0.0.23")).unwrap();
+        assert_eq!(
+            repo_explicit,
+            vec![
+                (
+                    "v0.0.23".to_string(),
+                    "https://codeload.github.com/anomalyco/blood/tar.gz/refs/heads/v0.0.23"
+                        .to_string(),
+                ),
+                (
+                    "v0.0.23".to_string(),
+                    "https://codeload.github.com/anomalyco/blood/tar.gz/v0.0.23".to_string(),
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn default_branch_fallback_resolves_dev_after_main_and_master_404() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut visited = Vec::new();
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (headers, _) = read_full_http_request(&mut sock).await;
+                let path = headers
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_string();
+                visited.push(path.clone());
+
+                if path == "/anomalyco/blood/dev/skills/blood/SKILL.md" {
+                    let body = "# Blood Skill on dev";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found";
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                }
+            }
+            visited
+        });
+
+        let client = FetcherClient::new(None).unwrap();
+        let candidates: Vec<(String, String)> = candidate_refs(None)
+            .into_iter()
+            .map(|r| {
+                let url = format!("http://{addr}/anomalyco/blood/{r}/skills/blood/SKILL.md");
+                (r, url)
+            })
+            .collect();
+
+        let (resolved_ref, resolved_url, resp) = client
+            .get_first_found(candidates, None, "file not found")
+            .await
+            .expect("should fall back from main -> master -> dev");
+
+        let visited = server.await.unwrap();
+        assert_eq!(
+            visited,
+            vec![
+                "/anomalyco/blood/main/skills/blood/SKILL.md",
+                "/anomalyco/blood/master/skills/blood/SKILL.md",
+                "/anomalyco/blood/dev/skills/blood/SKILL.md",
+            ]
+        );
+        assert_eq!(resolved_ref, "dev");
+        assert_eq!(
+            resolved_url,
+            format!("http://{addr}/anomalyco/blood/dev/skills/blood/SKILL.md")
+        );
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.text().await.unwrap(), "# Blood Skill on dev");
     }
 }

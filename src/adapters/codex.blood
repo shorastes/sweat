@@ -9,7 +9,7 @@ pub fn sync_codex(
     manifest: sweat.types.Manifest,
     packages_dir: str,
     project_dir: str,
-) -> sweat.types.SyncSummary needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+) -> sweat.types.SyncSummary needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, TomlSyncError } {
     let files_written: Vec<str> = []
 
     let instructions_synced = sync_instructions_file(
@@ -36,7 +36,8 @@ pub fn sync_codex(
         mut files_written,
     )?
 
-    let mcp_servers_synced = sync_codex_mcp(manifest, project_dir, mut files_written)?
+    let warnings: Vec<str> = []
+    let mcp_servers_synced = sync_codex_mcp(manifest, project_dir, mut files_written, mut warnings)?
 
     sweat.types.SyncSummary {
         target: "codex",
@@ -45,6 +46,7 @@ pub fn sync_codex(
         plugins_synced: plugins_synced,
         mcp_servers_synced: mcp_servers_synced,
         files_written: files_written,
+        warnings: warnings,
     }
 }
 
@@ -52,11 +54,13 @@ priv fn sync_codex_mcp(
     manifest: sweat.types.Manifest,
     project_dir: str,
     mut files_written: Vec<str>,
-) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    mut warnings: Vec<str>,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, TomlSyncError } {
     sync_toml_mcp_file(
         manifest,
         project_dir,
         TomlMcpTarget { target: "codex", rel_path: ".codex/config.toml" },
         mut files_written,
+        mut warnings,
     )?
 }

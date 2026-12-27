@@ -23,6 +23,10 @@ pub struct RegistryEntry {
     @std.Json(omit_empty)
     pub tags: Vec<str> = []
     @std.Json(omit_empty)
+    pub keywords: Vec<str> = []
+    @std.Json(omit_empty)
+    pub category: str = ""
+    @std.Json(omit_empty)
     pub homepage: str = ""
 }
 
@@ -118,8 +122,13 @@ priv fn json_first_str(obj: view std.json.Value, primary: str, fallback: str) ->
 }
 
 priv fn json_parse_tags(obj: view std.json.Value) -> Vec<str> fails { CoreError } {
+    json_parse_str_list(obj, "tags")?
+}
+
+/// Parses a string array or comma-separated string field (`tags`, `keywords`) into a clean list.
+priv fn json_parse_str_list(obj: view std.json.Value, key: str) -> Vec<str> fails { CoreError } {
     let tags: Vec<str> = []
-    let .Some(v) = obj.get_view("tags") else { return tags }
+    let .Some(v) = obj.get_view(key) else { return tags }
     if v.is_null() {
         return tags
     }
@@ -137,7 +146,7 @@ priv fn json_parse_tags(obj: view std.json.Value) -> Vec<str> fails { CoreError 
             if v.at_view(i) is .Some(el) {
                 let .Some(tag_s) = el.as_str() else {
                     fail .StoreError {
-                        message: "failed to decode registry.json: 'tags' array elements must be strings",
+                        message: "failed to decode registry.json: '${key}' array elements must be strings",
                     }
                 }
                 let clean = tag_s.trim()
@@ -149,7 +158,7 @@ priv fn json_parse_tags(obj: view std.json.Value) -> Vec<str> fails { CoreError 
         return tags
     }
     fail .StoreError {
-        message: "failed to decode registry.json: 'tags' must be a string array or comma-separated string",
+        message: "failed to decode registry.json: '${key}' must be a string array or comma-separated string",
     }
 }
 
@@ -171,6 +180,8 @@ priv fn parse_registry_entry(item_val: view std.json.Value) -> RegistryEntry fai
     let path = json_first_str(item_val, "path", "subpath")? ?? ""
     let entrypoint = json_str_or_empty(item_val, "entrypoint")?
     let tags = json_parse_tags(item_val)?
+    let keywords = json_parse_str_list(item_val, "keywords")?
+    let category = json_str_or_empty(item_val, "category")?
     let homepage = json_str_or_empty(item_val, "homepage")?
 
     RegistryEntry {
@@ -184,6 +195,8 @@ priv fn parse_registry_entry(item_val: view std.json.Value) -> RegistryEntry fai
         path,
         entrypoint,
         tags,
+        keywords,
+        category,
         homepage,
     }
 }
@@ -308,6 +321,8 @@ CREATE TABLE IF NOT EXISTS registry_entries (
     git_ref TEXT NOT NULL,
     path TEXT NOT NULL,
     tags TEXT NOT NULL,
+    keywords TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL DEFAULT '',
     homepage TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -365,6 +380,27 @@ CREATE TABLE IF NOT EXISTS harness_runs (
             fail .StoreError { message: "failed to initialize SQLite schema" }
         }
     }
+    // Migrate older indexes that predate the `keywords`/`category` columns.
+    ensure_registry_column(mut db, "keywords")
+    ensure_registry_column(mut db, "category")
+}
+
+/// Adds a column to `registry_entries` when an existing index was created by an older
+/// Sweat version and is missing it. A duplicate-column error is expected and ignored.
+priv fn ensure_registry_column(mut db: bsqlite.Database, column: str) -> () needs { std.sys.Fs } {
+    let no_params: Vec<bsqlite.OwnedVal> = []
+    let rows_res = try db.query_params("PRAGMA table_info(registry_entries)", no_params.view_of())
+    let .Ok(rows) = rows_res else {
+        return ()
+    }
+    for i in 0..rows.len() {
+        if cell_str(rows, i, 1) == column {
+            return ()
+        }
+    }
+    // A duplicate-column failure means another process already added it: safe to ignore.
+    let alter_res = try db.exec("ALTER TABLE registry_entries ADD COLUMN ${column} TEXT NOT NULL DEFAULT ''")
+    let _ = alter_res
 }
 
 /// Initializes `~/.sweat/index.db` and ensures all required tables exist.
@@ -429,6 +465,7 @@ pub fn replace_registry_entries(
 
     for entry in entries {
         let tags_joined = std.text.join(entry.tags, ",")
+        let keywords_joined = std.text.join(entry.keywords, ",")
         let params: Vec<bsqlite.OwnedVal> = [
             db_text(entry.id),
             db_text(entry.kind),
@@ -439,11 +476,13 @@ pub fn replace_registry_entries(
             db_text(entry.git_ref),
             db_text(entry.path),
             db_text(tags_joined),
+            db_text(keywords_joined),
+            db_text(entry.category),
             db_text(entry.homepage),
             db_text(updated_at),
         ]
         let ins_res = try db.exec_params(
-            "INSERT OR REPLACE INTO registry_entries (id, kind, name, description, source, repo, git_ref, path, tags, homepage, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT OR REPLACE INTO registry_entries (id, kind, name, description, source, repo, git_ref, path, tags, keywords, category, homepage, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params.view_of(),
         )
         if ins_res is .Err(err) {
@@ -476,6 +515,16 @@ priv fn decode_row_to_registry_entry(rows: bsqlite.RowSet, i: u64) -> RegistryEn
             }
         }
     }
+    let keywords_raw = cell_str(rows, i, 9)
+    let keywords: Vec<str> = []
+    if !keywords_raw.is_empty() {
+        for k in keywords_raw.split(",") {
+            let clean = k.trim()
+            if !clean.is_empty() {
+                keywords.push(clean)
+            }
+        }
+    }
     RegistryEntry {
         id: cell_str(rows, i, 0),
         kind: cell_str(rows, i, 1),
@@ -487,21 +536,42 @@ priv fn decode_row_to_registry_entry(rows: bsqlite.RowSet, i: u64) -> RegistryEn
         path: cell_str(rows, i, 7),
         entrypoint: "",
         tags,
-        homepage: cell_str(rows, i, 9),
+        keywords,
+        category: cell_str(rows, i, 10),
+        homepage: cell_str(rows, i, 11),
     }
 }
 
 /// Searches cached registry entries by case-insensitive substring across id, kind, name,
-/// description, tags, source, and repo.
+/// description, tags, keywords, category, source, and repo.
 pub fn search_registry(db_path: str, term: str) -> Vec<RegistryEntry> needs { std.sys.Fs } fails { CoreError } {
+    search_registry_filtered(db_path, RegistryFilter { term: term.clone(), category: "", kind: "" })?
+}
+
+/// Filter criteria for registry searches: free-text `term`, exact `category` and `kind`.
+@derive(Eq, Show)
+pub struct RegistryFilter {
+    pub term: str = ""
+    pub category: str = ""
+    pub kind: str = ""
+}
+
+/// Searches cached registry entries with optional exact-match `category` and `kind` filters.
+/// Empty filters match everything.
+pub fn search_registry_filtered(
+    db_path: str,
+    filter: RegistryFilter,
+) -> Vec<RegistryEntry> needs { std.sys.Fs } fails { CoreError } {
     let db = open_db(db_path)?
     defer bsqlite.Database.close(move db)
     exec_schema(mut db)?
 
-    let needle = to_ascii_lower(term.trim())
+    let needle = to_ascii_lower(filter.term.trim())
+    let want_category = to_ascii_lower(filter.category.trim())
+    let want_kind = to_ascii_lower(filter.kind.trim())
     let empty_params: Vec<bsqlite.OwnedVal> = []
     let rows = db.query_params(
-        "SELECT id, kind, name, description, source, repo, git_ref, path, tags, homepage FROM registry_entries ORDER BY kind ASC, id ASC",
+        "SELECT id, kind, name, description, source, repo, git_ref, path, tags, keywords, category, homepage FROM registry_entries ORDER BY kind ASC, id ASC",
         empty_params.view_of(),
     ) catch {
         e => {
@@ -512,6 +582,12 @@ pub fn search_registry(db_path: str, term: str) -> Vec<RegistryEntry> needs { st
     let matches: Vec<RegistryEntry> = []
     for i in 0..rows.len() {
         let entry = decode_row_to_registry_entry(rows, i)
+        if !want_category.is_empty() && to_ascii_lower(entry.category) != want_category {
+            continue
+        }
+        if !want_kind.is_empty() && to_ascii_lower(entry.kind) != want_kind {
+            continue
+        }
         if needle.is_empty() || entry_matches_term(entry, needle) {
             matches.push(move entry)
         }
@@ -526,10 +602,49 @@ priv fn entry_matches_term(entry: RegistryEntry, needle: str) -> bool {
     if to_ascii_lower(entry.description).contains(needle) { return true }
     if to_ascii_lower(entry.source).contains(needle) { return true }
     if to_ascii_lower(entry.repo).contains(needle) { return true }
+    if to_ascii_lower(entry.category).contains(needle) { return true }
     for tag in entry.tags {
         if to_ascii_lower(tag).contains(needle) { return true }
     }
+    for keyword in entry.keywords {
+        if to_ascii_lower(keyword).contains(needle) { return true }
+    }
     false
+}
+
+/// A registry category paired with its cached entry count.
+@derive(std.Json, Eq, Show)
+pub struct CategoryCount {
+    pub category: str
+    pub count: u64
+}
+
+/// Returns all non-empty registry categories and their entry counts in a single SQL query.
+pub fn list_registry_category_counts(db_path: str) -> Vec<CategoryCount> needs { std.sys.Fs } fails { CoreError } {
+    let db = open_db(db_path)?
+    defer bsqlite.Database.close(move db)
+    exec_schema(mut db)?
+
+    let empty_params: Vec<bsqlite.OwnedVal> = []
+    let rows = db.query_params(
+        "SELECT category, COUNT(*) FROM registry_entries WHERE category != '' GROUP BY category ORDER BY category ASC",
+        empty_params.view_of(),
+    ) catch {
+        e => {
+            fail .StoreError { message: "failed to query registry category counts" }
+        }
+    }
+
+    let out: Vec<CategoryCount> = []
+    for i in 0..rows.len() {
+        let cat = cell_str(rows, i, 0).trim()
+        let raw_cnt = cell_i64(rows, i, 1)
+        let cnt: u64 = if raw_cnt > 0 { raw_cnt.to_u64() } else { 0u64 }
+        if !cat.is_empty() {
+            out.push(CategoryCount { category: cat, count: cnt })
+        }
+    }
+    out
 }
 
 /// Looks up a single registry package by exact `id`.
@@ -540,7 +655,7 @@ pub fn get_registry_entry(db_path: str, id: str) -> Option<RegistryEntry> needs 
 
     let params: Vec<bsqlite.OwnedVal> = [db_text(id)]
     let rows = db.query_params(
-        "SELECT id, kind, name, description, source, repo, git_ref, path, tags, homepage FROM registry_entries WHERE id = ?1",
+        "SELECT id, kind, name, description, source, repo, git_ref, path, tags, keywords, category, homepage FROM registry_entries WHERE id = ?1",
         params.view_of(),
     ) catch {
         e => {

@@ -31,6 +31,18 @@ priv struct SearchResp {
 }
 
 @derive(std.Json)
+priv struct CategoriesResp {
+    pub ok: bool
+    pub data: CategoriesData
+}
+
+@derive(std.Json)
+priv struct AddResp {
+    pub ok: bool
+    pub data: AddData
+}
+
+@derive(std.Json)
 priv struct SyncResp {
     pub ok: bool
     pub data: sweat.types.SyncSummary
@@ -161,6 +173,8 @@ priv fn setup_fixture_workspace(root: str) -> UiConfig needs { std.sys.Fs } fail
       "kind": "skill",
       "name": "Blood Language Skill",
       "description": "Official Blood language compiler skill",
+      "category": "blood",
+      "keywords": ["bloodlang", "ownership"],
       "source": "github:anomalyco/blood@dev/skills/blood",
       "repo": "anomalyco/blood",
       "ref": "dev",
@@ -172,6 +186,8 @@ priv fn setup_fixture_workspace(root: str) -> UiConfig needs { std.sys.Fs } fail
       "kind": "instruction",
       "name": "Core Engineering Rules",
       "description": "Small diffs and explicit errors",
+      "category": "code-quality",
+      "keywords": ["diffs", "review"],
       "source": "github:sweat-hub/instructions@main/core-engineering.md",
       "repo": "sweat-hub/instructions",
       "ref": "main",
@@ -480,7 +496,27 @@ test "ui api status items content toggle search update sync and errors" {
             assert search_q.data.total == 1u64
             assert search_q.data.items[0].id == "blood"
             assert search_q.data.items[0].tags == "blood,compiler"
+            assert search_q.data.items[0].category == "blood"
+            assert search_q.data.items[0].keywords == "bloodlang,ownership"
             assert search_q.data.items[0].subpath == "skills/blood"
+
+            // keyword and category search through the API
+            let r_search_kw = http.call(.Get, "/api/search?q=bloodlang")
+            let search_kw = std.json.decode<SearchResp>(response_body_text(r_search_kw)?)?
+            assert search_kw.data.total == 1u64
+            assert search_kw.data.items[0].id == "blood"
+
+            let r_search_cat = http.call(.Get, "/api/search?category=code-quality")
+            let search_cat = std.json.decode<SearchResp>(response_body_text(r_search_cat)?)?
+            assert search_cat.data.total == 1u64
+            assert search_cat.data.items[0].id == "core-engineering"
+
+            let r_cats = http.call(.Get, "/api/categories")
+            assert r_cats.status == 200u16
+            let cats = std.json.decode<CategoriesResp>(response_body_text(r_cats)?)?
+            assert cats.ok
+            assert cats.data.total == 2u64
+            assert cats.data.categories.len() == 2u64
 
             // 6. POST /api/update with local file:// registry
             let r_upd = http.call(.Post, "/api/update", "Content-Type: application/json", "{}")
@@ -1199,7 +1235,7 @@ test "ui first-launch auto-initializes missing global manifest and syncs to glob
             let st = std.json.decode<StatusResp>(response_body_text(r_status)?)?
             assert st.ok
             assert st.data.manifest_exists
-            assert st.data.version == "0.1.2"
+            assert st.data.version == "0.1.3"
             assert st.data.project_dir == user_home
             assert std.sys.Fs.exists(global_manifest)?
             assert std.sys.Fs.exists(std.path.join(sweat_home, "index.db"))?
@@ -1258,6 +1294,122 @@ test "ui first-launch auto-initializes missing global manifest and syncs to glob
             assert std.sys.Fs.exists(std.path.join(user_home, ".agents/skills/win-skill/SKILL.md"))?
             assert std.sys.Fs.exists(std.path.join(user_home, ".codex/config.toml"))?
             assert !std.sys.Fs.exists(std.path.join(sweat_home, ".codex/config.toml"))?
+        }
+    }
+}
+
+test "ui api POST /api/add supports npm pypi docker remote MCPs and rejects bad schemes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-ui-mcp-add-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let home_dir = std.path.join(root, "home")
+        let proj_dir = std.path.join(root, "proj")
+        let ui_dir = std.path.join(root, "ui")
+        std.sys.Fs.make_dir_all(proj_dir)?
+        std.sys.Fs.make_dir_all(ui_dir)?
+        std.sys.write_text(std.path.join(ui_dir, "index.html"), "<html></html>")?
+
+        let db_path = sweat.core.ensure_home_layout(home_dir)?
+        let reg_json = r#"{
+  "schema_version": 1,
+  "updated_at": "2026-12-26",
+  "items": [
+    {
+      "id": "mcp-stripe",
+      "kind": "mcp",
+      "name": "Stripe MCP",
+      "description": "Stripe API tools",
+      "category": "backend",
+      "source": "npm:@stripe/mcp"
+    },
+    {
+      "id": "mcp-clerk",
+      "kind": "mcp",
+      "name": "Clerk MCP",
+      "description": "Clerk auth tools",
+      "category": "backend",
+      "source": "remote:https://mcp.clerk.com/mcp"
+    },
+    {
+      "id": "mcp-snowflake",
+      "kind": "mcp",
+      "name": "Snowflake MCP",
+      "description": "Snowflake Labs MCP",
+      "category": "database",
+      "source": "pypi:snowflake-labs-mcp"
+    },
+    {
+      "id": "mcp-terraform",
+      "kind": "mcp",
+      "name": "Terraform MCP",
+      "description": "HashiCorp Terraform MCP",
+      "category": "devops",
+      "source": "docker:docker.io/hashicorp/terraform-mcp-server"
+    }
+  ]
+}"#
+        let reg_doc = sweat.core.parse_registry_json(reg_json)?
+        sweat.core.replace_registry_entries(db_path, reg_doc.items, reg_doc.updated_at)?
+
+        let manifest_path = std.path.join(proj_dir, "sweat.yaml")
+        sweat.core.write_manifest_file(manifest_path, sweat.core.default_manifest())?
+
+        let cfg = UiConfig {
+            opts: sweat.core.GlobalOpts {
+                manifest_path: manifest_path.clone(),
+                home_dir,
+                fetcher_path: "",
+            },
+            ui_dir,
+        }
+
+        provide { SweatUiApp(cfg) } {
+            // Registry IDs for all 4 MCP schemes return HTTP 200
+            let r_stripe = http.call(.Post, "/api/add", "Content-Type: application/json", "{\"source\":\"mcp-stripe\"}")
+            assert r_stripe.status == 200u16
+            let d_stripe = std.json.decode<AddResp>(response_body_text(r_stripe)?)?
+            assert d_stripe.ok
+            assert d_stripe.data.id == "mcp-stripe"
+            assert d_stripe.data.kind == "mcp"
+            assert d_stripe.data.strategy == "mcp-config"
+            assert d_stripe.data.file_count == 0u64
+
+            let r_clerk = http.call(.Post, "/api/add", "Content-Type: application/json", "{\"source\":\"mcp-clerk\"}")
+            assert r_clerk.status == 200u16
+
+            let r_snow = http.call(.Post, "/api/add", "Content-Type: application/json", "{\"source\":\"mcp-snowflake\"}")
+            assert r_snow.status == 200u16
+
+            let r_tf = http.call(.Post, "/api/add", "Content-Type: application/json", "{\"source\":\"mcp-terraform\"}")
+            assert r_tf.status == 200u16
+
+            // Direct scheme add also succeeds with HTTP 200
+            let r_direct = http.call(.Post, "/api/add", "Content-Type: application/json", "{\"source\":\"remote:https://mcp.vercel.com\"}")
+            assert r_direct.status == 200u16
+            let d_direct = std.json.decode<AddResp>(response_body_text(r_direct)?)?
+            assert d_direct.data.id == "mcp-vercel-com"
+            assert d_direct.data.strategy == "mcp-config"
+
+            // Invalid MCP scheme returns HTTP 400
+            let r_bad = http.call(.Post, "/api/add", "Content-Type: application/json", "{\"source\":\"remote:ftp://invalid.local\"}")
+            assert r_bad.status == 400u16
+
+            // GET /api/categories uses single-query counts
+            let r_cats = http.call(.Get, "/api/categories")
+            assert r_cats.status == 200u16
+            let cats = std.json.decode<CategoriesResp>(response_body_text(r_cats)?)?
+            assert cats.ok
+            assert cats.data.total == 3u64
+            assert cats.data.categories[0].category == "backend"
+            assert cats.data.categories[0].count == 2u64
+
+            // GET /api/items shows all 5 installed MCP servers
+            let r_items = http.call(.Get, "/api/items")
+            assert r_items.status == 200u16
+            let items = std.json.decode<ItemsResp>(response_body_text(r_items)?)?
+            assert items.data.items.len() == 5u64
         }
     }
 }

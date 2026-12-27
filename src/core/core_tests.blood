@@ -1188,7 +1188,7 @@ test "copilot is not falsely detected on bare .github workflows directory" {
 }
 
 test "windows backslash path normalization for global_sync_root project_dir_for_manifest and parse_cli" {
-    assert SWEAT_VERSION == "0.1.2"
+    assert SWEAT_VERSION == "0.1.3"
     assert normalize_slashes("C:\\Users\\mateu\\.sweat") == "C:/Users/mateu/.sweat"
     assert normalize_slashes("\\\\?\\C:\\Program Files\\Sweat Hub\\binaries\\sweat.exe") == "C:/Program Files/Sweat Hub/binaries/sweat.exe"
     assert normalize_slashes("\\\\?\\UNC\\server\\share\\sweat") == "//server/share/sweat"
@@ -1231,5 +1231,515 @@ test "windows backslash path normalization for global_sync_root project_dir_for_
         host: "127.0.0.1",
         ui_dir: "C:/Program Files/Sweat Hub/ui",
         no_open: false,
+    }
+}
+
+test "manifest round-trips mcp headers env_vars targets and serverUrl alias" {
+    let yaml_text = r#"version: 1
+registry:
+  url: https://example.com/registry.json
+instructions: []
+skills: []
+plugins: []
+mcp_servers:
+  - id: forge-mcp
+    url: https://forgegui.com/mcp
+    headers:
+      Authorization: "Bearer secret"
+    env_vars:
+      - FORGE_TOKEN
+    targets:
+      - codex
+      - claude
+    enabled: true
+  - id: legacy
+    serverUrl: https://legacy.example.com/mcp
+    enabled: true
+"#
+    let m = parse_manifest(yaml_text)?
+    assert m.mcp_servers.len() == 2u64
+    let forge = m.mcp_servers[0]
+    assert forge.url == "https://forgegui.com/mcp"
+    assert forge.headers.len() == 1u64
+    assert forge.headers[0].key == "Authorization"
+    assert forge.headers[0].value == "Bearer secret"
+    assert forge.env_vars.len() == 1u64
+    assert forge.env_vars[0] == "FORGE_TOKEN"
+    assert forge.targets.len() == 2u64
+    assert forge.targets.contains("codex")
+    assert forge.targets.contains("claude")
+    // serverUrl is accepted as a url alias (Antigravity/Gemini style configs)
+    assert m.mcp_servers[1].url == "https://legacy.example.com/mcp"
+
+    let emitted = emit_manifest(m)
+    let reparsed = parse_manifest(emitted)?
+    assert reparsed == m
+    assert emitted.contains("headers:")
+    assert emitted.contains("env_vars:")
+    assert emitted.contains("targets:")
+}
+
+test "import reads antigravity serverUrl headers env and disabled servers" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-import-ag-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let machine_home = std.path.join(root, "machine-home")
+        let home = std.path.join(machine_home, ".sweat")
+        let project_dir = std.path.join(root, "proj")
+        std.sys.Fs.make_dir_all(project_dir)?
+        let manifest_path = std.path.join(project_dir, "sweat.yaml")
+        assert run_cli(["--home", home.clone(), "--manifest", manifest_path.clone(), "init"]) == 0
+
+        std.sys.Fs.make_dir_all(std.path.join(project_dir, ".gemini/antigravity"))?
+        let ag_json = r#"{
+  "mcpServers": {
+    "forge-mcp": {
+      "serverUrl": "https://forgegui.com/mcp",
+      "headers": { "Authorization": "Bearer abc" }
+    },
+    "vercel": { "serverUrl": "https://vercel.com" },
+    "disabled-one": { "serverUrl": "https://off.example.com", "disabled": true },
+    "github-mcp-server": {
+      "command": "docker",
+      "args": ["run", "-e", "GITHUB_PERSONAL_ACCESS_TOKEN", "ghcr.io/github/github-mcp-server"],
+      "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "ghp_FAKE" }
+    }
+  }
+}"#
+        std.sys.write_text(std.path.join(project_dir, ".gemini/antigravity/mcp_config.json"), ag_json)?
+        let res = import_agent(home, project_dir, "antigravity", true)?
+        assert res.imported_mcp_servers.len() == 4u64
+
+        let gm = read_global_manifest(home)?
+        let saw_forge = false
+        let saw_vercel = false
+        let saw_disabled = false
+        let saw_github = false
+        for srv in gm.mcp_servers {
+            if srv.id == "forge-mcp" {
+                saw_forge = true
+                assert srv.url == "https://forgegui.com/mcp"
+                assert srv.headers.len() == 1u64
+                assert srv.headers[0].key == "Authorization"
+                assert srv.enabled
+            }
+            if srv.id == "vercel" {
+                saw_vercel = true
+                assert srv.url == "https://vercel.com"
+                assert srv.enabled
+            }
+            if srv.id == "disabled-one" {
+                saw_disabled = true
+                assert !srv.enabled
+            }
+            if srv.id == "github-mcp-server" {
+                saw_github = true
+                assert srv.command == "docker"
+                assert srv.env.len() == 1u64
+            }
+        }
+        assert saw_forge
+        assert saw_vercel
+        assert saw_disabled
+        assert saw_github
+    }
+}
+
+test "registry keywords and categories are parsed, searchable and filterable" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-reg-cat-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = std.path.join(tmp.path(), "index.db")
+        init_store(db_path)?
+
+        let reg_json = r#"{
+  "schema_version": 1,
+  "updated_at": "2026-12-26",
+  "categories": [
+    { "id": "blood", "name": "Blood", "description": "Blood language", "keywords": ["blood"] },
+    { "id": "database", "name": "Databases", "description": "SQL", "keywords": ["sql"] }
+  ],
+  "items": [
+    {
+      "id": "blood-skill",
+      "kind": "skill",
+      "name": "Blood Skill",
+      "description": "Official Blood guide.",
+      "category": "blood",
+      "keywords": ["bloodlang", "blood compiler", "ownership"],
+      "tags": ["blood", "language"],
+      "source": "github:anomalyco/blood@dev/skills/blood/SKILL.md"
+    },
+    {
+      "id": "mcp-postgres",
+      "kind": "mcp",
+      "name": "Postgres MCP",
+      "description": "Query PostgreSQL.",
+      "category": "database",
+      "keywords": "sql, postgres, schema",
+      "tags": ["mcp", "database"],
+      "source": "npm:@modelcontextprotocol/server-postgres"
+    },
+    {
+      "id": "react-design",
+      "kind": "instruction",
+      "name": "React Design Rules",
+      "description": "UI conventions.",
+      "category": "frontend",
+      "keywords": ["react", "hooks", "jsx"],
+      "tags": ["react"],
+      "source": "github:github/awesome-copilot@main/instructions/react.instructions.md"
+    }
+  ]
+}"#
+        let doc = parse_registry_json(reg_json)?
+        assert doc.items.len() == 3u64
+        assert doc.items[0].category == "blood"
+        assert doc.items[0].keywords.len() == 3u64
+        assert doc.items[0].keywords[1] == "blood compiler"
+        // comma-separated keywords are accepted like tags
+        assert doc.items[1].keywords.len() == 3u64
+        assert doc.items[1].keywords[2] == "schema"
+
+        replace_registry_entries(db_path, doc.items, doc.updated_at)?
+
+        // search matches keywords, not only tags/description
+        let by_keyword = search_registry(db_path, "bloodlang")?
+        assert by_keyword.len() == 1u64
+        assert by_keyword[0].id == "blood-skill"
+        let by_compose_kw = search_registry(db_path, "jsx")?
+        assert by_compose_kw.len() == 1u64
+        assert by_compose_kw[0].id == "react-design"
+        // search matches the category name too
+        let by_cat = search_registry(db_path, "database")?
+        assert by_cat.len() == 1u64
+        assert by_cat[0].id == "mcp-postgres"
+
+        // category filter is exact and case-insensitive
+        let blood_only = search_registry_filtered(db_path, RegistryFilter { term: "", category: "BLOOD", kind: "" })?
+        assert blood_only.len() == 1u64
+        assert blood_only[0].id == "blood-skill"
+        // kind filter
+        let mcps = search_registry_filtered(db_path, RegistryFilter { term: "", category: "", kind: "mcp" })?
+        assert mcps.len() == 1u64
+        assert mcps[0].id == "mcp-postgres"
+        // combined term + category
+        let none = search_registry_filtered(db_path, RegistryFilter { term: "jsx", category: "blood", kind: "" })?
+        assert none.is_empty()
+
+        let cat_counts = list_registry_category_counts(db_path)?
+        assert cat_counts.len() == 3u64
+        assert cat_counts[0] == CategoryCount { category: "blood", count: 1u64 }
+        assert cat_counts[1] == CategoryCount { category: "database", count: 1u64 }
+        assert cat_counts[2] == CategoryCount { category: "frontend", count: 1u64 }
+    }
+}
+
+test "shipped registry.json is schema v1 with categories, keywords and unique ids" {
+    provide { std.sys.Host } {
+        if !std.sys.Fs.exists("registry.json")? {
+            return
+        }
+        let text = std.sys.Fs.read_text("registry.json")?
+        let doc = parse_registry_json(text)?
+        assert doc.schema_version == 1u64
+        assert doc.items.len() >= 100u64
+
+        let ids: Vec<str> = []
+        let blood_items: u64 = 0
+        let blood_skill: u64 = 0
+        let with_category: u64 = 0
+        let with_keywords: u64 = 0
+        let kinds_seen: Vec<str> = []
+        for item in doc.items {
+            assert !item.id.is_empty()
+            assert !ids.contains(item.id)
+            ids.push(item.id.clone())
+            assert item.kind == "skill" || item.kind == "instruction" || item.kind == "plugin" || item.kind == "mcp"
+            assert !item.name.is_empty()
+            assert !item.description.is_empty()
+            assert !item.source.is_empty()
+            if !item.category.is_empty() {
+                with_category += 1u64
+            }
+            if !item.keywords.is_empty() {
+                with_keywords += 1u64
+            }
+            if item.category == "blood" {
+                blood_items += 1u64
+                if item.id == "blood-skill" && item.kind == "skill" {
+                    blood_skill += 1u64
+                }
+            }
+            if !kinds_seen.contains(item.kind) {
+                kinds_seen.push(item.kind.clone())
+            }
+        }
+        // every item is categorized and keyword-searchable
+        assert with_category == doc.items.len()
+        assert with_keywords == doc.items.len()
+        // a dedicated Blood category with a real official skill
+        assert blood_items >= 30u64
+        assert blood_skill == 1u64
+        // covers skills, instructions and MCP servers
+        assert kinds_seen.contains("skill")
+        assert kinds_seen.contains("instruction")
+        assert kinds_seen.contains("mcp")
+    }
+}
+
+test "parse_source supports npm pypi docker remote MCP schemes and rejects invalid inputs" {
+    let p_npm = parse_source("npm:@stripe/mcp")?
+    assert !p_npm.is_github
+    assert p_npm.scheme == "npm"
+    assert p_npm.target == "@stripe/mcp"
+    assert p_npm.slug == "stripe-mcp"
+
+    let p_npm_ver = parse_source("npm:@modelcontextprotocol/server-postgres@1.2.3")?
+    assert p_npm_ver.scheme == "npm"
+    assert p_npm_ver.target == "@modelcontextprotocol/server-postgres@1.2.3"
+    assert p_npm_ver.slug == "modelcontextprotocol-server-postgres"
+
+    let p_pypi = parse_source("pypi:snowflake-labs-mcp")?
+    assert p_pypi.scheme == "pypi"
+    assert p_pypi.target == "snowflake-labs-mcp"
+    assert p_pypi.slug == "snowflake-labs-mcp"
+
+    let p_docker = parse_source("docker:docker.io/hashicorp/terraform-mcp-server")?
+    assert p_docker.scheme == "docker"
+    assert p_docker.target == "docker.io/hashicorp/terraform-mcp-server"
+    assert p_docker.slug == "terraform-mcp-server"
+
+    let p_remote = parse_source("remote:https://mcp.clerk.com/mcp")?
+    assert p_remote.scheme == "remote"
+    assert p_remote.target == "https://mcp.clerk.com/mcp"
+    assert p_remote.slug == "mcp-clerk-com"
+
+    let p_remote_local = parse_source("remote:http://127.0.0.1:3334/mcp")?
+    assert p_remote_local.scheme == "remote"
+    assert p_remote_local.target == "http://127.0.0.1:3334/mcp"
+
+    // Reject empty payloads, flag injections, invalid chars, and unsupported schemes
+    let invalid_sources: Vec<str> = [
+        "npm:",
+        "npm:   ",
+        "npm:--eval=bad",
+        "npm:@scope/",
+        "npm:foo bar",
+        "npm:foo;rm -rf /",
+        "npm:../secret",
+        "pypi:",
+        "pypi:--from",
+        "pypi:foo/bar",
+        "pypi:pkg;id",
+        "docker:",
+        "docker:--privileged",
+        "docker:ghcr.io/org/img;ls",
+        "docker:ghcr.io/org/../img",
+        "remote:",
+        "remote:ftp://example.com/mcp",
+        "remote:javascript:alert(1)",
+        "remote:https://",
+        "remote:https:///mcp",
+        "remote:http://:8080/mcp",
+        "remote:https://mcp.clerk.com/bad path",
+        "ftp:something",
+    ]
+    for bad in invalid_sources {
+        let res = try parse_source(bad)
+        assert res.is_err()
+    }
+}
+
+test "run_add installs npm pypi docker remote MCPs directly and by registry ID" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-mcp-add-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let home_dir = std.path.join(root, "home")
+        let project_dir = std.path.join(root, "proj")
+        std.sys.Fs.make_dir_all(project_dir)?
+        let manifest_path = std.path.join(project_dir, "sweat.yaml")
+        let db_path = ensure_home_layout(home_dir)?
+
+        let reg_json = r#"{
+  "schema_version": 1,
+  "updated_at": "2026-12-26",
+  "items": [
+    {
+      "id": "mcp-stripe",
+      "kind": "mcp",
+      "name": "Stripe MCP",
+      "description": "Stripe API tools",
+      "category": "backend",
+      "source": "npm:@stripe/mcp"
+    },
+    {
+      "id": "mcp-snowflake",
+      "kind": "mcp",
+      "name": "Snowflake MCP",
+      "description": "Snowflake Labs MCP",
+      "category": "database",
+      "source": "pypi:snowflake-labs-mcp"
+    },
+    {
+      "id": "mcp-terraform",
+      "kind": "mcp",
+      "name": "Terraform MCP",
+      "description": "HashiCorp Terraform MCP",
+      "category": "devops",
+      "source": "docker:docker.io/hashicorp/terraform-mcp-server"
+    },
+    {
+      "id": "mcp-clerk",
+      "kind": "mcp",
+      "name": "Clerk MCP",
+      "description": "Manage Clerk auth",
+      "category": "backend",
+      "source": "remote:https://mcp.clerk.com/mcp"
+    }
+  ]
+}"#
+        let doc = parse_registry_json(reg_json)?
+        replace_registry_entries(db_path, doc.items, doc.updated_at)?
+
+        let opts = GlobalOpts {
+            manifest_path: manifest_path.clone(),
+            home_dir: home_dir.clone(),
+            fetcher_path: "",
+        }
+
+        // 1. Add by registry IDs (without requiring sweat-fetcher)
+        let r_stripe = run_add(opts, "mcp-stripe")?
+        assert r_stripe.id == "mcp-stripe"
+        assert r_stripe.kind == "mcp"
+        assert r_stripe.source == "npm:@stripe/mcp"
+        assert r_stripe.strategy == "mcp-config"
+        assert r_stripe.file_count == 0u64
+
+        let r_snow = run_add(opts, "mcp-snowflake")?
+        assert r_snow.id == "mcp-snowflake"
+        assert r_snow.strategy == "mcp-config"
+
+        let r_tf = run_add(opts, "mcp-terraform")?
+        assert r_tf.id == "mcp-terraform"
+        assert r_tf.strategy == "mcp-config"
+
+        let r_clerk = run_add(opts, "mcp-clerk")?
+        assert r_clerk.id == "mcp-clerk"
+        assert r_clerk.strategy == "mcp-config"
+
+        // 2. Direct scheme adds via CLI runner
+        assert run_cli(["--home", home_dir.clone(), "--manifest", manifest_path.clone(), "--json", "add", "npm:@playwright/mcp"]) == 0u8
+        assert run_cli(["--home", home_dir.clone(), "--manifest", manifest_path.clone(), "add", "pypi:mcp-server-git"]) == 0u8
+        assert run_cli(["--home", home_dir.clone(), "--manifest", manifest_path.clone(), "add", "docker:docker.io/grafana/mcp-grafana"]) == 0u8
+        assert run_cli(["--home", home_dir.clone(), "--manifest", manifest_path.clone(), "add", "remote:https://mcp.vercel.com"]) == 0u8
+
+        // 3. Reload persisted manifest and verify all 8 MCP configs
+        let m = read_manifest_file(manifest_path)?
+        assert m.mcp_servers.len() == 8u64
+
+        let saw_stripe = false
+        let saw_snow = false
+        let saw_tf = false
+        let saw_clerk = false
+        let saw_pw = false
+        let saw_git = false
+        let saw_graf = false
+        let saw_vercel = false
+        for srv in m.mcp_servers {
+            if srv.id == "mcp-stripe" {
+                saw_stripe = true
+                assert srv.command == "npx"
+                assert srv.args == ["-y", "@stripe/mcp"]
+                assert srv.url == ""
+                assert srv.description == "Stripe API tools"
+                assert srv.enabled
+            }
+            if srv.id == "mcp-snowflake" {
+                saw_snow = true
+                assert srv.command == "uvx"
+                assert srv.args == ["snowflake-labs-mcp"]
+                assert srv.url == ""
+                assert srv.enabled
+            }
+            if srv.id == "mcp-terraform" {
+                saw_tf = true
+                assert srv.command == "docker"
+                assert srv.args == ["run", "-i", "--rm", "docker.io/hashicorp/terraform-mcp-server"]
+                assert srv.url == ""
+                assert srv.enabled
+            }
+            if srv.id == "mcp-clerk" {
+                saw_clerk = true
+                assert srv.command == ""
+                assert srv.args.is_empty()
+                assert srv.url == "https://mcp.clerk.com/mcp"
+                assert srv.description == "Manage Clerk auth"
+                assert srv.enabled
+            }
+            if srv.id == "playwright-mcp" {
+                saw_pw = true
+                assert srv.command == "npx"
+                assert srv.args == ["-y", "@playwright/mcp"]
+            }
+            if srv.id == "mcp-server-git" {
+                saw_git = true
+                assert srv.command == "uvx"
+                assert srv.args == ["mcp-server-git"]
+            }
+            if srv.id == "mcp-grafana" {
+                saw_graf = true
+                assert srv.command == "docker"
+                assert srv.args == ["run", "-i", "--rm", "docker.io/grafana/mcp-grafana"]
+            }
+            if srv.id == "mcp-vercel-com" {
+                saw_vercel = true
+                assert srv.command == ""
+                assert srv.url == "https://mcp.vercel.com"
+            }
+        }
+        assert saw_stripe
+        assert saw_snow
+        assert saw_tf
+        assert saw_clerk
+        assert saw_pw
+        assert saw_git
+        assert saw_graf
+        assert saw_vercel
+    }
+}
+
+test "list_registry_category_counts aggregates categories in one SQL query" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-cat-counts-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = std.path.join(tmp.path(), "index.db")
+        init_store(db_path)?
+
+        let reg_json = r#"{
+  "schema_version": 1,
+  "updated_at": "2026-12-26",
+  "items": [
+    { "id": "b1", "kind": "skill", "category": "blood", "source": "github:anomalyco/blood@dev/skills/blood" },
+    { "id": "b2", "kind": "instruction", "category": "blood", "source": "github:anomalyco/blood@dev/AGENTS.md" },
+    { "id": "m1", "kind": "mcp", "category": "backend", "source": "npm:@stripe/mcp" },
+    { "id": "m2", "kind": "mcp", "category": "backend", "source": "remote:https://mcp.clerk.com/mcp" },
+    { "id": "m3", "kind": "mcp", "category": "backend", "source": "pypi:snowflake-labs-mcp" },
+    { "id": "d1", "kind": "mcp", "category": "devops", "source": "docker:docker.io/hashicorp/terraform-mcp-server" },
+    { "id": "uncat", "kind": "skill", "category": "", "source": "github:acme/repo" }
+  ]
+}"#
+        let doc = parse_registry_json(reg_json)?
+        replace_registry_entries(db_path, doc.items, doc.updated_at)?
+
+        let counts = list_registry_category_counts(db_path)?
+        assert counts.len() == 3u64
+        assert counts[0] == CategoryCount { category: "backend", count: 3u64 }
+        assert counts[1] == CategoryCount { category: "blood", count: 2u64 }
+        assert counts[2] == CategoryCount { category: "devops", count: 1u64 }
     }
 }

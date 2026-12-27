@@ -135,6 +135,8 @@
   // ------------------------------------------------------------------------
   // State
   // ------------------------------------------------------------------------
+  const PAGE_SIZE = 60;
+
   const state = {
     view: "installed",
     status: null,
@@ -142,13 +144,18 @@
     itemsLoaded: false,
     installedFilter: "all",
     installedQuery: "",
+    installedLimit: PAGE_SIZE,
 
     exploreItems: [],
     exploreTotal: 0,
     exploreLoaded: false,
     exploreLoading: false,
     exploreFilter: "all",
+    exploreCategory: "all",
+    exploreCategories: [],
     exploreQuery: "",
+    exploreLimit: PAGE_SIZE,
+    autoUpdateAttempted: false,
     installingSources: new Set(),
 
     mcpsFilter: "all",
@@ -241,6 +248,7 @@
 
   let exploreDebounceTimer = null;
   let exploreRequestSeq = 0;
+  let exploreCategoriesSeq = 0;
   let detectRequestSeq = 0;
   let harnessRequestSeq = 0;
   let drawerRequestSeq = 0;
@@ -313,6 +321,7 @@
     registryCountLabel: $("registry-count-label"),
     btnExploreUpdateRegistry: $("btn-explore-update-registry"),
     exploreFilters: $("explore-filters"),
+    exploreCategories: $("explore-categories"),
     exploreSearch: $("explore-search"),
     exploreGrid: $("explore-grid"),
 
@@ -542,7 +551,27 @@
     );
   }
 
-  function findInstalledMatchForRegistry(entry) {
+  function buildInstalledLookup() {
+    const byKindId = new Map();
+    const bySource = new Map();
+    for (const it of state.items) {
+      const k = itemKey(it.kind, it.id);
+      if (!byKindId.has(k)) byKindId.set(k, it);
+      if (it.source && !bySource.has(it.source)) bySource.set(it.source, it);
+    }
+    return { byKindId, bySource };
+  }
+
+  function findInstalledMatchForRegistry(entry, lookup = null) {
+    if (lookup) {
+      const byId = lookup.byKindId.get(itemKey(entry.kind, entry.id));
+      if (byId) return byId;
+      if (entry.source) {
+        const bySrc = lookup.bySource.get(entry.source);
+        if (bySrc) return bySrc;
+      }
+      return null;
+    }
     const entryKind = normalizeKind(entry.kind);
     return (
       state.items.find((it) => {
@@ -956,8 +985,12 @@
     renderExploreGrid();
 
     try {
+      const trimmedQuery = String(query || "").trim();
       const encoded = encodeURIComponent(query || "");
-      const data = await apiRequest(`/api/search?q=${encoded}`);
+      const cat = state.exploreCategory && state.exploreCategory !== "all" ? state.exploreCategory : "";
+      const kind = state.exploreFilter && state.exploreFilter !== "all" ? state.exploreFilter : "";
+      const extra = `${cat ? `&category=${encodeURIComponent(cat)}` : ""}${kind ? `&kind=${encodeURIComponent(kind)}` : ""}`;
+      const data = await apiRequest(`/api/search?q=${encoded}${extra}`);
       if (seq !== exploreRequestSeq) return;
       state.exploreItems = Array.isArray(data.items) ? data.items : [];
       state.exploreTotal =
@@ -965,8 +998,11 @@
       state.exploreLoaded = true;
       state.exploreLoading = false;
 
-      if (!query) {
+      if (!trimmedQuery && !cat && !kind) {
         dom.badgeExplore.textContent = String(state.exploreTotal);
+      }
+      if ((!trimmedQuery && !cat) || state.exploreCategories.length === 0) {
+        loadExploreCategories();
       }
       renderExploreGrid();
     } catch (err) {
@@ -1134,6 +1170,30 @@
     });
   }
 
+  function renderPaginationBar(target, shownCount, totalCount) {
+    const remaining = Math.max(0, totalCount - shownCount);
+    const nextBatch = Math.min(PAGE_SIZE, remaining);
+    return `
+      <div class="pagination-bar" role="navigation" aria-label="List pagination">
+        <button
+          type="button"
+          class="btn btn-secondary pagination-btn-more"
+          data-load-more="${escapeHtml(target)}"
+        >
+          <span>Show ${nextBatch} more</span>
+          <span class="pagination-count mono">(showing ${shownCount} of ${totalCount})</span>
+        </button>
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm pagination-btn-all"
+          data-load-all="${escapeHtml(target)}"
+        >
+          <span>Show all</span>
+        </button>
+      </div>
+    `;
+  }
+
   function renderInstalledView() {
     if (!state.itemsLoaded) return;
 
@@ -1173,7 +1233,12 @@
       return;
     }
 
-    dom.installedGrid.innerHTML = filtered.map(renderInstalledCard).join("");
+    const visible = filtered.slice(0, state.installedLimit);
+    const paginationHtml =
+      filtered.length > visible.length
+        ? renderPaginationBar("installed", visible.length, filtered.length)
+        : "";
+    dom.installedGrid.innerHTML = visible.map(renderInstalledCard).join("") + paginationHtml;
   }
 
   function renderInstalledCard(item) {
@@ -1294,11 +1359,16 @@
       return normalizeKind(entry.kind) === state.exploreFilter;
     });
 
-    dom.registryCountLabel.textContent = state.exploreQuery.trim()
+    const hasActiveFilters =
+      Boolean(state.exploreQuery.trim()) ||
+      state.exploreCategory !== "all" ||
+      state.exploreFilter !== "all";
+
+    dom.registryCountLabel.textContent = hasActiveFilters
       ? `${filtered.length} match${filtered.length === 1 ? "" : "es"}`
       : `${state.exploreTotal} indexed`;
 
-    if (state.exploreTotal === 0 && !state.exploreQuery.trim()) {
+    if (state.exploreTotal === 0 && !hasActiveFilters) {
       dom.exploreGrid.innerHTML = `
         <div class="empty-state">
           <div class="empty-icon" aria-hidden="true">
@@ -1326,15 +1396,55 @@
       return;
     }
 
-    dom.exploreGrid.innerHTML = filtered.map(renderExploreCard).join("");
+    const installedLookup = buildInstalledLookup();
+    const visible = filtered.slice(0, state.exploreLimit);
+    const paginationHtml =
+      filtered.length > visible.length
+        ? renderPaginationBar("explore", visible.length, filtered.length)
+        : "";
+    dom.exploreGrid.innerHTML =
+      visible.map((entry) => renderExploreCard(entry, installedLookup)).join("") + paginationHtml;
   }
 
-  function renderExploreCard(entry) {
+  async function loadExploreCategories() {
+    const seq = ++exploreCategoriesSeq;
+    try {
+      const data = await apiRequest("/api/categories");
+      if (seq !== exploreCategoriesSeq) return;
+      const list = Array.isArray(data && data.categories) ? data.categories : [];
+      state.exploreCategories = list;
+      renderExploreCategoryPills();
+    } catch (_err) {
+      // Category pills are a convenience; registry search still works without them.
+    }
+  }
+
+  function renderExploreCategoryPills() {
+    if (!dom.exploreCategories) return;
+    const pills = [
+      `<button type="button" class="filter-pill ${state.exploreCategory === "all" ? "is-active" : ""}" data-category="all" role="tab" aria-selected="${state.exploreCategory === "all" ? "true" : "false"}">All categories</button>`,
+      ...state.exploreCategories.map((c) => {
+        const active = state.exploreCategory === c.category;
+        return `<button type="button" class="filter-pill ${active ? "is-active" : ""}" data-category="${escapeHtml(c.category)}" role="tab" aria-selected="${active ? "true" : "false"}">${escapeHtml(c.category)} <span class="pill-count">${escapeHtml(String(c.count))}</span></button>`;
+      }),
+    ];
+    dom.exploreCategories.innerHTML = pills.join("");
+  }
+
+  function setExploreCategory(category) {
+    state.exploreCategory = category || "all";
+    state.exploreLimit = PAGE_SIZE;
+    renderExploreCategoryPills();
+    loadExploreSearch(state.exploreQuery);
+  }
+
+  function renderExploreCard(entry, installedLookup = null) {
     const normKind = normalizeKind(entry.kind);
-    const installedMatch = findInstalledMatchForRegistry(entry);
+    const installedMatch = findInstalledMatchForRegistry(entry, installedLookup);
     const installArg = entry.id || entry.source;
     const isInstalling = state.installingSources.has(installArg);
     const tags = parseTags(entry.tags).slice(0, 5);
+    const keywords = parseTags(entry.keywords).slice(0, 6);
     const title = entry.name || entry.id;
     const slugText = entry.source || `${entry.id}${entry.git_ref ? `@${entry.git_ref}` : ""}`;
 
@@ -1374,6 +1484,7 @@
             <div class="item-title-row">
               <h3 class="item-name" title="${escapeHtml(title)}">${escapeHtml(title)}</h3>
               <span class="kind-badge">${escapeHtml(kindLabel(normKind))}</span>
+              ${entry.category ? `<span class="kind-badge category-badge">${escapeHtml(entry.category)}</span>` : ""}
             </div>
             <span class="item-id-sub mono">${escapeHtml(entry.id)}${entry.git_ref ? `@${escapeHtml(entry.git_ref)}` : ""}</span>
           </div>
@@ -1392,6 +1503,14 @@
             ? `<div class="item-tags">${tags
                 .map((t) => `<span class="tag-chip">#${escapeHtml(t)}</span>`)
                 .join("")}</div>`
+            : ""
+        }
+
+        ${
+          keywords.length
+            ? `<div class="item-keywords mono" title="Search keywords">${keywords
+                .map((k) => `<span class="keyword-chip">${escapeHtml(k)}</span>`)
+                .join(" ")}</div>`
             : ""
         }
 
@@ -1698,6 +1817,7 @@
   async function handleUpdateRegistry() {
     if (state.updatingRegistry) return;
     state.updatingRegistry = true;
+    state.autoUpdateAttempted = true;
     setRegistryButtonsSpinning(true);
 
     try {
@@ -1714,6 +1834,9 @@
         });
       } else {
         const count = typeof data.indexed_count === "number" ? data.indexed_count : 0;
+        if (count > 0) {
+          dom.badgeExplore.textContent = String(count);
+        }
         showToast({
           title: "Registry updated",
           detail: `${count} package${count === 1 ? "" : "s"} indexed from ${
@@ -1723,8 +1846,9 @@
         });
       }
 
-      // Always refresh cached registry results and Explore badge after update
+      // Always refresh cached registry results and categories after update
       await loadExploreSearch(state.exploreQuery);
+      await loadExploreCategories();
     } catch (err) {
       showToast({
         title: "Registry update failed",
@@ -4761,6 +4885,9 @@
       } else {
         renderExploreGrid();
       }
+      if (state.exploreCategories.length === 0) {
+        loadExploreCategories();
+      }
     }
 
     // Load detected agents when opening Agents view if not yet scanned
@@ -4806,6 +4933,7 @@
 
   function setInstalledFilter(kind) {
     state.installedFilter = kind;
+    state.installedLimit = PAGE_SIZE;
     dom.installedFilters.querySelectorAll(".filter-pill").forEach((pill) => {
       const active = pill.dataset.kind === kind;
       pill.classList.toggle("is-active", active);
@@ -4816,6 +4944,7 @@
 
   function setExploreFilter(kind) {
     state.exploreFilter = kind;
+    state.exploreLimit = PAGE_SIZE;
     dom.exploreFilters.querySelectorAll(".filter-pill").forEach((pill) => {
       const active = pill.dataset.kind === kind;
       pill.classList.toggle("is-active", active);
@@ -4903,6 +5032,7 @@
 
     dom.installedSearch.addEventListener("input", (e) => {
       state.installedQuery = e.target.value;
+      state.installedLimit = PAGE_SIZE;
       renderInstalledView();
     });
 
@@ -4929,10 +5059,20 @@
       const pill = e.target.closest(".filter-pill");
       if (!pill) return;
       setExploreFilter(pill.dataset.kind || "all");
+      loadExploreSearch(state.exploreQuery);
     });
+
+    if (dom.exploreCategories) {
+      dom.exploreCategories.addEventListener("click", (e) => {
+        const pill = e.target.closest(".filter-pill");
+        if (!pill) return;
+        setExploreCategory(pill.dataset.category || "all");
+      });
+    }
 
     dom.exploreSearch.addEventListener("input", (e) => {
       state.exploreQuery = e.target.value;
+      state.exploreLimit = PAGE_SIZE;
       clearTimeout(exploreDebounceTimer);
       exploreDebounceTimer = setTimeout(() => {
         loadExploreSearch(state.exploreQuery);
@@ -4982,6 +5122,32 @@
         return;
       }
 
+      const loadMoreBtn = e.target.closest("[data-load-more]");
+      if (loadMoreBtn) {
+        const target = loadMoreBtn.dataset.loadMore;
+        if (target === "installed") {
+          state.installedLimit += PAGE_SIZE;
+          renderInstalledView();
+        } else if (target === "explore") {
+          state.exploreLimit += PAGE_SIZE;
+          renderExploreGrid();
+        }
+        return;
+      }
+
+      const loadAllBtn = e.target.closest("[data-load-all]");
+      if (loadAllBtn) {
+        const target = loadAllBtn.dataset.loadAll;
+        if (target === "installed") {
+          state.installedLimit = Number.MAX_SAFE_INTEGER;
+          renderInstalledView();
+        } else if (target === "explore") {
+          state.exploreLimit = Number.MAX_SAFE_INTEGER;
+          renderExploreGrid();
+        }
+        return;
+      }
+
       const emptyAction = e.target.closest("[data-empty-action]");
       if (emptyAction) {
         const act = emptyAction.dataset.emptyAction;
@@ -4990,10 +5156,14 @@
         } else if (act === "clear-installed-filters") {
           state.installedQuery = "";
           dom.installedSearch.value = "";
+          state.installedLimit = PAGE_SIZE;
           setInstalledFilter("all");
         } else if (act === "clear-explore-filters") {
           state.exploreQuery = "";
           dom.exploreSearch.value = "";
+          state.exploreCategory = "all";
+          state.exploreLimit = PAGE_SIZE;
+          renderExploreCategoryPills();
           setExploreFilter("all");
           loadExploreSearch("");
         } else if (act === "clear-mcps-filters") {
@@ -5604,22 +5774,52 @@
       });
     }
 
-    // Silently prefetch registry count so Explore badge and grid are live
-    apiRequest("/api/search?q=")
-      .then((data) => {
-        if (data && typeof data.total === "number") {
-          dom.badgeExplore.textContent = String(data.total);
-          if (!state.exploreLoaded && !state.exploreQuery) {
-            state.exploreItems = Array.isArray(data.items) ? data.items : [];
-            state.exploreTotal = data.total;
-            state.exploreLoaded = true;
-            renderExploreGrid();
-          }
+    // Silently prefetch registry count, items, and categories so Explore is live.
+    // On fresh installs with an empty local registry cache, auto-fetch once in the background.
+    prefetchExploreRegistry();
+  }
+
+  async function prefetchExploreRegistry() {
+    try {
+      let data = await apiRequest("/api/search?q=");
+      let didAutoUpdate = false;
+
+      if (
+        data &&
+        typeof data.total === "number" &&
+        data.total === 0 &&
+        !state.autoUpdateAttempted &&
+        !state.updatingRegistry
+      ) {
+        state.autoUpdateAttempted = true;
+        try {
+          await apiRequest("/api/update", { method: "POST", body: {} });
+          data = await apiRequest("/api/search?q=");
+          didAutoUpdate = true;
+        } catch (_updateErr) {
+          // Silent background auto-update failure; user can retry manually on Explore tab
         }
-      })
-      .catch(() => {
-        // Silent background check; user sees full error on Explore tab if needed
-      });
+      }
+
+      if (data && typeof data.total === "number") {
+        dom.badgeExplore.textContent = String(data.total);
+        const hasActiveFilters =
+          Boolean(state.exploreQuery.trim()) ||
+          state.exploreCategory !== "all" ||
+          state.exploreFilter !== "all";
+
+        if ((!state.exploreLoaded || didAutoUpdate) && !hasActiveFilters) {
+          state.exploreItems = Array.isArray(data.items) ? data.items : [];
+          state.exploreTotal = data.total;
+          state.exploreLoaded = true;
+          renderExploreGrid();
+        }
+      }
+
+      await loadExploreCategories();
+    } catch (_err) {
+      // Silent background check; user sees full error on Explore tab if needed
+    }
   }
 
   if (document.readyState === "loading") {
@@ -5628,3 +5828,4 @@
     init();
   }
 })();
+

@@ -582,6 +582,84 @@ priv fn parse_package_list(
     items
 }
 
+/// Parses a YAML mapping or sequence-of-{key,value} into an `EnvVar` list (used for `env` and `headers`).
+priv fn parse_mcp_kv_map(
+    doc: yaml.Doc,
+    elem: yaml.NodeId,
+    field: str,
+    context: str,
+) -> Vec<sweat.types.EnvVar> fails { CoreError } {
+    let out: Vec<sweat.types.EnvVar> = []
+    let .Some(raw) = doc.get(elem, field) else { return out }
+    let node = resolve_node(doc, raw)
+    if is_empty_scalar(doc, node) {
+        return out
+    }
+    match doc.kind(node) {
+        .Map => {
+            let k_cur = doc.first_child(node)
+            while k_cur is .Some(k_raw) {
+                let v_opt = doc.next_child(node, k_raw)
+                let .Some(v_raw) = v_opt else { break }
+                let k_str = (doc.as_str(resolve_node(doc, k_raw)) ?? "").trim()
+                let v_str = doc.as_str(resolve_node(doc, v_raw)) ?? ""
+                if !k_str.is_empty() {
+                    out.push(sweat.types.EnvVar { key: k_str, value: v_str })
+                }
+                k_cur = doc.next_child(node, v_raw)
+            }
+        },
+        .Seq => {
+            let e_cur = doc.first_child(node)
+            while e_cur is .Some(e_raw) {
+                let e_node = resolve_node(doc, e_raw)
+                if doc.kind(e_node) is .Map {
+                    let k = read_opt_str(doc, e_node, "key")
+                    let v = read_opt_str(doc, e_node, "value")
+                    if !k.is_empty() {
+                        out.push(sweat.types.EnvVar { key: k, value: v })
+                    }
+                }
+                e_cur = doc.next_child(node, e_raw)
+            }
+        },
+        _ => {
+            fail .ManifestError { message: "$context: '$field' must be a mapping or sequence" }
+        },
+    }
+    out
+}
+
+/// Parses an optional YAML string sequence field.
+priv fn parse_mcp_str_list(
+    doc: yaml.Doc,
+    elem: yaml.NodeId,
+    field: str,
+    context: str,
+) -> Vec<str> fails { CoreError } {
+    let out: Vec<str> = []
+    let .Some(raw) = doc.get(elem, field) else { return out }
+    let node = resolve_node(doc, raw)
+    if is_empty_scalar(doc, node) {
+        return out
+    }
+    if !(doc.kind(node) is .Seq) {
+        fail .ManifestError { message: "$context: '$field' must be a YAML sequence" }
+    }
+    let cur = doc.first_child(node)
+    while cur is .Some(item_raw) {
+        let item = resolve_node(doc, item_raw)
+        if doc.as_str(item) is .Some(s) {
+            let trimmed = s.trim()
+            if !trimmed.is_empty() {
+                out.push(trimmed)
+            }
+        }
+        cur = doc.next_child(node, item_raw)
+    }
+    out
+}
+
 priv fn parse_mcp_list(doc: yaml.Doc, root: yaml.NodeId) -> Vec<sweat.types.McpServer> fails { CoreError } {
     let servers: Vec<sweat.types.McpServer> = []
     let .Some(sec_raw) = doc.get(root, "mcp_servers") else { return servers }
@@ -609,6 +687,15 @@ priv fn parse_mcp_list(doc: yaml.Doc, root: yaml.NodeId) -> Vec<sweat.types.McpS
         }
         let command = read_opt_str(doc, elem, "command")
         let url = read_opt_str(doc, elem, "url")
+        if url.is_empty() {
+            url = read_opt_str(doc, elem, "serverUrl")
+        }
+        if url.is_empty() {
+            url = read_opt_str(doc, elem, "server_url")
+        }
+        if url.is_empty() {
+            url = read_opt_str(doc, elem, "httpUrl")
+        }
         let enabled = read_opt_bool(doc, elem, "enabled", true)?
         let description = read_opt_str(doc, elem, "description")
 
@@ -628,42 +715,11 @@ priv fn parse_mcp_list(doc: yaml.Doc, root: yaml.NodeId) -> Vec<sweat.types.McpS
             }
         }
 
-        let env: Vec<sweat.types.EnvVar> = []
-        if doc.get(elem, "env") is .Some(env_raw) {
-            let env_id = resolve_node(doc, env_raw)
-            match doc.kind(env_id) {
-                .Map => {
-                    let k_cur = doc.first_child(env_id)
-                    while k_cur is .Some(k_raw) {
-                        let v_opt = doc.next_child(env_id, k_raw)
-                        let .Some(v_raw) = v_opt else { break }
-                        let k_str = doc.as_str(resolve_node(doc, k_raw)) ?? ""
-                        let v_str = doc.as_str(resolve_node(doc, v_raw)) ?? ""
-                        if !k_str.is_empty() {
-                            env.push(sweat.types.EnvVar { key: k_str, value: v_str })
-                        }
-                        k_cur = doc.next_child(env_id, v_raw)
-                    }
-                },
-                .Seq => {
-                    let e_cur = doc.first_child(env_id)
-                    while e_cur is .Some(e_raw) {
-                        let e_node = resolve_node(doc, e_raw)
-                        if doc.kind(e_node) is .Map {
-                            let k = read_opt_str(doc, e_node, "key")
-                            let v = read_opt_str(doc, e_node, "value")
-                            if !k.is_empty() {
-                                env.push(sweat.types.EnvVar { key: k, value: v })
-                            }
-                        }
-                        e_cur = doc.next_child(env_id, e_raw)
-                    }
-                },
-                _ => {
-                    fail .ManifestError { message: "mcp_server '$id': 'env' must be a mapping or sequence" }
-                },
-            }
-        }
+        let context = "mcp_server '$id'"
+        let env = parse_mcp_kv_map(doc, elem, "env", context)?
+        let headers = parse_mcp_kv_map(doc, elem, "headers", context)?
+        let env_vars = parse_mcp_str_list(doc, elem, "env_vars", context)?
+        let targets = parse_mcp_str_list(doc, elem, "targets", context)?
 
         servers.push(sweat.types.McpServer {
             id,
@@ -673,6 +729,9 @@ priv fn parse_mcp_list(doc: yaml.Doc, root: yaml.NodeId) -> Vec<sweat.types.McpS
             url,
             enabled,
             description,
+            headers,
+            env_vars,
+            targets,
         })
         cur = doc.next_child(sec_id, elem_raw)
     }
@@ -859,6 +918,32 @@ priv fn emit_mcp_section(mut out: std.bytes.Bytes, servers: Vec<sweat.types.McpS
         if !srv.url.is_empty() {
             out.push_str("\n    url: ")
             out.push_str(yaml_scalar(srv.url))
+        }
+        if !srv.headers.is_empty() {
+            out.push_str("\n    headers:\n")
+            for h in srv.headers {
+                out.push_str("      ")
+                out.push_str(yaml_scalar(h.key))
+                out.push_str(": ")
+                out.push_str(yaml_scalar(h.value))
+                out.push_str("\n")
+            }
+        }
+        if !srv.env_vars.is_empty() {
+            out.push_str("\n    env_vars:\n")
+            for name in srv.env_vars {
+                out.push_str("      - ")
+                out.push_str(yaml_scalar(name))
+                out.push_str("\n")
+            }
+        }
+        if !srv.targets.is_empty() {
+            out.push_str("\n    targets:\n")
+            for name in srv.targets {
+                out.push_str("      - ")
+                out.push_str(yaml_scalar(name))
+                out.push_str("\n")
+            }
         }
         if !srv.description.is_empty() {
             out.push_str("\n    description: ")

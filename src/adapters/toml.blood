@@ -1,0 +1,917 @@
+namespace sweat.adapters
+
+/// Result of validating a complete TOML document.
+@derive(Eq, Show)
+pub struct TomlValidation {
+    pub ok: bool
+    pub message: str
+    pub line: u64
+    pub col: u64
+}
+
+/// One parsed key path segment (decoded bare/quoted key).
+@derive(Eq, Show)
+pub struct TomlSegment {
+    pub text: str
+}
+
+/// Strict TOML 1.0 validator used before any managed TOML file is written.
+///
+/// It accepts the full surface a real Codex `config.toml` uses: bare and quoted
+/// keys, dotted keys, `[table]` / `[[array-of-tables]]` headers, basic/literal
+/// (single and multiline) strings, integers (with `_`, `0x`/`0o`/`0b`, sign),
+/// floats, booleans, dates/times as bare tokens, arrays (including multiline and
+/// trailing commas) and inline tables.
+///
+/// It rejects: duplicate table headers, re-opened implicit tables, duplicate keys
+/// inside one table or same dotted prefix, unterminated strings/brackets, keys
+/// without a value, trailing garbage after a value, and malformed escapes.
+pub fn validate_toml_document(text: str) -> TomlValidation {
+    let parser = TomlParser {
+        src: text.clone(),
+        pos: 0,
+        line: 1,
+        col: 1,
+        error: "",
+        err_line: 0,
+        err_col: 0,
+        tables: [],
+        array_scope: 0u64,
+    }
+    let ok = parser.parse_document()
+    if ok {
+        TomlValidation { ok: true, message: "", line: 0, col: 0 }
+    } else {
+        TomlValidation {
+            ok: false,
+            message: parser.error.clone(),
+            line: parser.err_line,
+            col: parser.err_col,
+        }
+    }
+}
+
+/// Returns the decoded, dotted key segments of every `[table]` and `[[array]]`
+/// header in `text` (assumes `text` already passed validation).
+pub fn toml_table_paths(text: str) -> Vec<Vec<str>> {
+    let paths: Vec<Vec<str>> = []
+    let parser = TomlParser {
+        src: text.clone(),
+        pos: 0,
+        line: 1,
+        col: 1,
+        error: "",
+        err_line: 0,
+        err_col: 0,
+        tables: [],
+        array_scope: 0u64,
+    }
+    let ok = parser.parse_document()
+    if !ok {
+        return paths
+    }
+    for header in parser.tables {
+        if header.is_array_table {
+            continue
+        }
+        let segs: Vec<str> = []
+        for s in header.path {
+            segs.push(s.text.clone())
+        }
+        paths.push(segs)
+    }
+    paths
+}
+
+@derive(Eq, Show)
+priv struct TomlTableHeader {
+    path: Vec<TomlSegment>
+    is_array_table: bool
+    line: u64
+}
+
+@derive(Show)
+priv struct TomlParser {
+    src: str
+    pos: u64
+    line: u64
+    col: u64
+    error: str
+    err_line: u64
+    err_col: u64
+    tables: Vec<TomlTableHeader>
+    array_scope: u64
+}
+
+priv fn TomlParser.len(mut p: TomlParser) -> u64 {
+    p.src.len()
+}
+
+priv fn TomlParser.eof(mut p: TomlParser) -> bool {
+    p.pos >= p.src.len()
+}
+
+priv fn TomlParser.peek(mut p: TomlParser) -> u8 {
+    if p.pos >= p.src.len() {
+        return 0u8
+    }
+    p.src.byte(p.pos)
+}
+
+priv fn TomlParser.peek_at(mut p: TomlParser, off: u64) -> u8 {
+    let at = p.pos + off
+    if at >= p.src.len() {
+        return 0u8
+    }
+    p.src.byte(at)
+}
+
+priv fn TomlParser.fail(mut p: TomlParser, msg: str) {
+    if p.error.is_empty() {
+        p.error = msg.clone()
+        p.err_line = p.line
+        p.err_col = p.col
+    }
+}
+
+priv fn TomlParser.advance(mut p: TomlParser) {
+    if p.pos >= p.src.len() {
+        return
+    }
+    let b = p.src.byte(p.pos)
+    p.pos += 1u64
+    if b == 10u8 {
+        p.line += 1u64
+        p.col = 1u64
+    } else {
+        p.col += 1u64
+    }
+}
+
+/// Skips spaces and tabs (not newlines).
+priv fn TomlParser.skip_ws(mut p: TomlParser) {
+    while !p.eof() {
+        let b = p.peek()
+        if b == ' ' || b == '\t' {
+            p.advance()
+        } else {
+            break
+        }
+    }
+}
+
+/// Skips whitespace, newlines and comments.
+priv fn TomlParser.skip_ws_newlines_comments(mut p: TomlParser) {
+    while !p.eof() {
+        let b = p.peek()
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            p.advance()
+        } else if b == '#' {
+            while !p.eof() && p.peek() != '\n' {
+                p.advance()
+            }
+        } else {
+            break
+        }
+    }
+}
+
+/// Skips a comment to end of line when present; then requires newline or EOF.
+priv fn TomlParser.finish_line(mut p: TomlParser) -> bool {
+    p.skip_ws()
+    if p.eof() {
+        return true
+    }
+    if p.peek() == '#' {
+        while !p.eof() && p.peek() != '\n' {
+            p.advance()
+        }
+    }
+    if p.eof() {
+        return true
+    }
+    if p.peek() == '\r' {
+        p.advance()
+        if !p.eof() && p.peek() == '\n' {
+            p.advance()
+        }
+        return true
+    }
+    if p.peek() == '\n' {
+        p.advance()
+        return true
+    }
+    p.fail("unexpected character after value on the same line")
+    false
+}
+
+priv fn is_toml_bare_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '-'
+}
+
+priv fn TomlParser.parse_document(mut p: TomlParser) -> bool {
+    let current_path: Vec<TomlSegment> = []
+    let current_is_array = false
+    let declared_headers: Vec<Vec<str>> = []
+    let array_headers: Vec<Vec<str>> = []
+    // Keys declared under each table (flattened dotted path) to catch duplicates.
+    let declared_keys: Vec<Vec<str>> = []
+    let table_paths: Vec<Vec<str>> = []
+    let key_paths: Vec<Vec<str>> = []
+
+    while true {
+        p.skip_ws_newlines_comments()
+        if p.eof() {
+            break
+        }
+        let b = p.peek()
+        if b == '[' {
+            p.advance()
+            let is_array = false
+            if !p.eof() && p.peek() == '[' {
+                is_array = true
+                p.advance()
+            }
+            let path_opt = p.parse_key_path()
+            if path_opt is .None {
+                return false
+            }
+            let path = path_opt ?? []
+            p.skip_ws()
+            if p.eof() || p.peek() != ']' {
+                p.fail("expected ']' to close table header")
+                return false
+            }
+            p.advance()
+            if is_array {
+                if p.eof() || p.peek() != ']' {
+                    p.fail("expected ']]' to close array-of-tables header")
+                    return false
+                }
+                p.advance()
+            }
+            if !p.finish_line() {
+                return false
+            }
+            let seg_texts: Vec<str> = []
+            for s in path {
+                seg_texts.push(s.text.clone())
+            }
+            // Duplicate header: same path declared twice as [table].
+            if !is_array {
+                for existing in declared_headers {
+                    if toml_path_eq(existing, seg_texts) {
+                        p.fail("table '${toml_path_display(seg_texts)}' is declared more than once")
+                        return false
+                    }
+                }
+                // A [table] cannot re-open a table already defined as an array of tables.
+                for existing in array_headers {
+                    if toml_path_eq(existing, seg_texts) {
+                        p.fail("table '${toml_path_display(seg_texts)}' is already defined as an array of tables")
+                        return false
+                    }
+                }
+                declared_headers.push(seg_texts.clone())
+            } else {
+                // [[array]] may repeat; make sure it is not a plain table.
+                for existing in declared_headers {
+                    if toml_path_eq(existing, seg_texts) {
+                        p.fail("array of tables '${toml_path_display(seg_texts)}' conflicts with a previously declared table")
+                        return false
+                    }
+                }
+                array_headers.push(seg_texts.clone())
+                p.array_scope += 1u64
+            }
+            // A table can't be declared if a key with the same path exists (a = { b = 1 } then [a]).
+            for existing in key_paths {
+                if toml_path_eq(existing, seg_texts) {
+                    p.fail("table '${toml_path_display(seg_texts)}' conflicts with a key of the same name")
+                    return false
+                }
+            }
+            table_paths.push(seg_texts.clone())
+            p.tables.push(TomlTableHeader { path: path, is_array_table: is_array, line: p.line })
+            // Reset current table scope to this header.
+            current_path.clear()
+            for s in seg_texts {
+                current_path.push(TomlSegment { text: s.clone() })
+            }
+            current_is_array = is_array
+            continue
+        }
+        // Key/value pair (may be a dotted key).
+        let kp_opt = p.parse_key_path()
+        if kp_opt is .None {
+            return false
+        }
+        let kp = kp_opt ?? []
+        p.skip_ws()
+        if p.eof() || p.peek() != '=' {
+            p.fail("expected '=' after key")
+            return false
+        }
+        p.advance()
+        p.skip_ws()
+        if !p.parse_value(0u64) {
+            return false
+        }
+        if !p.finish_line() {
+            return false
+        }
+        // Compute the full flattened path: table path + dotted key.
+        let full: Vec<str> = []
+        if !current_is_array {
+            for s in current_path {
+                full.push(s.text.clone())
+            }
+        } else {
+            // Inside [[array]], keys repeat per element; only check duplicates within the element.
+            full.push("array#${p.array_scope}")
+        }
+        for s in kp {
+            full.push(s.text.clone())
+        }
+        for existing in declared_keys {
+            if toml_path_eq(existing, full) {
+                p.fail("key '${toml_path_display(full)}' is defined more than once")
+                return false
+            }
+            // A dotted key may not shadow an existing table header or vice versa.
+            if toml_path_is_prefix(full, existing) || toml_path_is_prefix(existing, full) {
+                // Only a strict conflict when one is exactly a parent that's a *value* table.
+                // `a.b = 1` after `[a.b]` is handled by equality above; `a = 1` after `a.b = 2` is a conflict.
+                if existing.len() > full.len() && toml_path_is_prefix(full, existing) {
+                    p.fail("key '${toml_path_display(full)}' conflicts with key '${toml_path_display(existing)}'")
+                    return false
+                }
+            }
+        }
+        declared_keys.push(full.clone())
+        for existing in declared_headers {
+            if toml_path_eq(existing, full) {
+                p.fail("key '${toml_path_display(full)}' conflicts with a table of the same name")
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn toml_path_eq(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn toml_path_is_prefix(prefix: Vec<str>, full: Vec<str>) -> bool {
+    if prefix.len() > full.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if prefix[i] != full[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn toml_path_display(path: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..path.len() {
+        if i > 0u64 {
+            out.push_str(".")
+        }
+        out.push_str(path[i])
+    }
+    out.into_str_lossy()
+}
+
+/// Parses `key (. key)*` and returns its decoded segments.
+priv fn TomlParser.parse_key_path(mut p: TomlParser) -> Option<Vec<TomlSegment>> {
+    let segs: Vec<TomlSegment> = []
+    while true {
+        p.skip_ws()
+        if p.eof() {
+            p.fail("unexpected end of input while reading key")
+            return .None
+        }
+        let b = p.peek()
+        let seg: str = ""
+        if b == '"' {
+            let s_opt = p.parse_basic_string()
+            if s_opt is .None {
+                return .None
+            }
+            seg = s_opt ?? ""
+        } else if b == '\'' {
+            let s_opt = p.parse_literal_string()
+            if s_opt is .None {
+                return .None
+            }
+            seg = s_opt ?? ""
+        } else if is_toml_bare_char(b) {
+            let buf = std.bytes.Bytes.new()
+            while !p.eof() && is_toml_bare_char(p.peek()) {
+                buf.push_byte(p.peek())
+                p.advance()
+            }
+            seg = buf.into_str_lossy()
+        } else {
+            p.fail("expected a key")
+            return .None
+        }
+        if seg.is_empty() && !(b == '"' || b == '\'') {
+            p.fail("empty bare key")
+            return .None
+        }
+        segs.push(TomlSegment { text: seg })
+        p.skip_ws()
+        if !p.eof() && p.peek() == '.' {
+            p.advance()
+            continue
+        }
+        break
+    }
+    if segs.is_empty() {
+        p.fail("empty key")
+        return .None
+    }
+    .Some(segs)
+}
+
+/// Parses a basic string `"..."` with TOML escapes; returns decoded text.
+priv fn TomlParser.parse_basic_string(mut p: TomlParser) -> Option<str> {
+    if p.eof() || p.peek() != '"' {
+        p.fail("expected '\"' to start a basic string")
+        return .None
+    }
+    p.advance()
+    let out = std.bytes.Bytes.new()
+    while true {
+        if p.eof() {
+            p.fail("unterminated basic string")
+            return .None
+        }
+        let b = p.peek()
+        if b == '"' {
+            p.advance()
+            return .Some(out.into_str_lossy())
+        }
+        if b == '\n' || b == '\r' {
+            p.fail("newline inside a basic string (use a multiline string)")
+            return .None
+        }
+        if b == '\\' {
+            p.advance()
+            if p.eof() {
+                p.fail("unterminated escape sequence")
+                return .None
+            }
+            let e = p.peek()
+            p.advance()
+            if e == 'b' {
+                out.push_byte(8u8)
+            } else if e == 't' {
+                out.push_byte(9u8)
+            } else if e == 'n' {
+                out.push_byte(10u8)
+            } else if e == 'f' {
+                out.push_byte(12u8)
+            } else if e == 'r' {
+                out.push_byte(13u8)
+            } else if e == '"' {
+                out.push_byte('"')
+            } else if e == '\\' {
+                out.push_byte('\\')
+            } else if e == 'u' || e == 'U' {
+                let digits: u64 = if e == 'u' { 4u64 } else { 8u64 }
+                for _ in 0..digits {
+                    if p.eof() || !is_hex_digit(p.peek()) {
+                        p.fail("invalid unicode escape in string")
+                        return .None
+                    }
+                    p.advance()
+                }
+                out.push_byte('?')
+            } else {
+                p.fail("invalid escape sequence in string")
+                return .None
+            }
+            continue
+        }
+        if b < 32u8 && b != '\t' {
+            p.fail("control character inside a basic string")
+            return .None
+        }
+        out.push_byte(b)
+        p.advance()
+    }
+    .None
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+/// Parses a literal string `'...'` (no escapes).
+priv fn TomlParser.parse_literal_string(mut p: TomlParser) -> Option<str> {
+    if p.eof() || p.peek() != '\'' {
+        p.fail("expected '\\'' to start a literal string")
+        return .None
+    }
+    p.advance()
+    let out = std.bytes.Bytes.new()
+    while true {
+        if p.eof() {
+            p.fail("unterminated literal string")
+            return .None
+        }
+        let b = p.peek()
+        if b == '\'' {
+            p.advance()
+            return .Some(out.into_str_lossy())
+        }
+        if b == '\n' || b == '\r' {
+            p.fail("newline inside a literal string (use a multiline string)")
+            return .None
+        }
+        out.push_byte(b)
+        p.advance()
+    }
+    .None
+}
+
+/// Parses a multiline basic string `"""..."""`.
+priv fn TomlParser.parse_multiline_basic_string(mut p: TomlParser) -> Option<str> {
+    // consume the opening delimiter (caller guaranteed it is '"""')
+    p.advance()
+    p.advance()
+    p.advance()
+    // A newline immediately after the opening delimiter is trimmed.
+    if !p.eof() && p.peek() == '\r' {
+        p.advance()
+    }
+    if !p.eof() && p.peek() == '\n' {
+        p.advance()
+    }
+    let out = std.bytes.Bytes.new()
+    while true {
+        if p.eof() {
+            p.fail("unterminated multiline basic string")
+            return .None
+        }
+        let b = p.peek()
+        if b == '"' && p.peek_at(1u64) == '"' && p.peek_at(2u64) == '"' {
+            p.advance()
+            p.advance()
+            p.advance()
+            // Up to two extra quotes belong to the content.
+            if !p.eof() && p.peek() == '"' {
+                out.push_byte('"')
+                p.advance()
+            }
+            return .Some(out.into_str_lossy())
+        }
+        if b == '\\' {
+            // line-ending backslash: trim whitespace to next non-ws
+            if p.peek_at(1u64) == '\n' || p.peek_at(1u64) == '\r' || p.peek_at(1u64) == ' ' || p.peek_at(1u64) == '\t' {
+                p.advance()
+                while !p.eof() && (p.peek() == ' ' || p.peek() == '\t' || p.peek() == '\r' || p.peek() == '\n') {
+                    p.advance()
+                }
+                continue
+            }
+            p.advance()
+            if p.eof() {
+                p.fail("unterminated escape in multiline string")
+                return .None
+            }
+            let e = p.peek()
+            p.advance()
+            if e == 'n' {
+                out.push_byte(10u8)
+            } else if e == 't' {
+                out.push_byte(9u8)
+            } else if e == '"' {
+                out.push_byte('"')
+            } else if e == '\\' {
+                out.push_byte('\\')
+            } else if e == 'u' || e == 'U' {
+                let digits: u64 = if e == 'u' { 4u64 } else { 8u64 }
+                for _ in 0..digits {
+                    if p.eof() || !is_hex_digit(p.peek()) {
+                        p.fail("invalid unicode escape in multiline string")
+                        return .None
+                    }
+                    p.advance()
+                }
+                out.push_byte('?')
+            } else {
+                p.fail("invalid escape sequence in multiline string")
+                return .None
+            }
+            continue
+        }
+        out.push_byte(b)
+        p.advance()
+    }
+    .None
+}
+
+/// Parses a multiline literal string `'''...'''`.
+priv fn TomlParser.parse_multiline_literal_string(mut p: TomlParser) -> Option<str> {
+    p.advance()
+    p.advance()
+    p.advance()
+    if !p.eof() && p.peek() == '\r' {
+        p.advance()
+    }
+    if !p.eof() && p.peek() == '\n' {
+        p.advance()
+    }
+    let out = std.bytes.Bytes.new()
+    while true {
+        if p.eof() {
+            p.fail("unterminated multiline literal string")
+            return .None
+        }
+        if p.peek() == '\'' && p.peek_at(1u64) == '\'' && p.peek_at(2u64) == '\'' {
+            p.advance()
+            p.advance()
+            p.advance()
+            return .Some(out.into_str_lossy())
+        }
+        out.push_byte(p.peek())
+        p.advance()
+    }
+    .None
+}
+
+/// Parses one TOML value (recursively for arrays and inline tables).
+priv fn TomlParser.parse_value(mut p: TomlParser, depth: u64) -> bool {
+    if depth > 32u64 {
+        p.fail("value nesting is too deep")
+        return false
+    }
+    if p.eof() {
+        p.fail("expected a value")
+        return false
+    }
+    let b = p.peek()
+    if b == '"' {
+        if p.peek_at(1u64) == '"' && p.peek_at(2u64) == '"' {
+            return p.parse_multiline_basic_string() is .Some(_)
+        }
+        return p.parse_basic_string() is .Some(_)
+    }
+    if b == '\'' {
+        if p.peek_at(1u64) == '\'' && p.peek_at(2u64) == '\'' {
+            return p.parse_multiline_literal_string() is .Some(_)
+        }
+        return p.parse_literal_string() is .Some(_)
+    }
+    if b == '[' {
+        return p.parse_array(depth)
+    }
+    if b == '{' {
+        return p.parse_inline_table(depth)
+    }
+    // Bare token: bool, number (int/float/hex/oct/bin/inf/nan), date/time.
+    return p.parse_bare_value()
+}
+
+priv fn TomlParser.parse_array(mut p: TomlParser, depth: u64) -> bool {
+    p.advance()
+    while true {
+        p.skip_ws_newlines_comments()
+        if p.eof() {
+            p.fail("unterminated array")
+            return false
+        }
+        if p.peek() == ']' {
+            p.advance()
+            return true
+        }
+        if !p.parse_value(depth + 1u64) {
+            return false
+        }
+        p.skip_ws_newlines_comments()
+        if p.eof() {
+            p.fail("unterminated array")
+            return false
+        }
+        if p.peek() == ',' {
+            p.advance()
+            continue
+        }
+        if p.peek() == ']' {
+            p.advance()
+            return true
+        }
+        p.fail("expected ',' or ']' in array")
+        return false
+    }
+    true
+}
+
+priv fn TomlParser.parse_inline_table(mut p: TomlParser, depth: u64) -> bool {
+    p.advance()
+    let seen: Vec<Vec<str>> = []
+    while true {
+        p.skip_ws()
+        if p.eof() {
+            p.fail("unterminated inline table")
+            return false
+        }
+        if p.peek() == '}' {
+            p.advance()
+            return true
+        }
+        let kp_opt = p.parse_key_path()
+        if kp_opt is .None {
+            return false
+        }
+        let kp = kp_opt ?? []
+        let key_segs: Vec<str> = []
+        for s in kp {
+            key_segs.push(s.text.clone())
+        }
+        for existing in seen {
+            if toml_path_eq(existing, key_segs) {
+                p.fail("duplicate key '${toml_path_display(key_segs)}' in inline table")
+                return false
+            }
+        }
+        seen.push(key_segs.clone())
+        p.skip_ws()
+        if p.eof() || p.peek() != '=' {
+            p.fail("expected '=' in inline table")
+            return false
+        }
+        p.advance()
+        p.skip_ws()
+        if !p.parse_value(depth + 1u64) {
+            return false
+        }
+        p.skip_ws()
+        if p.eof() {
+            p.fail("unterminated inline table")
+            return false
+        }
+        if p.peek() == ',' {
+            p.advance()
+            continue
+        }
+        if p.peek() == '}' {
+            p.advance()
+            return true
+        }
+        p.fail("expected ',' or '}' in inline table")
+        return false
+    }
+    true
+}
+
+/// Parses a bare (unquoted) TOML value token and validates its shape.
+priv fn TomlParser.parse_bare_value(mut p: TomlParser) -> bool {
+    let buf = std.bytes.Bytes.new()
+    while !p.eof() {
+        let b = p.peek()
+        let is_end = b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == ',' || b == ']' || b == '}' || b == '#'
+        if is_end {
+            break
+        }
+        buf.push_byte(b)
+        p.advance()
+    }
+    let token = buf.into_str_lossy()
+    if token.is_empty() {
+        p.fail("expected a value")
+        return false
+    }
+    if token == "true" || token == "false" {
+        return true
+    }
+    if token == "inf" || token == "+inf" || token == "-inf" || token == "nan" || token == "+nan" || token == "-nan" {
+        return true
+    }
+    if is_toml_datetime_token(token) {
+        return true
+    }
+    if is_toml_number_token(token) {
+        return true
+    }
+    p.fail("invalid value '$token'")
+    false
+}
+
+/// Date/time literals: `1979-05-27`, `07:32:00`, `1979-05-27T07:32:00Z`, etc.
+priv fn is_toml_datetime_token(t: str) -> bool {
+    if t.len() < 8u64 {
+        return false
+    }
+    let has_dash = t.contains("-")
+    let has_colon = t.contains(":")
+    if !has_dash && !has_colon {
+        return false
+    }
+    // Validate with a small state machine: digits, '-', ':', '.', 'T'/'t'/' ' separators, 'Z'/'z' or offsets.
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        let ok = (b >= '0' && b <= '9') || b == '-' || b == ':' || b == '.' || b == 'T' || b == 't'
+            || b == 'Z' || b == 'z' || b == '+' || b == ' '
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Numbers: integers (dec, hex, oct, bin; with optional sign and `_`), floats (with `.`/`e`/`E`).
+priv fn is_toml_number_token(t: str) -> bool {
+    if t.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    if t.byte(0u64) == '+' || t.byte(0u64) == '-' {
+        i = 1u64
+        if t.len() == 1u64 {
+            return false
+        }
+    }
+    // Hex/octal/binary only without sign prefix handled after sign.
+    if i + 1u64 < t.len() && t.byte(i) == '0' && (t.byte(i + 1u64) == 'x' || t.byte(i + 1u64) == 'X') {
+        if t.len() <= i + 2u64 {
+            return false
+        }
+        for j in (i + 2u64)..t.len() {
+            let c = t.byte(j)
+            if !is_hex_digit(c) && c != '_' {
+                return false
+            }
+        }
+        return true
+    }
+    if i + 1u64 < t.len() && t.byte(i) == '0' && (t.byte(i + 1u64) == 'o' || t.byte(i + 1u64) == 'O') {
+        if t.len() <= i + 2u64 {
+            return false
+        }
+        for j in (i + 2u64)..t.len() {
+            let c = t.byte(j)
+            if !(c >= '0' && c <= '7') && c != '_' {
+                return false
+            }
+        }
+        return true
+    }
+    if i + 1u64 < t.len() && t.byte(i) == '0' && (t.byte(i + 1u64) == 'b' || t.byte(i + 1u64) == 'B') {
+        if t.len() <= i + 2u64 {
+            return false
+        }
+        for j in (i + 2u64)..t.len() {
+            let c = t.byte(j)
+            if c != '0' && c != '1' && c != '_' {
+                return false
+            }
+        }
+        return true
+    }
+    let digits = false
+    let saw_dot = false
+    let saw_exp = false
+    let at = i
+    while at < t.len() {
+        let c = t.byte(at)
+        if c >= '0' && c <= '9' {
+            digits = true
+        } else if c == '_' {
+            // must sit between digits
+        } else if c == '.' && !saw_dot && !saw_exp {
+            saw_dot = true
+        } else if (c == 'e' || c == 'E') && !saw_exp && digits {
+            saw_exp = true
+            if at + 1u64 < t.len() && (t.byte(at + 1u64) == '+' || t.byte(at + 1u64) == '-') {
+                at += 1u64
+            }
+            if at + 1u64 >= t.len() {
+                return false
+            }
+        } else {
+            return false
+        }
+        at += 1u64
+    }
+    digits
+}

@@ -149,13 +149,32 @@ Fetch the configured community registry (default: `https://raw.githubusercontent
 sweat update
 ```
 
-### `sweat search <term>`
-Search skills, instructions, plugins, and MCP servers instantaneously against your local SQLite index (works completely offline).
+### `sweat search [term] [--category <name>] [--kind <type>]`
+Search skills, instructions, plugins, and MCP servers instantaneously against your local SQLite index (works completely offline). Every registry item carries a **category** and **keywords**, so searches match terms like `ownership`, `playwright`, `wcag`, `postgres` even when they are not in the name.
 
 ```bash
-sweat search blood
-sweat search mcp
+sweat search blood                        # anything Blood (dedicated category)
+sweat search mcp                          # MCP servers
+sweat search --category blood             # only the Blood category
+sweat search --category blood --kind skill  # Blood skills only
+sweat search playwright --kind mcp        # MCP servers matching a keyword
+sweat search --category database --kind mcp
 ```
+
+### `sweat categories`
+List every registry category with its entry count.
+
+```bash
+sweat categories
+sweat categories --json
+```
+
+### Registry categories & keywords
+`registry.json` is schema v1 with a top-level `categories` catalogue (`id`, `name`, `description`, `keywords`) and `items`. Each item has `id`, `kind` (`skill` | `instruction` | `plugin` | `mcp`), `name`, `description`, `category`, `keywords`, `tags`, `source`, `repo`, `ref`, `path`, `entrypoint` and `homepage`.
+
+Categories included: `blood` (dedicated — official Blood skill, language/guide docs, compiler, style, editors, examples, `pkg/` libraries and the community Blood ecosystem), `code-quality`, `testing`, `security`, `frontend`, `backend`, `database`, `devops`, `data-ai`, `science`, `game-dev` (Godot, Unity, Unreal, Roblox, Godot/Unity/Unreal/web engines, genres), `git`, `design`, `docs`, `languages`, `mobile`, `accessibility`, `observability`, `productivity`, `memory`, `reasoning`, `web`, `filesystem`, `utilities`. Use `--kind skill|instruction|plugin|mcp` to filter by item type (e.g. `sweat search --kind mcp` lists every MCP server).
+
+The registry currently ships **~480 entries** across **24 categories** and **3 kinds** (skills, instructions, MCP servers) — including the official Anthropic skills, `addyosmani/agent-skills`, `obra/superpowers`, `sickn33/agentic-awesome-skills`, `github/awesome-copilot` instructions, 75+ game-dev skills (Godot/Unity/Unreal/Roblox/three.js/Phaser), K-Dense scientific skills (bioinformatics, chemistry, statistics, quantum), and official MCP servers (Notion, Stripe, Supabase, Atlassian, GitLab, Cloudflare, Neon, Resend, Clerk, Auth0, Airtable, Apify, Exa, Tavily, Brave, Firecrawl, PagerDuty, Grafana, MongoDB, Kubernetes, Terraform, Mem0, Todoist, Miro, Storybook, …). Every `github:`/`npm:`/`pypi:`/`remote:` source was verified against its upstream.
 
 ### `sweat add <source>`
 Install a package by **registry ID** or **direct GitHub source** (`github:owner/repo`, `github:owner/repo@ref`, `github:owner/repo/path`, `github:owner/repo@ref/path`), download it into `~/.sweat/packages/`, index it in SQLite, and record it in `sweat.yaml`.
@@ -355,7 +374,8 @@ All `/api/*` endpoints return JSON envelopes (`{ "ok": true, "data": ... }` or `
 | `GET /api/items` | All items from `sweat.yaml` combined with local install state and MCP server details |
 | `GET /api/item/content?kind=<kind>&id=<id>` | Entrypoint Markdown (`SKILL.md`, instructions) or pretty-printed MCP JSON for the inspector drawer |
 | `POST /api/toggle` | Toggle an item (`{ "kind", "id", "enabled" }`) and persist immediately to `sweat.yaml` |
-| `GET /api/search?q=<term>` | Search cached SQLite `registry_entries` (empty `q` lists all cached entries) |
+| `GET /api/search?q=<term>&category=<name>&kind=<type>` | Search cached SQLite `registry_entries` by keyword/tag/category (empty `q` lists all cached entries; optional exact `category` and `kind` filters) |
+| `GET /api/categories` | List registry categories with entry counts |
 | `POST /api/add` | Install a registry ID or direct GitHub source (`{ "source" }`) via `sweat-fetcher` |
 | `POST /api/sync` | Run the target adapter (`{ "target": "..." }`) across any of the 12 supported agents and return written files |
 | `POST /api/sync/global` | Sync `~/.sweat/global.yaml` to all detected agents (`{}` or `{ "target": "<id>" }`) and return per-target sync counts and written files |
@@ -383,7 +403,7 @@ All `/api/*` endpoints return JSON envelopes (`{ "ok": true, "data": ... }` or `
 See the complete, ready-to-use examples in [`examples/`](examples/):
 
 - [`examples/sweat.yaml`](examples/sweat.yaml) — Full project manifest with `version: 1`, `registry`, `instructions`, `skills` (including the official Blood skill `github:anomalyco/blood@dev/skills/blood`), `plugins`, `mcp_servers`, and `enabled: true/false` toggles.
-- [`examples/registry.json`](examples/registry.json) — Sample `schema_version: 1` community registry compatible with `sweat update` and `sweat search`.
+- [`examples/registry.json`](examples/registry.json) — Sample `schema_version: 1` community registry with `categories` and `keywords`, compatible with `sweat update`, `sweat search`, and `sweat categories`. The full community registry lives in [`registry.json`](registry.json).
 
 ### Unified `sweat.yaml` (Hub + Sweat Harness v0.4)
 
