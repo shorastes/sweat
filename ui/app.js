@@ -1763,15 +1763,22 @@
       });
 
       const fileCount = typeof data.file_count === "number" ? data.file_count : 1;
-      const summary = `${data.id || source} (${data.kind || "package"}, ${fileCount} file${
-        fileCount === 1 ? "" : "s"
-      })`;
+      const isMcpConfig =
+        data.strategy === "mcp-config" ||
+        (normalizeKind(data.kind) === "mcp" && fileCount === 0);
+      const summary = isMcpConfig
+        ? `${data.id || source} (MCP server configured in manifest)`
+        : `${data.id || source} (${data.kind || "package"}, ${fileCount} file${
+            fileCount === 1 ? "" : "s"
+          })`;
 
       showToast({
         title: `Installed ${data.id || source}`,
-        detail: `${fileCount} file${fileCount === 1 ? "" : "s"} saved${
-          data.git_ref ? ` @ ${data.git_ref}` : ""
-        }`,
+        detail: isMcpConfig
+          ? "MCP server added to manifest (no local files needed)"
+          : `${fileCount} file${fileCount === 1 ? "" : "s"} saved${
+              data.git_ref ? ` @ ${data.git_ref}` : ""
+            }`,
         type: "success",
       });
 
@@ -1779,7 +1786,7 @@
         dom.githubInstallInput.value = "";
         dom.githubInstallFeedback.className = "install-feedback mono is-success";
         dom.githubInstallFeedback.textContent = `✓ Installed ${summary}${
-          data.dest_dir ? ` -> ${data.dest_dir}` : ""
+          !isMcpConfig && data.dest_dir ? ` -> ${data.dest_dir}` : ""
         }`;
         dom.githubInstallFeedback.hidden = false;
       }
