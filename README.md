@@ -8,9 +8,31 @@
   <strong>Written in Blood and Sweat</strong>
 </p>
 
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-DC2626?style=flat-square" alt="MIT License" /></a>
+  <a href="https://github.com/shorastes/sweat/releases"><img src="https://img.shields.io/github/v/release/shorastes/sweat?style=flat-square&color=18181B" alt="Latest Release" /></a>
+  <a href="https://github.com/shorastes/sweat-registry"><img src="https://img.shields.io/badge/registry-481%2B%20items-18181B?style=flat-square" alt="Sweat Registry" /></a>
+  <a href="https://github.com/shorastes/sweat-harness"><img src="https://img.shields.io/badge/companion-Sweat%20Harness-E11D48?style=flat-square" alt="Sweat Harness" /></a>
+  <a href="https://github.com/shorastes/sweat/attestations"><img src="https://img.shields.io/badge/provenance-Sigstore-18181B?style=flat-square" alt="Sigstore Provenance" /></a>
+</p>
+
 **Sweat Hub** is an open-source, local-first, zero-server **Agent Hub** for managing and syncing coding-agent instructions, skills, plugins, and MCP servers across **12 AI coding agents** — **OpenCode**, **OpenAI Codex**, **Claude Code**, **Antigravity**, **Hermes Agent**, **Cursor**, **Grok CLI**, **ZCode**, **Windsurf**, **GitHub Copilot**, **Gemini CLI**, and **Cline** — from a single declarative `sweat.yaml` manifest.
 
 No hosted backend. No vendor lock-in. No duplicated configs scattered across `.opencode/`, `.agents/`, `.codex/`, `.claude/`, `.hermes/`, `.cursor/`, `.grok/`, `.zcode/`, `.windsurf/`, `.github/`, `.gemini/`, `.cline/`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, and per-tool MCP files.
+
+---
+
+## The Sweat Ecosystem
+
+Sweat is built as a modular, zero-server open-source ecosystem of three repositories that share a unified `sweat.yaml` and `~/.sweat/` local store:
+
+| Repository | Role | Stack & Highlights |
+| :--- | :--- | :--- |
+| **[Sweat Hub (`shorastes/sweat`)](https://github.com/shorastes/sweat)** *(this repo)* | **Agent Hub, Sync Engine & MCP Gateway** | Hybrid **Blood + Rust + Tauri v2** desktop app & CLI. Auto-detects, imports, and syncs `SKILL.md` skills, instructions, and MCP configs across 12 agents (including first-class OpenAI Codex `AGENTS.md` + `.agents/skills/` + `.codex/config.toml`). |
+| **[Sweat Harness (`shorastes/sweat-harness`)](https://github.com/shorastes/sweat-harness)** | **Standalone Meta-Harness & Multi-Agent Orchestrator** | Independent **pure-Rust + Tauri v2** 3-pane desktop workspace & CLI. Orchestrates hybrid workers (existing CLI subscriptions like OpenAI Codex CLI, Claude Code, OpenCode, and Hermes alongside OpenAI/Anthropic routers and local Ollama), parallel `git worktree` Swarms, auto-failover with `git diff` handoff, shadow-git rollback, local `/v1` proxy, and `sweat-mcp-image`. |
+| **[Sweat Registry (`shorastes/sweat-registry`)](https://github.com/shorastes/sweat-registry)** | **Community Open Catalog (`registry.json`)** | Zero-server, PR-curated directory of **481+ categorized** `SKILL.md` skills, instruction profiles, and MCP servers (`npm:`, `pypi:`, `docker:`, `remote:`), fetched via ETag-cached `raw.githubusercontent.com` without hitting GitHub API rate limits. |
+
+All binary releases and native desktop installers (`.exe`/`.msi`, `.dmg`, `.AppImage`/`.deb`) are built transparently in GitHub Actions and signed with **GitHub Artifact Attestations (Sigstore)**.
 
 ---
 
