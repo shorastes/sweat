@@ -4863,6 +4863,19 @@
     if (!dom.views[viewName]) return;
     state.view = viewName;
 
+    const topbarLabel = $("topbar-active-label");
+    if (topbarLabel) {
+      const titles = {
+        installed: "Installed",
+        explore: "Explore Registry",
+        mcps: "MCP Servers",
+        agents: "Detected Agents",
+        sync: "Sync Targets",
+        harness: "Meta-Harness",
+      };
+      topbarLabel.textContent = titles[viewName] || "Workspace";
+    }
+
     Object.entries(dom.views).forEach(([key, section]) => {
       const active = key === viewName;
       section.hidden = !active;

@@ -3715,3 +3715,353 @@ kbd {
     scroll-behavior: auto !important;
   }
 }
+
+/* ==========================================================================
+   Modern Obsidian Workspace Polish (OpenCode / Antigravity / Codex Aesthetic)
+   Restrained Blood Crimson · Specular Hairlines · Calm Visual Hierarchy
+   ========================================================================== */
+
+:root {
+  --bg-canvas: #09090B;
+  --bg-sidebar: #0C0C0E;
+  --bg-surface: #121215;
+  --bg-elevated: #18181D;
+  --bg-inset: #0B0B0D;
+  --border-hairline: #1F1F25;
+  --border-subtle: #18181D;
+  --border-accent: rgba(220, 38, 38, 0.42);
+  --border-accent-strong: rgba(225, 29, 72, 0.65);
+  --radius-sm: 8px;
+  --radius-md: 11px;
+  --radius-lg: 14px;
+  --sidebar-width: 244px;
+}
+
+/* Subtle Obsidian & Crimson Eclipse Ambient Backdrop */
+body {
+  background-color: var(--bg-canvas);
+  background-image:
+    radial-gradient(640px 300px at 78% -6%, rgba(220, 38, 38, 0.075), transparent 68%),
+    radial-gradient(420px 260px at 28% 108%, rgba(225, 29, 72, 0.04), transparent 70%);
+  background-attachment: fixed;
+}
+
+/* Sleek Left Navigation Rail */
+.sidebar {
+  background: rgba(12, 12, 14, 0.94);
+  backdrop-filter: blur(14px);
+  border-right: 1px solid var(--border-hairline);
+  padding: 14px 10px 14px;
+}
+
+.brand-mark-wrap {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  background: linear-gradient(180deg, #17171B 0%, #101013 100%);
+  border: 1px solid #26262E;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 4px 12px rgba(0, 0, 0, 0.35);
+}
+
+.brand-title {
+  font-size: 13px;
+  letter-spacing: 0.06em;
+}
+
+.brand-subtitle {
+  font-size: 8.5px;
+  letter-spacing: 0.2em;
+  color: #71717A;
+}
+
+.nav-list {
+  gap: 2px;
+}
+
+.nav-item {
+  padding: 8px 10px 8px 11px;
+  border-radius: 9px;
+  font-size: 13px;
+  color: #9A9AA6;
+}
+
+.nav-item:hover {
+  background: rgba(255, 255, 255, 0.035);
+  color: var(--text-primary);
+}
+
+.nav-item.is-active {
+  background: linear-gradient(180deg, rgba(28, 28, 34, 0.9) 0%, rgba(20, 20, 24, 0.92) 100%);
+  border-color: #27272F;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.045), 0 2px 8px rgba(0, 0, 0, 0.28);
+  color: #FAFAFA;
+}
+
+.nav-indicator {
+  width: 2.5px;
+  top: 8px;
+  bottom: 8px;
+  border-radius: 99px;
+  box-shadow: 0 0 8px rgba(220, 38, 38, 0.55);
+}
+
+.nav-badge {
+  background: rgba(10, 10, 12, 0.85);
+  border: 1px solid #222229;
+  font-size: 10.5px;
+  padding: 2.5px 6.5px;
+  color: #8E8E99;
+}
+
+.nav-item.is-active .nav-badge {
+  border-color: rgba(220, 38, 38, 0.32);
+  color: #F4F4F5;
+}
+
+.manifest-pill {
+  background: rgba(18, 18, 22, 0.88);
+  border: 1px solid var(--border-hairline);
+  border-radius: 10px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03);
+}
+
+/* Sticky Desktop Chrome Topbar */
+.main-workspace {
+  max-width: 1220px;
+  padding: 0 36px 56px;
+}
+
+.desktop-topbar {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  height: 46px;
+  margin: 0 -36px 24px;
+  padding: 0 36px;
+  background: rgba(9, 9, 11, 0.78);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.desktop-topbar-left,
+.desktop-topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.topbar-crumb-root {
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.topbar-crumb-sep {
+  color: #3F3F46;
+}
+
+.topbar-crumb-active {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.topbar-kbd-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  padding: 3px 8px;
+  border-radius: 7px;
+  background: rgba(20, 20, 24, 0.85);
+  border: 1px solid var(--border-hairline);
+}
+
+.topbar-brand-pill {
+  font-size: 9.5px;
+  letter-spacing: 0.14em;
+  color: #FCA5A5;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(220, 38, 38, 0.1);
+  border: 1px solid rgba(220, 38, 38, 0.28);
+}
+
+/* Refined Typography & Headers */
+.view-title {
+  font-size: 23px;
+  font-weight: 600;
+  letter-spacing: -0.028em;
+}
+
+.view-subtitle {
+  color: #8E8E99;
+  font-size: 13px;
+}
+
+/* Segmented Telemetry Metric Strip (Linear / OpenCode Style) */
+.metric-strip {
+  gap: 0;
+  border-radius: 12px;
+  background: linear-gradient(180deg, rgba(20, 20, 24, 0.92) 0%, rgba(15, 15, 18, 0.95) 100%);
+  border: 1px solid var(--border-hairline);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.035), 0 6px 22px rgba(0, 0, 0, 0.28);
+  overflow: hidden;
+}
+
+.metric-card {
+  border: none;
+  border-right: 1px solid var(--border-subtle);
+  border-radius: 0;
+  background: transparent;
+  padding: 13px 16px;
+  gap: 5px;
+}
+
+.metric-card:last-child {
+  border-right: none;
+}
+
+.metric-card:hover {
+  background: rgba(255, 255, 255, 0.03);
+  border-color: var(--border-subtle);
+}
+
+.metric-value {
+  font-size: 21px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+}
+
+/* Modern Floating Command Inputs & Filter Pills */
+.filter-pill {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  background: rgba(18, 18, 22, 0.85);
+  border: 1px solid var(--border-hairline);
+  font-size: 12px;
+}
+
+.filter-pill.is-active {
+  background: rgba(220, 38, 38, 0.13);
+  border-color: rgba(220, 38, 38, 0.48);
+  color: #FFFFFF;
+}
+
+.filter-pill.is-active .pill-count {
+  color: #FCA5A5;
+}
+
+.search-input,
+.install-input {
+  border-radius: 10px;
+  background: #101014;
+  border: 1px solid #23232B;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.35);
+}
+
+.search-input:focus,
+.install-input:focus {
+  border-color: rgba(220, 38, 38, 0.62);
+  box-shadow: 0 0 0 1px rgba(220, 38, 38, 0.25), 0 0 0 4px rgba(220, 38, 38, 0.1);
+}
+
+/* Elevated Specular Obsidian Cards */
+.item-card,
+.mcp-card,
+.agent-card,
+.sync-card,
+.install-panel,
+.harness-panel,
+.pagination-bar {
+  border-radius: 12px;
+  background: linear-gradient(180deg, rgba(21, 21, 25, 0.94) 0%, rgba(16, 16, 19, 0.96) 100%);
+  border: 1px solid var(--border-hairline);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.032), 0 4px 18px rgba(0, 0, 0, 0.24);
+  transition: transform 150ms var(--ease-out), border-color 150ms var(--ease-out), box-shadow 150ms var(--ease-out), background-color 150ms var(--ease-out);
+}
+
+.item-card:hover,
+.mcp-card:hover,
+.agent-card:hover,
+.sync-card:hover {
+  transform: translateY(-1px);
+  border-color: rgba(220, 38, 38, 0.42);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.045), 0 10px 28px rgba(0, 0, 0, 0.4);
+}
+
+.item-source-row,
+.mcp-preview,
+.agent-paths-box {
+  background: #0B0B0E;
+  border-color: #1B1B21;
+  border-radius: 8px;
+}
+
+/* Buttons with Tactile Specular Polish */
+.btn {
+  border-radius: 8px;
+}
+
+.btn-primary {
+  background: linear-gradient(180deg, #E11D48 0%, #DC2626 100%);
+  border-color: rgba(255, 255, 255, 0.12);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 2px 10px rgba(220, 38, 38, 0.25);
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: linear-gradient(180deg, #F43F5E 0%, #E11D48 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 4px 16px rgba(225, 29, 72, 0.35);
+}
+
+.btn-secondary {
+  background: #151519;
+  border-color: #25252D;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.035);
+}
+
+.btn-secondary:hover:not(:disabled) {
+  background: #1B1B21;
+  border-color: rgba(220, 38, 38, 0.45);
+}
+
+/* Glassmorphic Inspector Drawer & Toasts */
+.drawer-backdrop {
+  background: rgba(5, 5, 7, 0.72);
+  backdrop-filter: blur(6px);
+}
+
+.drawer-panel {
+  background: rgba(14, 14, 17, 0.96);
+  backdrop-filter: blur(18px);
+  border-left: 1px solid #25252D;
+  box-shadow: -20px 0 60px rgba(0, 0, 0, 0.65);
+}
+
+.toast {
+  border-radius: 10px;
+  background: rgba(22, 22, 27, 0.95);
+  backdrop-filter: blur(12px);
+  border: 1px solid #282831;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+}
+
+@media (max-width: 860px) {
+  .desktop-topbar {
+    display: none;
+  }
+
+  .main-workspace {
+    padding: 20px 16px 48px;
+  }
+
+  .metric-strip {
+    border-radius: 10px;
+  }
+}
