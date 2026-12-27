@@ -1272,7 +1272,7 @@ test "ui first-launch auto-initializes missing global manifest and syncs to glob
             let st = std.json.decode<StatusResp>(response_body_text(r_status)?)?
             assert st.ok
             assert st.data.manifest_exists
-            assert st.data.version == "0.1.4"
+            assert st.data.version == "0.2.0"
             assert st.data.project_dir == user_home
             assert std.sys.Fs.exists(global_manifest)?
             assert std.sys.Fs.exists(std.path.join(sweat_home, "index.db"))?
@@ -1529,7 +1529,7 @@ if req["op"] == "release_check":
     print(json.dumps({
         "protocol": 1, "ok": True, "op": "release_check",
         "data": {
-            "current_version": "0.1.4",
+            "current_version": "0.2.0",
             "latest_version": "v0.1.5",
             "available": True,
             "release_url": "https://github.com/shorastes/sweat/releases/tag/v0.1.5",
@@ -1542,7 +1542,7 @@ if req["op"] == "release_check":
     }))
 elif req["op"] == "self_update":
     assert req["install_dir"], "install_dir is required"
-    assert req.get("current_version") == "0.1.4", "current_version must be forwarded"
+    assert req.get("current_version") == "0.2.0", "current_version must be forwarded"
     print(json.dumps({
         "protocol": 1, "ok": True, "op": "self_update",
         "data": {
@@ -1581,7 +1581,7 @@ else:
             assert r_check.status == 200u16
             let check = std.json.decode<AppUpdateCheckResp>(response_body_text(r_check)?)?
             assert check.ok
-            assert check.data.current_version == "0.1.4"
+            assert check.data.current_version == "0.2.0"
             assert check.data.latest_version == "v0.1.5"
             assert check.data.available
             assert check.data.asset_name == "sweat-v0.1.5-windows-x86_64.zip"

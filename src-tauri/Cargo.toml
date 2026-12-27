@@ -1,6 +1,6 @@
 [package]
 name = "sweat-hub"
-version = "0.1.4"
+version = "0.2.0"
 description = "Sweat Hub Desktop App — Written in Blood and Sweat"
 authors = ["Sweat Hub Contributors"]
 license = "MIT"
