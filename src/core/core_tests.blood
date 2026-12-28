@@ -758,8 +758,8 @@ test "sweat global auto-detect import and sync workflow" {
         assert std.sys.Fs.exists(std.path.join(home, "packages/my-skill/SKILL.md"))?
         assert std.sys.Fs.exists(std.path.join(home, "packages/my-skill/notes.txt"))?
 
-        // Replicated globally to detected project agents (opencode + antigravity via .gemini/antigravity)
-        assert std.sys.Fs.exists(std.path.join(machine_home, ".opencode/skills/my-skill/SKILL.md"))?
+        // Replicated globally to detected agents (OpenCode uses ~/.config/opencode/skills per official docs)
+        assert std.sys.Fs.exists(std.path.join(machine_home, ".config/opencode/skills/my-skill/SKILL.md"))?
         assert std.sys.Fs.exists(std.path.join(machine_home, ".agents/skills/my-skill/SKILL.md"))?
         assert std.sys.Fs.exists(std.path.join(machine_home, ".gemini/antigravity/mcp_config.json"))?
 

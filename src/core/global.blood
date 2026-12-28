@@ -1398,11 +1398,12 @@ pub fn sync_global_from(
 
     let summaries: Vec<sweat.types.SyncSummary> = []
     for target in targets {
-        let summary = sweat.adapters.sync_target(
+        let summary = sweat.adapters.sync_target_scoped(
             target,
             manifest,
             packages_dir,
             global_root,
+            true,
         ) catch {
             std.sys.IoError { .. } => {
                 fail .Io { message: "$target global sync failed due to I/O error" }

@@ -1457,3 +1457,110 @@ test "sync removes skills that were disabled from the agent directories" {
         assert std.sys.Fs.exists("$proj/.claude/skills/my-own/SKILL.md")?
     }
 }
+
+
+test "per-target skill filtering, global paths, and non-destructive harness merge" {
+    provide { std.sys.MemFs } {
+        let root = "/home/tester/.sweat"
+        let pkgs = "$root/packages"
+        let home = "/home/tester"
+        seed_packages(pkgs)?
+        std.sys.Fs.make_dir_all(root)?
+        // Seed an existing Sweat Harness global.yaml with permissions, configured routing, and CLI worker preset.
+        let harness_yaml = """
+version: "0.1"
+workers:
+  codex-sub:
+    type: cli-bridge
+    preset: codex
+    sandbox: workspace-write
+    enabled: true
+routing:
+  configured: true
+  default_profile: blood-rust
+  default_mode: ask
+  default_chain:
+    - codex-sub
+permissions:
+  default: ask
+  rules:
+    - action: shell
+      resource: "git status*"
+      effect: allow
+"""
+        std.sys.write_text("$root/global.yaml", harness_yaml)?
+
+        // Verify Sweat Hub parses Sweat Harness's version: "0.1" without error.
+        let parsed = sweat.core.read_manifest_file("$root/global.yaml")?
+        assert parsed.version == 1u64
+
+        // Skill targeted ONLY to claude + harness (must NOT appear in codex!).
+        let m = sweat.types.Manifest {
+            version: 1,
+            registry_url: sweat.core.DEFAULT_REGISTRY_URL,
+            instructions: [
+                sweat.types.PackageItem {
+                    id: "core-engineering",
+                    kind: "instruction",
+                    source: "github:acme/rules@main/AGENTS.md",
+                    git_ref: "main",
+                    path: "AGENTS.md",
+                    entrypoint: "AGENTS.md",
+                    enabled: true,
+                    description: "Global rules",
+                    targets: [],
+                },
+            ],
+            skills: [
+                sweat.types.PackageItem {
+                    id: "blood",
+                    kind: "skill",
+                    source: "github:anomalyco/blood@dev/skills/blood",
+                    git_ref: "dev",
+                    path: "skills/blood",
+                    entrypoint: "SKILL.md",
+                    enabled: true,
+                    description: "Blood skill",
+                    targets: ["claude", "harness"],
+                },
+            ],
+            plugins: [],
+            mcp_servers: [
+                sweat.types.McpServer {
+                    id: "filesystem",
+                    command: "npx",
+                    args: ["-y", "@modelcontextprotocol/server-filesystem", "."],
+                    env: [],
+                    url: "",
+                    enabled: true,
+                    description: "FS",
+                },
+            ],
+        }
+
+        // 1. Global Claude Code uses .claude/CLAUDE.md + .claude.json and gets the targeted skill.
+        let claude_res = sync_target_scoped("claude", m, pkgs, home, true)?
+        assert claude_res.skills_synced == 1u64
+        assert std.sys.Fs.exists("$home/.claude/CLAUDE.md")?
+        assert std.sys.Fs.exists("$home/.claude.json")?
+        assert std.sys.Fs.exists("$home/.claude/skills/blood/SKILL.md")?
+        assert !std.sys.Fs.exists("$home/CLAUDE.md")?
+
+        // 2. Global Codex uses .codex/AGENTS.md and does NOT get the claude+harness-only skill.
+        let codex_res = sync_target_scoped("codex", m, pkgs, home, true)?
+        assert codex_res.skills_synced == 0u64
+        assert std.sys.Fs.exists("$home/.codex/AGENTS.md")?
+        assert !std.sys.Fs.exists("$home/.agents/skills/blood/SKILL.md")?
+
+        // 3. sync_harness merges Hub sections while preserving Harness workers/routing/permissions verbatim!
+        let harness_res = sync_target_scoped("harness", m, pkgs, home, true)?
+        assert harness_res.skills_synced == 1u64
+        assert std.sys.Fs.exists("$root/packages/blood/SKILL.md")?
+        let merged = std.sys.Fs.read_text("$root/global.yaml")?
+        assert merged.contains("permissions:")
+        assert merged.contains("configured: true")
+        assert merged.contains("preset: codex")
+        assert merged.contains("default_profile: blood-rust")
+        assert merged.contains("id: blood")
+    }
+}

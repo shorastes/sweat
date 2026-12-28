@@ -18,6 +18,8 @@ pub struct PackageItem {
     pub entrypoint: str
     pub enabled: bool
     pub description: str
+    @std.Json(omit_empty)
+    pub targets: Vec<str> = []
 }
 
 /// An MCP server configuration declared in sweat.yaml.

@@ -1900,8 +1900,9 @@ pub fn run_sync(
     let packages_dir = std.path.join(home, "packages")
     let manifest = read_manifest_file(opts.manifest_path)?
     let sync_dir = sync_dir_for_manifest(opts.manifest_path, home)
+    let is_global = is_global_manifest(opts.manifest_path, home)
 
-    let summary = sweat.adapters.sync_target(target, manifest, packages_dir, sync_dir) catch {
+    let summary = sweat.adapters.sync_target_scoped(target, manifest, packages_dir, sync_dir, is_global) catch {
         std.sys.IoError { .. } => {
             fail .Io { message: "$target sync failed due to I/O error" }
         }

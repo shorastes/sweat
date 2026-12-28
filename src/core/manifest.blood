@@ -33,19 +33,24 @@ pub fn parse_manifest(yaml_text: str) -> sweat.types.Manifest fails { CoreError 
         fail .ManifestError { message: "manifest root must be a YAML mapping" }
     }
 
-    // version (defaults to 1, must be 1 for v0.1 schema)
+    // version (accepts integer 1 from Sweat Hub or "0.1" written by Sweat Harness)
     let version: u64 = 1
     if doc.get(root, "version") is .Some(ver_node) {
         let ver_id = resolve_node(doc, ver_node)
         let .Some(ver_str) = doc.as_str(ver_id) else {
-            fail .ManifestError { message: "'version' must be an integer scalar" }
+            fail .ManifestError { message: "'version' must be a scalar" }
         }
-        version = std.num.parse_u64(ver_str.trim()) catch {
-            std.Malformed { .. } => {
-                fail .ManifestError { message: "invalid 'version': '$ver_str'" }
-            }
-            std.Overflow { .. } => {
-                fail .ManifestError { message: "invalid 'version': '$ver_str'" }
+        let trimmed_ver = ver_str.trim()
+        if trimmed_ver == "0.1" || trimmed_ver == "0.2" || trimmed_ver == "1.0" {
+            version = 1
+        } else {
+            version = std.num.parse_u64(trimmed_ver) catch {
+                std.Malformed { .. } => {
+                    fail .ManifestError { message: "invalid 'version': '$ver_str'" }
+                }
+                std.Overflow { .. } => {
+                    fail .ManifestError { message: "invalid 'version': '$ver_str'" }
+                }
             }
         }
     }
@@ -566,6 +571,7 @@ priv fn parse_package_list(
         let entrypoint = read_opt_str(doc, elem, "entrypoint")
         let enabled = read_opt_bool(doc, elem, "enabled", true)?
         let description = read_opt_str(doc, elem, "description")
+        let targets = parse_mcp_str_list(doc, elem, "targets", "$section '$id'")?
 
         items.push(sweat.types.PackageItem {
             id,
@@ -576,6 +582,7 @@ priv fn parse_package_list(
             entrypoint,
             enabled,
             description,
+            targets,
         })
         cur = doc.next_child(sec_id, elem_raw)
     }
@@ -871,6 +878,14 @@ priv fn emit_package_section(
             out.push_str("\n    description: ")
             out.push_str(yaml_scalar(item.description))
         }
+        if !item.targets.is_empty() {
+            out.push_str("\n    targets:\n")
+            for t in item.targets {
+                out.push_str("      - ")
+                out.push_str(yaml_scalar(t))
+                out.push_str("\n")
+            }
+        }
         out.push_str("\n    enabled: ")
         if item.enabled {
             out.push_str("true\n")
@@ -1158,7 +1173,83 @@ pub fn read_manifest_file(path: str) -> sweat.types.Manifest needs { std.sys.Fs 
     parse_manifest(text)?
 }
 
+priv fn top_level_yaml_key(line: str) -> str {
+    if line.is_empty() {
+        return ""
+    }
+    let first = line.byte(0u64)
+    if first == 32u8 || first == 9u8 || first == 35u8 || first == 45u8 {
+        return ""
+    }
+    let trimmed = line.trim()
+    let colon = (try trimmed.find(":")).ok()
+    match colon {
+        .Some(idx) => {
+            if idx == 0u64 {
+                return ""
+            }
+            trimmed[0u64..idx].trim()
+        },
+        .None => "",
+    }
+}
+
+priv fn is_hub_owned_yaml_key(key: str) -> bool {
+    key == "instructions" || key == "skills" || key == "plugins" || key == "mcp_servers"
+}
+
+priv fn has_extended_harness_fields(yaml_text: str) -> bool {
+    yaml_text.contains("\npermissions:")
+        || yaml_text.starts_with("permissions:")
+        || yaml_text.contains("\n  configured:")
+        || yaml_text.contains("\n  default_profile:")
+        || yaml_text.contains("\n  default_mode:")
+        || yaml_text.contains("\n  lead_worker:")
+        || yaml_text.contains("\n    preset:")
+        || yaml_text.contains("\n    sandbox:")
+        || yaml_text.contains("\n  review_diffs:")
+        || yaml_text.starts_with("project:")
+        || yaml_text.contains("\nproject:")
+}
+
+/// Replaces only the Hub-managed top-level sections (`instructions`, `skills`, `plugins`,
+/// `mcp_servers`) inside an existing YAML file so Sweat Harness sections (`workers`,
+/// `routers`, `routing`, `permissions`, `swarm`, `image_workers`, etc.) are preserved verbatim.
+pub fn merge_hub_sections_preserving_harness(existing_yaml: str, m: sweat.types.Manifest) -> str {
+    let kept = std.bytes.Bytes.with_capacity(existing_yaml.len() + 512u64)
+    let skipping = false
+    for raw_line in existing_yaml.split("\n") {
+        let line = if raw_line.ends_with("\r") {
+            raw_line[0u64..(raw_line.len() - 1u64)].clone()
+        } else {
+            raw_line.clone()
+        }
+        let key = top_level_yaml_key(line)
+        if !key.is_empty() {
+            skipping = is_hub_owned_yaml_key(key)
+        }
+        if !skipping {
+            kept.push_str(line)
+            kept.push_str("\n")
+        }
+    }
+    let base = (kept.to_str() catch { std.Malformed { .. } => "" }).trim_end()
+    let hub_out = std.bytes.Bytes.with_capacity(512u64)
+    if !base.is_empty() {
+        hub_out.push_str(base)
+        hub_out.push_str("\n")
+    } else {
+        hub_out.push_str("version: 1\n")
+    }
+    emit_package_section(mut hub_out, "instructions", m.instructions)
+    emit_package_section(mut hub_out, "skills", m.skills)
+    emit_package_section(mut hub_out, "plugins", m.plugins)
+    emit_mcp_section(mut hub_out, m.mcp_servers)
+    hub_out.to_str() catch { std.Malformed { .. } => emit_manifest(m) }
+}
+
 /// Writes a `sweat.types.Manifest` deterministically to disk, creating parent directories if needed.
+/// Preserves extended Sweat Harness sections when updating a shared `global.yaml` or `sweat.yaml`.
 pub fn write_manifest_file(path: str, m: sweat.types.Manifest) needs { std.sys.Fs } fails { CoreError } {
     let norm_path = normalize_slashes(path)
     let parent = project_dir_for_manifest(norm_path)
@@ -1169,7 +1260,24 @@ pub fn write_manifest_file(path: str, m: sweat.types.Manifest) needs { std.sys.F
             }
         }
     }
-    let content = emit_manifest(m)
+    let content = if fs_exists(norm_path) {
+        let existing_opt: Option<str> = try { .Some(std.sys.Fs.read_text(norm_path)?) } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        match existing_opt {
+            .Some(existing) => {
+                if has_extended_harness_fields(existing) {
+                    merge_hub_sections_preserving_harness(existing, m)
+                } else {
+                    emit_manifest(m)
+                }
+            },
+            .None => emit_manifest(m),
+        }
+    } else {
+        emit_manifest(m)
+    }
     std.sys.write_text(norm_path, content) catch {
         std.sys.IoError { .. } => {
             fail .Io { message: "failed to write manifest '$norm_path'" }

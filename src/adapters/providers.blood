@@ -221,7 +221,9 @@ pub fn target_detect_markers(target: str) -> Vec<str> {
     } else if target == "codex" {
         [".codex"]
     } else if target == "claude" {
-        [".claude", ".mcp.json", "CLAUDE.md"]
+        [".claude", ".mcp.json", ".claude.json", "CLAUDE.md"]
+    } else if target == "claude" {
+        [".mcp.json", ".claude.json"]
     } else if target == "antigravity" {
         [".gemini/antigravity", ".gemini/config/mcp_config.json", ".agents/rules"]
     } else if target == "hermes" {
@@ -253,6 +255,8 @@ pub fn target_skills_dirs(target: str) -> Vec<str> {
         [".opencode/skills", ".config/opencode/skills"]
     } else if target == "codex" {
         [".agents/skills", ".codex/skills"]
+    } else if target == "claude" {
+        [".mcp.json", ".claude.json"]
     } else if target == "antigravity" {
         [".agents/skills", ".gemini/antigravity/skills", ".gemini/config/skills"]
     } else if target == "harness" {
@@ -272,6 +276,8 @@ pub fn target_mcp_paths(target: str) -> Vec<str> {
             ".config/opencode/opencode.json",
             ".config/opencode/opencode.jsonc",
         ]
+    } else if target == "claude" {
+        [".mcp.json", ".claude.json"]
     } else if target == "antigravity" {
         [".gemini/antigravity/mcp_config.json", ".gemini/config/mcp_config.json"]
     } else if target == "harness" {
@@ -290,6 +296,8 @@ pub fn target_instruction_files(target: str) -> Vec<str> {
         ["AGENTS.md", ".codex/AGENTS.md"]
     } else if target == "claude" {
         ["CLAUDE.md", ".claude/CLAUDE.md"]
+    } else if target == "claude" {
+        [".mcp.json", ".claude.json"]
     } else if target == "antigravity" {
         [".agents/rules/sweat.md", "AGENTS.md"]
     } else if target == "gemini" {
@@ -338,36 +346,49 @@ pub fn is_supported_target(target: str) -> bool {
         || target == "harness"
 }
 
-/// Dispatches sync to any of the 13 supported agent adapters by canonical lowercase target ID.
+/// Dispatches sync to any of the 13 supported agent adapters (project-scoped by default).
 pub fn sync_target(
     target: str,
     manifest: sweat.types.Manifest,
     packages_dir: str,
     project_dir: str,
 ) -> sweat.types.SyncSummary needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, TomlSyncError } {
+    sync_target_scoped(target, manifest, packages_dir, project_dir, false)?
+}
+
+/// Dispatches sync to any of the 13 supported agent adapters, using official global paths
+/// (e.g. `~/.claude/CLAUDE.md`, `~/.claude.json`, `~/.codex/AGENTS.md`, `~/.config/opencode/`)
+/// when `is_global` is true.
+pub fn sync_target_scoped(
+    target: str,
+    manifest: sweat.types.Manifest,
+    packages_dir: str,
+    project_dir: str,
+    is_global: bool,
+) -> sweat.types.SyncSummary needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, TomlSyncError } {
     if target == "opencode" {
-        return sync_opencode(manifest, packages_dir, project_dir)?
+        return sync_opencode(manifest, packages_dir, project_dir, is_global)?
     }
     if target == "codex" {
-        return sync_codex(manifest, packages_dir, project_dir)?
+        return sync_codex(manifest, packages_dir, project_dir, is_global)?
     }
     if target == "claude" {
-        return sync_claude(manifest, packages_dir, project_dir)?
+        return sync_claude(manifest, packages_dir, project_dir, is_global)?
     }
     if target == "antigravity" {
-        return sync_antigravity(manifest, packages_dir, project_dir)?
+        return sync_antigravity(manifest, packages_dir, project_dir, is_global)?
     }
     if target == "hermes" {
-        return sync_hermes(manifest, packages_dir, project_dir)?
+        return sync_hermes(manifest, packages_dir, project_dir, is_global)?
     }
     if target == "cursor" {
         return sync_cursor(manifest, packages_dir, project_dir)?
     }
     if target == "grok" {
-        return sync_grok(manifest, packages_dir, project_dir)?
+        return sync_grok(manifest, packages_dir, project_dir, is_global)?
     }
     if target == "zcode" {
-        return sync_zcode(manifest, packages_dir, project_dir)?
+        return sync_zcode(manifest, packages_dir, project_dir, is_global)?
     }
     if target == "windsurf" {
         return sync_windsurf(manifest, packages_dir, project_dir)?
@@ -376,7 +397,7 @@ pub fn sync_target(
         return sync_copilot(manifest, packages_dir, project_dir)?
     }
     if target == "gemini" {
-        return sync_gemini(manifest, packages_dir, project_dir)?
+        return sync_gemini(manifest, packages_dir, project_dir, is_global)?
     }
     if target == "cline" {
         return sync_cline(manifest, packages_dir, project_dir)?
@@ -426,6 +447,7 @@ priv fn sync_json_provider(
         project_dir,
         spec.skills_dir,
         mut files_written,
+        spec.target,
     )?
 
     let plugins_synced = sync_plugins_into(
@@ -434,6 +456,7 @@ priv fn sync_json_provider(
         project_dir,
         spec.plugins_dir,
         mut files_written,
+        spec.target,
     )?
 
     let warnings: Vec<str> = []
@@ -469,7 +492,9 @@ pub fn sync_antigravity(
     manifest: sweat.types.Manifest,
     packages_dir: str,
     project_dir: str,
+    is_global: bool = false,
 ) -> sweat.types.SyncSummary needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let extra_instr = if is_global { "" } else { "AGENTS.md" }
     sync_json_provider(
         manifest,
         packages_dir,
@@ -477,7 +502,7 @@ pub fn sync_antigravity(
         JsonProviderSpec {
             target: "antigravity",
             instructions_file: ".agents/rules/sweat.md",
-            extra_instructions_file: "AGENTS.md",
+            extra_instructions_file: extra_instr,
             skills_dir: ".agents/skills",
             plugins_dir: ".agents/plugins",
             mcp_path: ".gemini/antigravity/mcp_config.json",
@@ -486,8 +511,8 @@ pub fn sync_antigravity(
     )?
 }
 
-/// Exports enabled Sweat manifest items into Hermes Agent's native project files:
-/// - `AGENTS.md` (instructions inside managed markers)
+/// Exports enabled Sweat manifest items into Hermes Agent's native project/global files:
+/// - `AGENTS.md` (or `.hermes/AGENTS.md` globally)
 /// - `.hermes/skills/<id>/SKILL.md` (and companion files)
 /// - `.hermes/plugins/<id>/...` (installed enabled plugins)
 /// - `.hermes/config.yaml` (`mcp_servers:` YAML inside managed `# sweat:start` / `# sweat:end` markers)
@@ -495,14 +520,16 @@ pub fn sync_hermes(
     manifest: sweat.types.Manifest,
     packages_dir: str,
     project_dir: str,
+    is_global: bool = false,
 ) -> sweat.types.SyncSummary needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let files_written: Vec<str> = []
+    let instr_rel = if is_global { ".hermes/AGENTS.md" } else { "AGENTS.md" }
 
     let instructions_synced = sync_instructions_file(
         manifest,
         packages_dir,
         project_dir,
-        InstructionTarget { target: "hermes", filename: "AGENTS.md" },
+        InstructionTarget { target: "hermes", filename: instr_rel },
         mut files_written,
     )?
 
@@ -512,6 +539,7 @@ pub fn sync_hermes(
         project_dir,
         ".hermes/skills",
         mut files_written,
+        "hermes",
     )?
 
     let plugins_synced = sync_plugins_into(
@@ -520,6 +548,7 @@ pub fn sync_hermes(
         project_dir,
         ".hermes/plugins",
         mut files_written,
+        "hermes",
     )?
 
     let warnings: Vec<str> = []
@@ -684,14 +713,16 @@ pub fn sync_grok(
     manifest: sweat.types.Manifest,
     packages_dir: str,
     project_dir: str,
+    is_global: bool = false,
 ) -> sweat.types.SyncSummary needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, TomlSyncError } {
     let files_written: Vec<str> = []
+    let instr_rel = if is_global { ".grok/AGENTS.md" } else { "AGENTS.md" }
 
     let instructions_synced = sync_instructions_file(
         manifest,
         packages_dir,
         project_dir,
-        InstructionTarget { target: "grok", filename: "AGENTS.md" },
+        InstructionTarget { target: "grok", filename: instr_rel },
         mut files_written,
     )?
 
@@ -701,6 +732,7 @@ pub fn sync_grok(
         project_dir,
         ".grok/skills",
         mut files_written,
+        "grok",
     )?
 
     let plugins_synced = sync_plugins_into(
@@ -709,6 +741,7 @@ pub fn sync_grok(
         project_dir,
         ".grok/plugins",
         mut files_written,
+        "grok",
     )?
 
     let warnings: Vec<str> = []
@@ -740,14 +773,16 @@ pub fn sync_zcode(
     manifest: sweat.types.Manifest,
     packages_dir: str,
     project_dir: str,
+    is_global: bool = false,
 ) -> sweat.types.SyncSummary needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let instr_rel = if is_global { ".zcode/AGENTS.md" } else { "AGENTS.md" }
     sync_json_provider(
         manifest,
         packages_dir,
         project_dir,
         JsonProviderSpec {
             target: "zcode",
-            instructions_file: "AGENTS.md",
+            instructions_file: instr_rel,
             skills_dir: ".zcode/skills",
             plugins_dir: ".zcode/plugins",
             mcp_path: ".zcode/config.json",
@@ -815,14 +850,16 @@ pub fn sync_gemini(
     manifest: sweat.types.Manifest,
     packages_dir: str,
     project_dir: str,
+    is_global: bool = false,
 ) -> sweat.types.SyncSummary needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let instr_rel = if is_global { ".gemini/GEMINI.md" } else { "GEMINI.md" }
     sync_json_provider(
         manifest,
         packages_dir,
         project_dir,
         JsonProviderSpec {
             target: "gemini",
-            instructions_file: "GEMINI.md",
+            instructions_file: instr_rel,
             skills_dir: ".gemini/skills",
             plugins_dir: ".gemini/plugins",
             mcp_path: ".gemini/settings.json",

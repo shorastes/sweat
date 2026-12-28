@@ -31,6 +31,8 @@ priv const ROUTE_API_HARNESS_AGENTS_INSTALL: u32 = 25u32
 priv const ROUTE_API_HARNESS_AGENTS_DELETE: u32 = 26u32
 priv const ROUTE_API_APP_UPDATE_CHECK: u32 = 27u32
 priv const ROUTE_API_APP_UPDATE_APPLY: u32 = 28u32
+priv const ROUTE_API_ITEM_TARGETS: u32 = 29u32
+priv const ROUTE_API_REMOVE: u32 = 33u32
 priv const ROUTE_STATIC: u32 = 100u32
 
 /// CLI options for `sweat ui`.
@@ -70,6 +72,8 @@ pub struct StatusData {
     pub project_dir: str
     pub registry_url: str
     pub fetcher_ready: bool
+    pub is_global_manifest: bool = false
+    pub harness_detected: bool = false
     pub counts: StatusCounts
 }
 
@@ -90,6 +94,8 @@ pub struct UiItem {
     pub args: Vec<str>
     pub env: Vec<sweat.types.EnvVar>
     pub url: str
+    @std.Json(omit_empty)
+    pub targets: Vec<str> = []
 }
 
 /// Payload returned by `GET /api/items`.
@@ -179,6 +185,34 @@ pub struct AddData {
     pub file_count: u64
     pub dest_dir: str
     pub strategy: str = ""
+    @std.Json(omit_empty)
+    pub scope: str = ""
+    @std.Json(omit_empty)
+    pub targets: Vec<str> = []
+    @std.Json(omit_empty)
+    pub synced_targets: Vec<str> = []
+    @std.Json(omit_empty)
+    pub files_written: Vec<str> = []
+}
+
+/// Payload returned by `POST /api/item/targets`.
+@derive(std.Json, Eq, Show)
+pub struct ItemTargetsData {
+    pub id: str
+    pub kind: str
+    pub targets: Vec<str>
+    @std.Json(omit_empty)
+    pub synced_targets: Vec<str> = []
+    @std.Json(omit_empty)
+    pub files_written: Vec<str> = []
+}
+
+/// Payload returned by `POST /api/remove`.
+@derive(std.Json, Eq, Show)
+pub struct RemoveData {
+    pub id: str
+    pub kind: str
+    pub removed: bool
 }
 
 /// Payload returned by `POST /api/update`.
@@ -471,6 +505,23 @@ priv struct ToggleAllRequest {
 @derive(std.Json)
 priv struct AddRequest {
     pub source: str
+    pub scope: str = ""
+    pub targets: Vec<str> = []
+    pub sync_now: bool = false
+}
+
+@derive(std.Json)
+priv struct ItemTargetsRequest {
+    pub kind: str
+    pub id: str
+    pub targets: Vec<str> = []
+    pub sync_now: bool = false
+}
+
+@derive(std.Json)
+priv struct RemoveRequest {
+    pub kind: str
+    pub id: str
 }
 
 @derive(std.Json)
@@ -934,6 +985,11 @@ priv fn handle_status(cfg: UiConfig) -> http.Response needs { std.sys.Fs, std.sy
     }
 
     let total = instr_n + skill_n + plugin_n + mcp_n
+    let is_global = sweat.core.is_global_manifest(cfg.opts.manifest_path, home_dir)
+    let harness_dir = if !home_dir.is_empty() { std.path.join(home_dir, "harness") } else { "" }
+    let harness_global = if !home_dir.is_empty() { std.path.join(home_dir, "global.yaml") } else { "" }
+    let harness_detected = (!harness_dir.is_empty() && is_dir(harness_dir))
+        || (!harness_global.is_empty() && sweat.core.fs_exists(harness_global))
     ok_response(StatusData {
         version: sweat.core.SWEAT_VERSION,
         manifest_path: cfg.opts.manifest_path.clone(),
@@ -942,6 +998,8 @@ priv fn handle_status(cfg: UiConfig) -> http.Response needs { std.sys.Fs, std.sy
         project_dir,
         registry_url,
         fetcher_ready,
+        is_global_manifest: is_global,
+        harness_detected,
         counts: StatusCounts {
             instructions: instr_n,
             skills: skill_n,
@@ -977,6 +1035,7 @@ priv fn push_package_ui_items(
             args: [],
             env: [],
             url: "",
+            targets: it.targets.clone(),
         })
     }
 }
@@ -1023,6 +1082,7 @@ priv fn handle_items(cfg: UiConfig) -> http.Response needs { std.sys.Fs, std.sys
             args: srv.args.clone(),
             env: srv.env.clone(),
             url: srv.url.clone(),
+            targets: srv.targets.clone(),
         })
     }
 
@@ -1446,6 +1506,47 @@ priv fn handle_categories(cfg: UiConfig) -> http.Response needs { std.sys.Fs, st
     })
 }
 
+priv fn sanitize_targets_list(raw: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in raw {
+        let canon = sweat.adapters.canonical_target(t)
+        if !canon.is_empty() {
+            push_unique_str(mut out, canon)
+        }
+    }
+    out
+}
+
+priv fn set_targets_in_pkg_list(
+    mut list: Vec<sweat.types.PackageItem>,
+    id: str,
+    targets: Vec<str>,
+) -> bool {
+    for i in 0..list.len() {
+        if list[i].id == id {
+            list[i].targets = targets.clone()
+            return true
+        }
+    }
+    false
+}
+
+priv fn remove_from_pkg_list(mut list: Vec<sweat.types.PackageItem>, id: str) -> bool {
+    let kept: Vec<sweat.types.PackageItem> = []
+    let removed = false
+    for item in list {
+        if item.id == id {
+            removed = true
+        } else {
+            kept.push(item.clone())
+        }
+    }
+    if removed {
+        list = kept
+    }
+    removed
+}
+
 priv fn handle_add(cfg: UiConfig, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let body_str = std.text.from_utf8_slice(req.body_bytes()) catch {
         std.Malformed { .. } => return err_response(400u16, "INVALID_UTF8", "request body must be valid UTF-8")
@@ -1458,8 +1559,100 @@ priv fn handle_add(cfg: UiConfig, req: http.Request) -> http.Response needs { st
         return err_response(400u16, "INVALID_REQUEST", "field 'source' cannot be empty")
     }
 
-    let added = sweat.core.run_add(cfg.opts, src) catch {
+    let req_scope = sweat.core.to_ascii_lower(payload.scope.trim())
+    let home = sweat.core.resolve_home_dir(cfg.opts) catch {
         err => return core_error_response(err)
+    }
+    let use_global = req_scope == "global"
+        || (req_scope.is_empty() && sweat.core.is_global_manifest(cfg.opts.manifest_path, home))
+    let target_opts = if req_scope == "global" {
+        sweat.core.GlobalOpts {
+            manifest_path: sweat.core.global_manifest_path(home),
+            home_dir: home.clone(),
+            fetcher_path: cfg.opts.fetcher_path.clone(),
+            json: cfg.opts.json,
+            yes: cfg.opts.yes,
+            no_tty: cfg.opts.no_tty,
+        }
+    } else {
+        cfg.opts.clone()
+    }
+
+    let added = sweat.core.run_add(target_opts, src) catch {
+        err => return core_error_response(err)
+    }
+
+    let clean_targets = sanitize_targets_list(payload.targets)
+    if !clean_targets.is_empty() {
+        let m_res = try sweat.core.read_manifest_file(target_opts.manifest_path)
+        if m_res is .Ok(m) {
+            let k = sweat.core.to_ascii_lower(added.kind)
+            if k == "instruction" {
+                let _ = set_targets_in_pkg_list(mut m.instructions, added.id, clean_targets)
+            } else if k == "skill" {
+                let _ = set_targets_in_pkg_list(mut m.skills, added.id, clean_targets)
+            } else if k == "plugin" {
+                let _ = set_targets_in_pkg_list(mut m.plugins, added.id, clean_targets)
+            } else if k == "mcp" {
+                for i in 0..m.mcp_servers.len() {
+                    if m.mcp_servers[i].id == added.id {
+                        m.mcp_servers[i].targets = clean_targets.clone()
+                        break
+                    }
+                }
+            }
+            let _ = try sweat.core.write_manifest_file(target_opts.manifest_path, m)
+        }
+    }
+
+    let synced_targets: Vec<str> = []
+    let files_written: Vec<str> = []
+    if payload.sync_now {
+        let project_dir = sweat.core.project_dir_for_manifest(cfg.opts.manifest_path)
+        if use_global {
+            if clean_targets.is_empty() {
+                if (try sweat.core.sync_global_from(home, project_dir, "")) is .Ok(summaries) {
+                    for s in summaries {
+                        push_unique_str(mut synced_targets, s.target)
+                        for f in s.files_written {
+                            push_unique_str(mut files_written, f)
+                        }
+                    }
+                }
+            } else {
+                for t in clean_targets {
+                    if (try sweat.core.sync_global_from(home, project_dir, t)) is .Ok(summaries) {
+                        for s in summaries {
+                            push_unique_str(mut synced_targets, s.target)
+                            for f in s.files_written {
+                                push_unique_str(mut files_written, f)
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let to_sync: Vec<str> = if clean_targets.is_empty() {
+                let det = sweat.core.detect_agents(home, project_dir)
+                let list: Vec<str> = []
+                for a in det {
+                    if a.detected {
+                        list.push(a.target.clone())
+                    }
+                }
+                list
+            } else {
+                clean_targets.clone()
+            }
+            for t in to_sync {
+                if (try sweat.core.run_sync(target_opts, t)) is .Ok(summary) {
+                    push_unique_str(mut synced_targets, summary.target)
+                    for f in summary.files_written {
+                        push_unique_str(mut files_written, f)
+                    }
+                }
+            }
+        }
     }
 
     ok_response(AddData {
@@ -1470,7 +1663,149 @@ priv fn handle_add(cfg: UiConfig, req: http.Request) -> http.Response needs { st
         file_count: added.file_count,
         dest_dir: added.dest_dir,
         strategy: added.strategy,
+        scope: if use_global { "global" } else { "project" },
+        targets: clean_targets,
+        synced_targets,
+        files_written,
     })
+}
+
+priv fn handle_item_targets(cfg: UiConfig, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let body_str = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return err_response(400u16, "INVALID_UTF8", "request body must be valid UTF-8")
+    }
+    let payload = std.json.decode<ItemTargetsRequest>(body_str) catch {
+        std.json.Bad { .. } => {
+            return err_response(400u16, "INVALID_JSON", "expected JSON body {\"kind\", \"id\", \"targets\"}")
+        }
+    }
+    let kind = sweat.core.to_ascii_lower(payload.kind.trim())
+    let id = payload.id.trim()
+    if kind.is_empty() || id.is_empty() {
+        return err_response(400u16, "INVALID_REQUEST", "fields 'kind' and 'id' are required")
+    }
+    if kind != "skill" && kind != "instruction" && kind != "plugin" && kind != "mcp" {
+        return err_response(400u16, "INVALID_KIND", "unsupported item kind '$kind'")
+    }
+
+    let manifest = sweat.core.read_manifest_file(cfg.opts.manifest_path) catch {
+        err => return core_error_response(err)
+    }
+    let clean_targets = sanitize_targets_list(payload.targets)
+
+    let updated = false
+    if kind == "instruction" {
+        updated = set_targets_in_pkg_list(mut manifest.instructions, id, clean_targets)
+    } else if kind == "skill" {
+        updated = set_targets_in_pkg_list(mut manifest.skills, id, clean_targets)
+    } else if kind == "plugin" {
+        updated = set_targets_in_pkg_list(mut manifest.plugins, id, clean_targets)
+    } else {
+        for i in 0..manifest.mcp_servers.len() {
+            if manifest.mcp_servers[i].id == id {
+                manifest.mcp_servers[i].targets = clean_targets.clone()
+                updated = true
+                break
+            }
+        }
+    }
+
+    if !updated {
+        return err_response(404u16, "NOT_FOUND", "$kind '$id' not found in manifest")
+    }
+
+    sweat.core.write_manifest_file(cfg.opts.manifest_path, manifest) catch {
+        err => return core_error_response(err)
+    }
+
+    let synced_targets: Vec<str> = []
+    let files_written: Vec<str> = []
+    if payload.sync_now {
+        let home = sweat.core.resolve_home_dir(cfg.opts) catch {
+            err => return core_error_response(err)
+        }
+        let project_dir = sweat.core.project_dir_for_manifest(cfg.opts.manifest_path)
+        let det = sweat.core.detect_agents(home, project_dir)
+        let to_sync: Vec<str> = []
+        for a in det {
+            if a.detected {
+                push_unique_str(mut to_sync, a.target)
+            }
+        }
+        for t in clean_targets {
+            push_unique_str(mut to_sync, t)
+        }
+        for t in to_sync {
+            if (try sweat.core.run_sync(cfg.opts, t)) is .Ok(summary) {
+                push_unique_str(mut synced_targets, summary.target)
+                for f in summary.files_written {
+                    push_unique_str(mut files_written, f)
+                }
+            }
+        }
+    }
+
+    ok_response(ItemTargetsData {
+        id,
+        kind,
+        targets: clean_targets,
+        synced_targets,
+        files_written,
+    })
+}
+
+priv fn handle_remove(cfg: UiConfig, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let body_str = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return err_response(400u16, "INVALID_UTF8", "request body must be valid UTF-8")
+    }
+    let payload = std.json.decode<RemoveRequest>(body_str) catch {
+        std.json.Bad { .. } => {
+            return err_response(400u16, "INVALID_JSON", "expected JSON body {\"kind\", \"id\"}")
+        }
+    }
+    let kind = sweat.core.to_ascii_lower(payload.kind.trim())
+    let id = payload.id.trim()
+    if kind.is_empty() || id.is_empty() {
+        return err_response(400u16, "INVALID_REQUEST", "fields 'kind' and 'id' are required")
+    }
+    if kind != "skill" && kind != "instruction" && kind != "plugin" && kind != "mcp" {
+        return err_response(400u16, "INVALID_KIND", "unsupported item kind '$kind'")
+    }
+
+    let manifest = sweat.core.read_manifest_file(cfg.opts.manifest_path) catch {
+        err => return core_error_response(err)
+    }
+
+    let removed = false
+    if kind == "instruction" {
+        removed = remove_from_pkg_list(mut manifest.instructions, id)
+    } else if kind == "skill" {
+        removed = remove_from_pkg_list(mut manifest.skills, id)
+    } else if kind == "plugin" {
+        removed = remove_from_pkg_list(mut manifest.plugins, id)
+    } else {
+        let kept: Vec<sweat.types.McpServer> = []
+        for srv in manifest.mcp_servers {
+            if srv.id == id {
+                removed = true
+            } else {
+                kept.push(srv.clone())
+            }
+        }
+        if removed {
+            manifest.mcp_servers = kept
+        }
+    }
+
+    if !removed {
+        return err_response(404u16, "NOT_FOUND", "$kind '$id' not found in manifest")
+    }
+
+    sweat.core.write_manifest_file(cfg.opts.manifest_path, manifest) catch {
+        err => return core_error_response(err)
+    }
+
+    ok_response(RemoveData { id, kind, removed: true })
 }
 
 priv fn handle_sync(cfg: UiConfig, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
@@ -2347,6 +2682,8 @@ pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/api/status", ROUTE_API_STATUS)?
     b.add(.Get, "/api/items", ROUTE_API_ITEMS)?
     b.add(.Get, "/api/item/content", ROUTE_API_ITEM_CONTENT)?
+    b.add(.Post, "/api/item/targets", ROUTE_API_ITEM_TARGETS)?
+    b.add(.Post, "/api/remove", ROUTE_API_REMOVE)?
     b.add(.Post, "/api/toggle", ROUTE_API_TOGGLE)?
     b.add(.Post, "/api/toggle-all", ROUTE_API_TOGGLE_ALL)?
     b.add(.Get, "/api/search", ROUTE_API_SEARCH)?
@@ -2397,6 +2734,8 @@ pub fn handle_request(
         ROUTE_API_STATUS => handle_status(ready_cfg),
         ROUTE_API_ITEMS => handle_items(ready_cfg),
         ROUTE_API_ITEM_CONTENT => handle_item_content(ready_cfg, req),
+        ROUTE_API_ITEM_TARGETS => handle_item_targets(ready_cfg, req),
+        ROUTE_API_REMOVE => handle_remove(ready_cfg, req),
         ROUTE_API_TOGGLE => handle_toggle(ready_cfg, req),
         ROUTE_API_TOGGLE_ALL => handle_toggle_all(ready_cfg, req),
         ROUTE_API_SEARCH => handle_search(ready_cfg, req),

@@ -7,9 +7,9 @@ pub fn harness_root_dir(packages_dir: str) -> str {
 }
 
 /// Exports the manifest into the files the Sweat Harness (Rust companion) actually reads:
-/// - `global.yaml` (skills, instructions, mcp_servers, workers, routers, image_workers)
-/// - `packages/<id>/SKILL.md` for every enabled skill and instruction, so the harness's dynamic
-///   context loader can find their content regardless of the Hub's ref-scoped package layout.
+/// - `global.yaml`: merges `instructions`, `skills`, `plugins`, and `mcp_servers` safely while
+///   preserving Harness-owned sections (`workers`, `routers`, `routing`, `permissions`, `swarm`, `image_workers`).
+/// - `packages/<id>/SKILL.md` for every enabled skill and instruction targeting `harness` (or all agents).
 pub fn sync_harness(
     manifest: sweat.types.Manifest,
     packages_dir: str,
@@ -21,7 +21,12 @@ pub fn sync_harness(
 
     ensure_dir(root)?
     let global_path = path_join(root, "global.yaml")
-    let rendered = sweat.core.emit_manifest(manifest)
+    let rendered = if std.sys.Fs.exists(global_path)? {
+        let existing = std.sys.Fs.read_text(global_path)?
+        sweat.core.merge_hub_sections_preserving_harness(existing, manifest)
+    } else {
+        sweat.core.emit_manifest(manifest)
+    }
     std.sys.write_text(global_path, rendered)?
     files_written.push("global.yaml")
 
@@ -29,7 +34,7 @@ pub fn sync_harness(
     let skills_synced: u64 = 0
 
     for item in manifest.instructions {
-        if !item.enabled {
+        if !item.enabled || !item_matches_target(item.targets, "harness") {
             continue
         }
         validate_item_id(item.id)?
@@ -42,7 +47,7 @@ pub fn sync_harness(
     }
 
     for item in manifest.skills {
-        if !item.enabled {
+        if !item.enabled || !item_matches_target(item.targets, "harness") {
             continue
         }
         validate_item_id(item.id)?
@@ -56,14 +61,14 @@ pub fn sync_harness(
 
     let mcp_servers_synced: u64 = 0
     for srv in manifest.mcp_servers {
-        if srv.enabled {
+        if srv.enabled && item_matches_target(srv.targets, "harness") {
             mcp_servers_synced += 1u64
         }
     }
     // Only the materialized SKILL.md is ours: the Hub package cache lives in packages/<id>/<ref>/
     // and must survive disabling, so re-enabling works offline.
     for item in manifest.skills {
-        if item.enabled {
+        if item.enabled && item_matches_target(item.targets, "harness") {
             continue
         }
         let ok_id = try {

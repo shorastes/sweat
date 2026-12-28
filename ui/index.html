@@ -268,6 +268,25 @@
           </div>
         </header>
 
+        <!-- Compact Ecosystem & Quick-Sync Strip -->
+        <div id="hub-overview-strip" class="hub-overview-strip" role="region" aria-label="Connected agents and Harness integration">
+          <div class="hub-overview-left">
+            <div class="hub-overview-title-row">
+              <span class="status-dot is-live" id="hub-harness-dot" aria-hidden="true"></span>
+              <span class="hub-overview-title" id="hub-overview-title">Checking connected agents &amp; Sweat Harness...</span>
+            </div>
+            <div class="hub-overview-chips" id="hub-overview-chips"></div>
+          </div>
+          <div class="hub-overview-actions">
+            <button type="button" id="btn-overview-sync-harness" class="btn btn-secondary btn-sm" title="Sync skills, instructions, and MCPs into Sweat Harness (~/.sweat/global.yaml)">
+              <span>Sync Harness</span>
+            </button>
+            <button type="button" id="btn-overview-sync-detected" class="btn btn-secondary btn-sm" title="Sync enabled items to every detected agent on this machine">
+              <span>Sync Detected</span>
+            </button>
+          </div>
+        </div>
+
         <!-- Compact Metric Strip -->
         <div class="metric-strip" role="region" aria-label="Installed package metrics">
           <button type="button" class="metric-card" data-metric-filter="all">
@@ -640,7 +659,7 @@
               IDE <span class="pill-count" data-sync-count="ide">4</span>
             </button>
             <button type="button" class="filter-pill" data-sync-category="agent" role="tab" aria-selected="false">
-              Agent <span class="pill-count" data-sync-count="agent">3</span>
+              Agent <span class="pill-count" data-sync-count="agent">4</span>
             </button>
           </div>
 
@@ -1421,6 +1440,110 @@
       <!-- Dynamic markdown / JSON / loading / error content -->
     </div>
   </aside>
+
+  <!-- Smart Install & Target Agent Picker Modal -->
+  <div id="target-modal-backdrop" class="target-modal-backdrop" hidden>
+    <div id="target-modal" class="target-modal" role="dialog" aria-modal="true" aria-labelledby="target-modal-title">
+      <header class="target-modal-head">
+        <div class="target-modal-title-wrap">
+          <div class="target-modal-title-row">
+            <span id="target-modal-badge" class="kind-badge">SKILL</span>
+            <h2 id="target-modal-title" class="target-modal-title">Install Package</h2>
+          </div>
+          <p id="target-modal-subtitle" class="target-modal-subtitle mono"></p>
+        </div>
+        <button type="button" id="btn-target-modal-close" class="icon-btn" aria-label="Close dialog (Esc)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </header>
+
+      <div class="target-modal-body">
+        <p id="target-modal-desc" class="target-modal-desc" hidden></p>
+
+        <!-- Step 1: Scope (shown when installing) -->
+        <div id="target-modal-scope-section" class="target-section">
+          <div class="target-section-head">
+            <span class="target-section-label">1. Where to install</span>
+            <span class="target-section-hint">Global applies across all projects; Workspace stays in this repo.</span>
+          </div>
+          <div class="target-choice-grid">
+            <button type="button" class="target-choice-card" data-modal-scope="global">
+              <div class="target-choice-top">
+                <span class="target-choice-title">Global (All Projects)</span>
+                <span class="meta-pill mono">~/.sweat/global.yaml</span>
+              </div>
+              <span class="target-choice-desc">Available everywhere: syncs to ~/.claude/, ~/.codex/, ~/.config/opencode/, and Sweat Harness.</span>
+            </button>
+            <button type="button" class="target-choice-card" data-modal-scope="project">
+              <div class="target-choice-top">
+                <span class="target-choice-title">Current Workspace</span>
+                <span class="meta-pill mono">sweat.yaml</span>
+              </div>
+              <span class="target-choice-desc">Scoped only to this project directory (AGENTS.md, CLAUDE.md, .opencode/, .cursor/).</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Step 2: Target Agents -->
+        <div class="target-section">
+          <div class="target-section-head">
+            <span class="target-section-label" id="target-modal-agents-label">2. Target agents</span>
+            <span class="target-section-hint">Apply globally to every agent or restrict to specific ones.</span>
+          </div>
+          <div class="target-choice-grid">
+            <button type="button" class="target-choice-card is-selected" data-modal-target-mode="all">
+              <div class="target-choice-top">
+                <span class="target-choice-title">All Agents (Global)</span>
+                <span class="meta-pill">Recommended</span>
+              </div>
+              <span class="target-choice-desc">Syncs to Sweat Harness and every detected coding agent automatically.</span>
+            </button>
+            <button type="button" class="target-choice-card" data-modal-target-mode="specific">
+              <div class="target-choice-top">
+                <span class="target-choice-title">Specific Agents Only</span>
+                <span class="meta-pill" id="target-specific-count-pill">0 selected</span>
+              </div>
+              <span class="target-choice-desc">Choose exact agents (e.g. only Claude Code, Codex, or Sweat Harness).</span>
+            </button>
+          </div>
+
+          <div id="target-agent-picker" class="target-agent-picker" hidden>
+            <div class="target-picker-toolbar">
+              <span class="target-picker-hint">Green dot = detected on this machine</span>
+              <div class="target-picker-quick">
+                <button type="button" class="btn btn-ghost btn-xs" id="btn-target-select-detected">Detected only</button>
+                <button type="button" class="btn btn-ghost btn-xs" id="btn-target-select-all">All 13</button>
+                <button type="button" class="btn btn-ghost btn-xs" id="btn-target-select-none">Clear</button>
+              </div>
+            </div>
+            <div id="target-agent-grid" class="target-agent-grid"></div>
+          </div>
+        </div>
+
+        <!-- Step 3: Auto-sync option -->
+        <label class="target-autosync-row">
+          <input type="checkbox" id="target-modal-sync-now" checked>
+          <span class="target-autosync-text">
+            <strong>Sync immediately after saving</strong>
+            <span class="target-autosync-sub">Writes the native agent config files right away so you can use it immediately.</span>
+          </span>
+        </label>
+
+        <div id="target-modal-error" class="install-feedback mono is-error" hidden></div>
+      </div>
+
+      <footer class="target-modal-foot">
+        <button type="button" id="btn-target-modal-cancel" class="btn btn-ghost">Cancel</button>
+        <button type="button" id="btn-target-modal-confirm" class="btn btn-primary">
+          <span class="btn-spinner" aria-hidden="true" hidden></span>
+          <span class="btn-label" id="target-modal-confirm-label">Install &amp; Sync</span>
+        </button>
+      </footer>
+    </div>
+  </div>
 
   <!-- Toast Notification Stack -->
   <div id="toast-stack" class="toast-stack" aria-live="polite" aria-atomic="false"></div>

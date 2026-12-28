@@ -197,7 +197,27 @@
     syncLog: [],
 
     togglingKeys: new Set(),
+    removingKeys: new Set(),
+    armedRemoveKey: "",
+    armedRemoveTimer: 0,
     updatingRegistry: false,
+
+    targetModal: {
+      open: false,
+      mode: "install", // "install" | "edit"
+      source: "",
+      kind: "",
+      id: "",
+      name: "",
+      description: "",
+      fromDirectBar: false,
+      scope: "global", // "global" | "project"
+      targetMode: "all", // "all" | "specific"
+      selectedTargets: new Set(),
+      syncNow: true,
+      busy: false,
+      error: "",
+    },
 
     harness: {
       subtab: "timeline",
@@ -315,6 +335,12 @@
     },
 
     // Installed
+    hubOverviewStrip: $("hub-overview-strip"),
+    hubHarnessDot: $("hub-harness-dot"),
+    hubOverviewTitle: $("hub-overview-title"),
+    hubOverviewChips: $("hub-overview-chips"),
+    btnOverviewSyncHarness: $("btn-overview-sync-harness"),
+    btnOverviewSyncDetected: $("btn-overview-sync-detected"),
     installedSubtitle: $("installed-subtitle"),
     btnRefreshInstalled: $("btn-refresh-installed"),
     btnQuickAdd: $("btn-quick-add"),
@@ -475,6 +501,28 @@
     btnDrawerClose: $("btn-drawer-close"),
     drawerMeta: $("drawer-meta"),
     drawerBody: $("drawer-body"),
+
+    // Target / Install Modal
+    targetModalBackdrop: $("target-modal-backdrop"),
+    targetModal: $("target-modal"),
+    targetModalBadge: $("target-modal-badge"),
+    targetModalTitle: $("target-modal-title"),
+    targetModalSubtitle: $("target-modal-subtitle"),
+    targetModalDesc: $("target-modal-desc"),
+    targetModalScopeSection: $("target-modal-scope-section"),
+    targetModalAgentsLabel: $("target-modal-agents-label"),
+    targetSpecificCountPill: $("target-specific-count-pill"),
+    targetAgentPicker: $("target-agent-picker"),
+    targetAgentGrid: $("target-agent-grid"),
+    targetModalSyncNow: $("target-modal-sync-now"),
+    targetModalError: $("target-modal-error"),
+    btnTargetModalClose: $("btn-target-modal-close"),
+    btnTargetModalCancel: $("btn-target-modal-cancel"),
+    btnTargetModalConfirm: $("btn-target-modal-confirm"),
+    targetModalConfirmLabel: $("target-modal-confirm-label"),
+    btnTargetSelectDetected: $("btn-target-select-detected"),
+    btnTargetSelectAll: $("btn-target-select-all"),
+    btnTargetSelectNone: $("btn-target-select-none"),
 
     // Toasts
     toastStack: $("toast-stack"),
@@ -1133,6 +1181,8 @@
         ? `${state.status.manifest_path}  ·  ${counts.active} of ${counts.total} active`
         : `${state.status.manifest_path} (not initialized yet)`;
 
+      renderHubOverviewStrip();
+
       const activeMcps = state.items.filter(
         (it) => normalizeKind(it.kind) === "mcp" && it.enabled
       ).length;
@@ -1261,10 +1311,75 @@
     dom.installedGrid.innerHTML = visible.map(renderInstalledCard).join("") + paginationHtml;
   }
 
+  function providerNameById(id) {
+    const found = SYNC_PROVIDERS.find((p) => p.id === id);
+    return found ? found.name : id;
+  }
+
+  function detectedTargetSet() {
+    const set = new Set();
+    for (const a of state.agents || []) {
+      if (a && a.detected && a.target) set.add(a.target);
+    }
+    if (state.status && state.status.harness_detected) set.add("harness");
+    return set;
+  }
+
+  function renderHubOverviewStrip() {
+    if (!dom.hubOverviewStrip) return;
+    const detected = detectedTargetSet();
+    const detectedList = SYNC_PROVIDERS.filter((p) => detected.has(p.id));
+    const harnessReady = detected.has("harness");
+
+    if (dom.hubHarnessDot) {
+      dom.hubHarnessDot.className = `status-dot ${detectedList.length > 0 ? "is-live" : ""}`;
+    }
+    if (dom.hubOverviewTitle) {
+      if (!state.agentsLoaded && detectedList.length === 0) {
+        dom.hubOverviewTitle.textContent = "Scanning installed coding agents & Sweat Harness...";
+      } else {
+        const scopeLabel =
+          state.status && state.status.is_global_manifest ? "Global Hub" : "Project Workspace";
+        dom.hubOverviewTitle.textContent = `${scopeLabel} · ${detectedList.length} of ${SYNC_PROVIDERS.length} agents detected${
+          harnessReady ? " · Sweat Harness connected" : ""
+        }`;
+      }
+    }
+    if (dom.hubOverviewChips) {
+      dom.hubOverviewChips.innerHTML = detectedList.length
+        ? detectedList
+            .map(
+              (p) =>
+                `<span class="overview-agent-chip ${p.id === "harness" ? "is-harness" : ""}"><span class="status-dot is-live" aria-hidden="true"></span>${escapeHtml(p.name)}</span>`
+            )
+            .join("")
+        : `<span class="overview-empty-hint">No local agents detected yet — install packages and sync anytime.</span>`;
+    }
+    if (dom.btnOverviewSyncHarness) {
+      dom.btnOverviewSyncHarness.hidden = !harnessReady;
+    }
+  }
+
+  function renderItemTargetsRow(item) {
+    const targets = Array.isArray(item.targets) ? item.targets.filter(Boolean) : [];
+    const pills =
+      targets.length === 0
+        ? `<span class="target-mini-pill is-global">All agents (Global)</span>`
+        : targets
+            .slice(0, 4)
+            .map((t) => `<span class="target-mini-pill">${escapeHtml(providerNameById(t))}</span>`)
+            .join("") +
+          (targets.length > 4
+            ? `<span class="target-mini-pill">+${targets.length - 4}</span>`
+            : "");
+    return `<div class="item-targets-row" data-edit-targets-kind="${escapeHtml(item.kind)}" data-edit-targets-id="${escapeHtml(item.id)}" title="Click to choose which agents receive this item">${pills}</div>`;
+  }
+
   function renderInstalledCard(item) {
     const normKind = normalizeKind(item.kind);
     const key = itemKey(item.kind, item.id);
-    const isBusy = state.togglingKeys.has(key);
+    const isBusy = state.togglingKeys.has(key) || state.removingKeys.has(key);
+    const isArmedRemove = state.armedRemoveKey === key;
     const isMcp = normKind === "mcp";
 
     const sourceDisplay = isMcp
@@ -1315,6 +1430,8 @@
           ${escapeHtml(item.description || "No description provided.")}
         </p>
 
+        ${renderItemTargetsRow(item)}
+
         <div class="item-source-row mono" title="${escapeHtml(sourceDisplay)}">
           ${secondaryPill ? `<span class="meta-pill">${escapeHtml(secondaryPill)}</span>` : ""}
           <span class="item-source-text">${escapeHtml(sourceDisplay)}</span>
@@ -1328,6 +1445,15 @@
           <div class="item-actions">
             <button
               type="button"
+              class="btn btn-ghost btn-sm"
+              data-edit-targets-kind="${escapeHtml(item.kind)}"
+              data-edit-targets-id="${escapeHtml(item.id)}"
+              title="Choose which agents receive this item"
+            >
+              <span>Agents</span>
+            </button>
+            <button
+              type="button"
               class="btn btn-secondary btn-sm"
               data-inspect-kind="${escapeHtml(item.kind)}"
               data-inspect-id="${escapeHtml(item.id)}"
@@ -1337,6 +1463,16 @@
                 <circle cx="12" cy="12" r="3"></circle>
               </svg>
               <span>Inspect</span>
+            </button>
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm btn-danger-ghost ${isArmedRemove ? "is-armed-remove" : ""}"
+              data-remove-kind="${escapeHtml(item.kind)}"
+              data-remove-id="${escapeHtml(item.id)}"
+              title="Remove from manifest"
+              ${isBusy ? "disabled" : ""}
+            >
+              <span>${isArmedRemove ? "Confirm?" : "Remove"}</span>
             </button>
           </div>
         </div>
@@ -1846,7 +1982,220 @@
   }
 
   // ------------------------------------------------------------------------
-  // Install Action (Direct GitHub Bar & Explore 1-Click)
+  // Smart Install & Target Agent Picker Modal
+  // ------------------------------------------------------------------------
+  function openInstallModal(rawSource, meta = {}) {
+    const m = state.targetModal;
+    const detected = detectedTargetSet();
+    m.open = true;
+    m.mode = "install";
+    m.source = String(rawSource || "").trim();
+    m.kind = meta.kind || "skill";
+    m.id = meta.id || m.source;
+    m.name = meta.name || meta.id || m.source;
+    m.description = meta.description || "";
+    m.fromDirectBar = Boolean(meta.fromDirectBar);
+    m.scope = state.status && state.status.is_global_manifest ? "global" : "project";
+    m.targetMode = "all";
+    m.selectedTargets = new Set(detected.size > 0 ? detected : ["harness", "codex", "claude", "opencode"]);
+    m.syncNow = true;
+    m.busy = false;
+    m.error = "";
+    renderTargetModal();
+    if (!state.agentsLoaded && !state.agentsLoading) {
+      loadDetectedAgents({ silent: true }).then(() => {
+        if (state.targetModal.open) renderTargetModal();
+      });
+    }
+  }
+
+  function openEditTargetsModal(kind, id) {
+    const item = state.items.find(
+      (it) => normalizeKind(it.kind) === normalizeKind(kind) && it.id === id
+    );
+    if (!item) return;
+    const m = state.targetModal;
+    const current = Array.isArray(item.targets) ? item.targets.filter(Boolean) : [];
+    const detected = detectedTargetSet();
+    m.open = true;
+    m.mode = "edit";
+    m.source = item.source || "";
+    m.kind = normalizeKind(item.kind);
+    m.id = item.id;
+    m.name = item.id;
+    m.description = item.description || "";
+    m.fromDirectBar = false;
+    m.scope = state.status && state.status.is_global_manifest ? "global" : "project";
+    m.targetMode = current.length === 0 ? "all" : "specific";
+    m.selectedTargets = new Set(current.length > 0 ? current : detected);
+    m.syncNow = true;
+    m.busy = false;
+    m.error = "";
+    renderTargetModal();
+  }
+
+  function closeTargetModal() {
+    if (!state.targetModal.open) return;
+    state.targetModal.open = false;
+    state.targetModal.busy = false;
+    state.targetModal.error = "";
+    if (dom.targetModalBackdrop) dom.targetModalBackdrop.hidden = true;
+  }
+
+  function renderTargetModal() {
+    if (!dom.targetModalBackdrop) return;
+    const m = state.targetModal;
+    dom.targetModalBackdrop.hidden = !m.open;
+    if (!m.open) return;
+
+    const isInstall = m.mode === "install";
+    dom.targetModalBadge.textContent = kindLabel(normalizeKind(m.kind));
+    dom.targetModalTitle.textContent = isInstall
+      ? `Install ${m.name}`
+      : `Target Agents for ${m.id}`;
+    dom.targetModalSubtitle.textContent = isInstall ? m.source : `${kindLabel(normalizeKind(m.kind))} · ${m.id}`;
+    dom.targetModalDesc.textContent = m.description || "";
+    dom.targetModalDesc.hidden = !m.description;
+
+    dom.targetModalScopeSection.hidden = !isInstall;
+    dom.targetModalAgentsLabel.textContent = isInstall ? "2. Target agents" : "Target agents";
+
+    dom.targetModal.querySelectorAll("[data-modal-scope]").forEach((btn) => {
+      btn.classList.toggle("is-selected", btn.dataset.modalScope === m.scope);
+    });
+    dom.targetModal.querySelectorAll("[data-modal-target-mode]").forEach((btn) => {
+      btn.classList.toggle("is-selected", btn.dataset.modalTargetMode === m.targetMode);
+    });
+
+    dom.targetSpecificCountPill.textContent = `${m.selectedTargets.size} selected`;
+    dom.targetAgentPicker.hidden = m.targetMode !== "specific";
+
+    const detected = detectedTargetSet();
+    dom.targetAgentGrid.innerHTML = SYNC_PROVIDERS.map((p) => {
+      const checked = m.selectedTargets.has(p.id);
+      const isDet = detected.has(p.id);
+      return `<button type="button" class="target-agent-chip ${checked ? "is-selected" : ""} ${isDet ? "is-detected" : ""}" data-modal-agent="${escapeHtml(p.id)}" title="${escapeHtml(`${p.name}: ${p.skills} · ${p.mcps}`)}">
+        <span class="target-agent-monogram mono">${escapeHtml(p.monogram)}</span>
+        <span class="target-agent-name">${escapeHtml(p.name)}</span>
+        ${isDet ? '<span class="status-dot is-live" aria-label="Detected"></span>' : ""}
+      </button>`;
+    }).join("");
+
+    dom.targetModalSyncNow.checked = m.syncNow;
+    dom.targetModalError.textContent = m.error;
+    dom.targetModalError.hidden = !m.error;
+
+    const actionWord = isInstall
+      ? m.syncNow
+        ? "Install & Sync"
+        : "Install"
+      : m.syncNow
+      ? "Save & Sync"
+      : "Save Targets";
+    setButtonLoading(dom.btnTargetModalConfirm, m.busy, m.busy ? "Applying..." : actionWord);
+    if (!m.busy && dom.targetModalConfirmLabel) {
+      dom.targetModalConfirmLabel.textContent = actionWord;
+    }
+    dom.btnTargetModalCancel.disabled = m.busy;
+  }
+
+  async function confirmTargetModal() {
+    const m = state.targetModal;
+    if (m.busy) return;
+    if (m.targetMode === "specific" && m.selectedTargets.size === 0) {
+      m.error = "Select at least one agent, or switch back to 'All Agents (Global)'.";
+      renderTargetModal();
+      return;
+    }
+    const targets = m.targetMode === "specific" ? Array.from(m.selectedTargets) : [];
+    m.busy = true;
+    m.error = "";
+    renderTargetModal();
+
+    try {
+      if (m.mode === "install") {
+        const ok = await installPackage(m.source, {
+          fromDirectBar: m.fromDirectBar,
+          scope: m.scope,
+          targets,
+          syncNow: m.syncNow,
+        });
+        if (ok) {
+          closeTargetModal();
+        } else {
+          m.busy = false;
+          renderTargetModal();
+        }
+      } else {
+        const data = await apiRequest("/api/item/targets", {
+          method: "POST",
+          body: { kind: m.kind, id: m.id, targets, sync_now: m.syncNow },
+        });
+        const synced = Array.isArray(data.synced_targets) ? data.synced_targets : [];
+        showToast({
+          title: `Updated targets for ${m.id}`,
+          detail:
+            targets.length === 0
+              ? synced.length
+                ? `All agents · synced ${synced.join(", ")}`
+                : "Set to All agents (Global)"
+              : synced.length
+              ? `Targets: ${targets.join(", ")} · synced ${synced.join(", ")}`
+              : `Targets: ${targets.join(", ")}`,
+          type: "success",
+        });
+        closeTargetModal();
+        await loadWorkspaceData({ silent: true });
+      }
+    } catch (err) {
+      m.busy = false;
+      m.error = err.rawMessage || err.message;
+      renderTargetModal();
+    }
+  }
+
+  async function handleRemoveItem(kind, id) {
+    const key = itemKey(kind, id);
+    if (state.removingKeys.has(key)) return;
+    if (state.armedRemoveKey !== key) {
+      state.armedRemoveKey = key;
+      clearTimeout(state.armedRemoveTimer);
+      state.armedRemoveTimer = setTimeout(() => {
+        if (state.armedRemoveKey === key) {
+          state.armedRemoveKey = "";
+          renderInstalledView();
+        }
+      }, 3200);
+      renderInstalledView();
+      return;
+    }
+    state.armedRemoveKey = "";
+    clearTimeout(state.armedRemoveTimer);
+    state.removingKeys.add(key);
+    renderInstalledView();
+    try {
+      await apiRequest("/api/remove", { method: "POST", body: { kind, id } });
+      showToast({
+        title: `Removed ${id}`,
+        detail: "Removed from manifest. Run Sync to clean agent directories.",
+        type: "info",
+      });
+      if (state.drawer.open && state.drawer.id === id) closeInspector();
+      await loadWorkspaceData({ silent: true });
+    } catch (err) {
+      showToast({
+        title: `Failed to remove ${id}`,
+        detail: err.rawMessage || err.message,
+        type: "error",
+      });
+    } finally {
+      state.removingKeys.delete(key);
+      renderInstalledView();
+    }
+  }
+
+  // ------------------------------------------------------------------------
+  // Install Action (Direct GitHub Bar & Explore Modal)
   // ------------------------------------------------------------------------
   async function installPackage(rawSource, options = {}) {
     const source = String(rawSource || "").trim();
@@ -1864,29 +2213,39 @@
     }
 
     try {
+      const reqBody = { source };
+      if (options.scope) reqBody.scope = options.scope;
+      if (Array.isArray(options.targets) && options.targets.length > 0) reqBody.targets = options.targets;
+      if (options.syncNow) reqBody.sync_now = true;
+
       const data = await apiRequest("/api/add", {
         method: "POST",
-        body: { source },
+        body: reqBody,
       });
 
       const fileCount = typeof data.file_count === "number" ? data.file_count : 1;
       const isMcpConfig =
         data.strategy === "mcp-config" ||
         (normalizeKind(data.kind) === "mcp" && fileCount === 0);
+      const syncedTargets = Array.isArray(data.synced_targets) ? data.synced_targets : [];
+      const syncSuffix = syncedTargets.length
+        ? ` · synced to ${syncedTargets.map(providerNameById).join(", ")}`
+        : "";
       const summary = isMcpConfig
-        ? `${data.id || source} (MCP server configured in manifest)`
+        ? `${data.id || source} (MCP server configured in manifest)${syncSuffix}`
         : `${data.id || source} (${data.kind || "package"}, ${fileCount} file${
             fileCount === 1 ? "" : "s"
-          })`;
+          })${syncSuffix}`;
 
       showToast({
         title: `Installed ${data.id || source}`,
         detail: isMcpConfig
-          ? "MCP server added to manifest (no local files needed)"
+          ? `MCP server added to ${data.scope === "global" ? "global.yaml" : "manifest"}${syncSuffix}`
           : `${fileCount} file${fileCount === 1 ? "" : "s"} saved${
               data.git_ref ? ` @ ${data.git_ref}` : ""
-            }`,
+            }${syncSuffix}`,
         type: "success",
+        duration: 5000,
       });
 
       if (options.fromDirectBar) {
@@ -5239,6 +5598,81 @@
       renderInstalledView();
     });
 
+    // Overview quick-sync buttons
+    if (dom.btnOverviewSyncHarness) {
+      dom.btnOverviewSyncHarness.addEventListener("click", () => runSyncTarget("harness"));
+    }
+    if (dom.btnOverviewSyncDetected) {
+      dom.btnOverviewSyncDetected.addEventListener("click", () => runSyncGlobal());
+    }
+
+    // Target / Install Modal events
+    if (dom.btnTargetModalClose) {
+      dom.btnTargetModalClose.addEventListener("click", closeTargetModal);
+    }
+    if (dom.btnTargetModalCancel) {
+      dom.btnTargetModalCancel.addEventListener("click", closeTargetModal);
+    }
+    if (dom.targetModalBackdrop) {
+      dom.targetModalBackdrop.addEventListener("click", (e) => {
+        if (e.target === dom.targetModalBackdrop && !state.targetModal.busy) closeTargetModal();
+      });
+    }
+    if (dom.btnTargetModalConfirm) {
+      dom.btnTargetModalConfirm.addEventListener("click", confirmTargetModal);
+    }
+    if (dom.targetModalSyncNow) {
+      dom.targetModalSyncNow.addEventListener("change", () => {
+        state.targetModal.syncNow = Boolean(dom.targetModalSyncNow.checked);
+        renderTargetModal();
+      });
+    }
+    if (dom.btnTargetSelectDetected) {
+      dom.btnTargetSelectDetected.addEventListener("click", () => {
+        state.targetModal.selectedTargets = new Set(detectedTargetSet());
+        state.targetModal.error = "";
+        renderTargetModal();
+      });
+    }
+    if (dom.btnTargetSelectAll) {
+      dom.btnTargetSelectAll.addEventListener("click", () => {
+        state.targetModal.selectedTargets = new Set(SYNC_PROVIDERS.map((p) => p.id));
+        state.targetModal.error = "";
+        renderTargetModal();
+      });
+    }
+    if (dom.btnTargetSelectNone) {
+      dom.btnTargetSelectNone.addEventListener("click", () => {
+        state.targetModal.selectedTargets.clear();
+        renderTargetModal();
+      });
+    }
+    if (dom.targetModal) {
+      dom.targetModal.addEventListener("click", (e) => {
+        const scopeBtn = e.target.closest("[data-modal-scope]");
+        if (scopeBtn) {
+          state.targetModal.scope = scopeBtn.dataset.modalScope || "global";
+          renderTargetModal();
+          return;
+        }
+        const modeBtn = e.target.closest("[data-modal-target-mode]");
+        if (modeBtn) {
+          state.targetModal.targetMode = modeBtn.dataset.modalTargetMode || "all";
+          state.targetModal.error = "";
+          renderTargetModal();
+          return;
+        }
+        const agentBtn = e.target.closest("[data-modal-agent]");
+        if (agentBtn) {
+          const id = agentBtn.dataset.modalAgent;
+          if (state.targetModal.selectedTargets.has(id)) state.targetModal.selectedTargets.delete(id);
+          else state.targetModal.selectedTargets.add(id);
+          state.targetModal.error = "";
+          renderTargetModal();
+        }
+      });
+    }
+
     // Explore Direct GitHub Install
     dom.githubInstallForm.addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -5247,7 +5681,7 @@
         dom.githubInstallInput.focus();
         return;
       }
-      await installPackage(raw, { fromDirectBar: true });
+      openInstallModal(raw, { fromDirectBar: true, kind: raw.startsWith("npm:") || raw.startsWith("pypi:") || raw.startsWith("docker:") || raw.startsWith("remote:") ? "mcp" : "skill" });
     });
 
     dom.exampleChips.forEach((chip) => {
@@ -5314,9 +5748,29 @@
         return;
       }
 
+      const editTargetsBtn = e.target.closest("[data-edit-targets-kind][data-edit-targets-id]");
+      if (editTargetsBtn) {
+        openEditTargetsModal(editTargetsBtn.dataset.editTargetsKind, editTargetsBtn.dataset.editTargetsId);
+        return;
+      }
+
+      const removeBtn = e.target.closest("[data-remove-kind][data-remove-id]");
+      if (removeBtn) {
+        handleRemoveItem(removeBtn.dataset.removeKind, removeBtn.dataset.removeId);
+        return;
+      }
+
       const regInstallBtn = e.target.closest("[data-registry-install]");
       if (regInstallBtn) {
-        installPackage(regInstallBtn.dataset.registryInstall, { fromDirectBar: false });
+        const src = regInstallBtn.dataset.registryInstall;
+        const entry = state.exploreItems.find((it) => (it.id || it.source) === src);
+        openInstallModal(src, {
+          fromDirectBar: false,
+          kind: (entry && entry.kind) || "skill",
+          id: (entry && entry.id) || src,
+          name: (entry && (entry.name || entry.id)) || src,
+          description: (entry && entry.description) || "",
+        });
         return;
       }
 
@@ -5905,9 +6359,14 @@
       }
     });
 
-    // Keyboard shortcuts: `/` focuses search, `Esc` closes drawer / sidebar
+    // Keyboard shortcuts: `/` focuses search, `Esc` closes modal / drawer / sidebar
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
+        if (state.targetModal.open && !state.targetModal.busy) {
+          e.preventDefault();
+          closeTargetModal();
+          return;
+        }
         if (state.drawer.open) {
           e.preventDefault();
           closeInspector();
@@ -6001,9 +6460,11 @@
 
     await loadWorkspaceData();
 
-    // Silently prefetch detected agents so sidebar Agents badge is live
+    // Silently prefetch detected agents so sidebar Agents badge & overview strip are live
     if (!state.agentsLoaded && !state.agentsLoading) {
-      loadDetectedAgents({ silent: state.view !== "agents" });
+      loadDetectedAgents({ silent: state.view !== "agents" }).then(() => {
+        renderHubOverviewStrip();
+      });
     }
 
     // Silently prefetch harness runs so sidebar Harness badge is live

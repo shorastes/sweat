@@ -323,6 +323,19 @@ priv fn merge_managed_section(
     "$clean_existing\n\n$section\n"
 }
 
+/// Returns true when an item with `targets` applies to `target` (empty `targets` = all agents).
+priv fn item_matches_target(targets: Vec<str>, target: str) -> bool {
+    if targets.is_empty() || target.is_empty() {
+        return true
+    }
+    for t in targets {
+        if canonical_target(t) == target || t == target {
+            return true
+        }
+    }
+    false
+}
+
 /// Exports enabled instructions into `dest.filename` (`AGENTS.md` or `CLAUDE.md`) inside managed markers.
 priv fn sync_instructions_file(
     manifest: sweat.types.Manifest,
@@ -339,7 +352,7 @@ priv fn sync_instructions_file(
     let out = std.bytes.Bytes.new()
     let count: u64 = 0
     for item in manifest.instructions {
-        if !item.enabled {
+        if !item.enabled || !item_matches_target(item.targets, dest.target) {
             continue
         }
         validate_item_id(item.id)?
@@ -441,13 +454,13 @@ priv fn render_skill_stub(item: sweat.types.PackageItem) -> str {
     "---\nname: ${item.id}\ndescription: $desc\n---\n\n# ${item.id}\n\n$desc\n\nSource: `${item.source}`\n"
 }
 
-/// Removes the target directories of items this manifest marks as disabled, so turning an item
-/// off in Sweat Hub also takes it out of the agents on the next sync. Only directories whose name
-/// matches a disabled item are touched; anything else in the folder is left alone.
+/// Removes the target directories of items this manifest marks as disabled or excluded from
+/// `target`, so turning an item off or restricting it to another agent also cleans up here.
 priv fn remove_disabled_packages(
     items: Vec<sweat.types.PackageItem>,
     dir_root: str,
     rel_root: str,
+    target: str = "",
 ) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     if rel_root.is_empty() {
         return 0u64
@@ -459,7 +472,7 @@ priv fn remove_disabled_packages(
     let entries = std.sys.Fs.list(base)?
     let removed: u64 = 0u64
     for item in items {
-        if item.enabled {
+        if item.enabled && item_matches_target(item.targets, target) {
             continue
         }
         let valid = try {
@@ -490,10 +503,11 @@ priv fn sync_skills_into(
     project_dir: str,
     skills_rel_root: str,
     mut files_written: Vec<str>,
+    target: str = "",
 ) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     let count: u64 = 0
     for item in manifest.skills {
-        if !item.enabled {
+        if !item.enabled || !item_matches_target(item.targets, target) {
             continue
         }
         validate_item_id(item.id)?
@@ -536,7 +550,7 @@ priv fn sync_skills_into(
         }
         count += 1u64
     }
-    let _removed_skills = remove_disabled_packages(manifest.skills, project_dir, skills_rel_root)?
+    let _removed_skills = remove_disabled_packages(manifest.skills, project_dir, skills_rel_root, target)?
     count
 }
 
@@ -547,10 +561,11 @@ priv fn sync_plugins_into(
     project_dir: str,
     plugins_rel_root: str,
     mut files_written: Vec<str>,
+    target: str = "",
 ) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     let count: u64 = 0
     for item in manifest.plugins {
-        if !item.enabled {
+        if !item.enabled || !item_matches_target(item.targets, target) {
             continue
         }
         validate_item_id(item.id)?
@@ -581,7 +596,7 @@ priv fn sync_plugins_into(
             count += 1u64
         }
     }
-    let _removed_plugins = remove_disabled_packages(manifest.plugins, project_dir, plugins_rel_root)?
+    let _removed_plugins = remove_disabled_packages(manifest.plugins, project_dir, plugins_rel_root, target)?
     count
 }
 
