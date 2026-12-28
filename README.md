@@ -22,6 +22,30 @@ No hosted backend. No vendor lock-in. No duplicated configs scattered across `.o
 
 ---
 
+## Preview
+
+<p align="center">
+  <img src="docs/screenshots/hub-workspace.png" alt="Sweat Hub Workspace — Global Hub overview, detected agents, and per-item target scoping" width="100%" />
+</p>
+<p align="center">
+  <em>Unified workspace with live agent detection, per-item target pills, and one-click sync to Sweat Harness and detected CLIs.</em>
+</p>
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/hub-install-modal.png" alt="Smart Install and Target Agent Picker modal" width="100%" /><br />
+      <sub><strong>Smart Install &amp; Target Picker</strong> — choose Global or Workspace scope and target all agents or specific ones.</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/hub-sync.png" alt="Sync Targets across 13 AI coding agents" width="100%" /><br />
+      <sub><strong>13-Agent Sync Matrix</strong> — inspect native rules, skills, and MCP paths and sync any target in one click.</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
 ## The Sweat Ecosystem
 
 Sweat is built as a modular, zero-server open-source ecosystem of three repositories that share a unified `sweat.yaml` and `~/.sweat/` local store:
