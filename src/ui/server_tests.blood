@@ -1662,3 +1662,52 @@ test "ui api profiles CRUD and SHA-256 lockfile generate/verify work end-to-end"
         }
     }
 }
+
+test "ui api P2 skill scaffold, live markdown save, and team bundle export/import work" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-ui-p2-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cfg = setup_fixture_workspace(tmp.path())?
+
+        provide { SweatUiApp(cfg) } {
+            // 1. Create a new local skill
+            let r_new = http.call(
+                .Post,
+                "/api/skills/create",
+                "Content-Type: application/json",
+                "{\"name\":\"api-design\",\"description\":\"REST guidelines\"}",
+            )
+            assert r_new.status == 200u16
+            assert (response_body_text(r_new)?).contains("\"api-design\"")
+
+            // 2. Live save edited Markdown
+            let r_save = http.call(
+                .Post,
+                "/api/item/save",
+                "Content-Type: application/json",
+                "{\"kind\":\"skill\",\"id\":\"api-design\",\"content\":\"---\\nname: api-design\\ndescription: Live edited\\n---\\n\\n# Live\\n\"}",
+            )
+            assert r_save.status == 200u16
+            assert (response_body_text(r_save)?).contains("\"valid_spec\":true")
+
+            // 3. Export secret-scrubbed bundle
+            let r_exp = http.call(.Get, "/api/bundle/export")
+            assert r_exp.status == 200u16
+            let exp_body = response_body_text(r_exp)?
+            assert exp_body.contains("\"api-design\"")
+            assert exp_body.contains("\"inline_files\"")
+
+            // 4. Import a minimal bundle JSON
+            let r_imp = http.call(
+                .Post,
+                "/api/bundle/import",
+                "Content-Type: application/json",
+                "{\"version\":\"1\",\"exported_at\":\"2026-01-01T00:00:00Z\",\"registry_url\":\"\",\"skills\":[{\"id\":\"imported-skill\",\"kind\":\"skill\",\"source\":\"local:imported-skill\",\"git_ref\":\"local\",\"path\":\"\",\"entrypoint\":\"SKILL.md\",\"enabled\":true,\"description\":\"From bundle\",\"targets\":[]}],\"instructions\":[],\"mcp_servers\":[],\"profiles\":[],\"inline_files\":[{\"id\":\"imported-skill\",\"kind\":\"skill\",\"filename\":\"SKILL.md\",\"content\":\"---\\nname: imported-skill\\ndescription: From bundle\\n---\\n# Imported\\n\"}]}",
+            )
+            assert r_imp.status == 200u16
+            let imp_body = response_body_text(r_imp)?
+            assert imp_body.contains("\"added_skills\":1")
+            assert imp_body.contains("\"restored_files\":1")
+        }
+    }
+}

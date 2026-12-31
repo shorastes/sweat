@@ -4741,3 +4741,52 @@ body {
   font-size: 11.5px;
   color: var(--text-secondary);
 }
+
+/* ---- P2: Live SKILL.md Drawer Editor ---- */
+.drawer-editor-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  height: 100%;
+  min-height: 460px;
+}
+
+.drawer-edit-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.drawer-edit-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.drawer-editor {
+  width: 100%;
+  flex: 1;
+  min-height: 420px;
+  padding: 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.55;
+  resize: vertical;
+  outline: none;
+}
+
+.drawer-editor:focus {
+  border-color: var(--border-accent);
+  box-shadow: 0 0 0 2px rgba(220, 38, 38, 0.16);
+}

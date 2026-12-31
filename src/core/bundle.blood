@@ -1,0 +1,313 @@
+namespace sweat.core
+
+/// Inline Markdown content bundled for a local/custom skill or instruction inside a Team Bundle.
+@derive(std.Json, Eq, Show)
+pub struct BundledFile {
+    pub id: str
+    pub kind: str
+    pub filename: str
+    pub content: str
+}
+
+/// Portable, secret-scrubbed Sweat Team Bundle (`.sweat-bundle.json`) for zero-server sharing.
+@derive(std.Json, Eq, Show)
+pub struct TeamBundle {
+    pub version: str = "1"
+    pub exported_at: str
+    pub registry_url: str
+    pub skills: Vec<sweat.types.PackageItem> = []
+    pub instructions: Vec<sweat.types.PackageItem> = []
+    pub mcp_servers: Vec<sweat.types.McpServer> = []
+    pub profiles: Vec<WorkspaceProfile> = []
+    pub inline_files: Vec<BundledFile> = []
+}
+
+/// Result returned when exporting a Team Bundle.
+@derive(std.Json, Eq, Show)
+pub struct BundleExportResult {
+    pub out_path: str
+    pub skills_count: u64
+    pub instructions_count: u64
+    pub mcps_count: u64
+    pub profiles_count: u64
+    pub inline_files_count: u64
+    pub bundle: TeamBundle
+}
+
+/// Result returned when importing a Team Bundle into the active manifest.
+@derive(std.Json, Eq, Show)
+pub struct BundleImportResult {
+    pub manifest_path: str
+    pub added_skills: u64
+    pub added_instructions: u64
+    pub added_mcps: u64
+    pub restored_files: u64
+    pub restored_profiles: u64
+    pub skipped_existing: u64
+}
+
+priv fn bundle_read_text_opt(p: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(p)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn scrub_mcp_for_bundle(srv: sweat.types.McpServer) -> sweat.types.McpServer {
+    let safe_env: Vec<sweat.types.EnvVar> = []
+    for pair in srv.env {
+        // Never export raw API keys or tokens; replace with `${KEY}` placeholder.
+        let val = if pair.value.trim().starts_with(r"${") || pair.value.trim().starts_with(r"$") || pair.value.trim().is_empty() {
+            pair.value.clone()
+        } else {
+            "$${${pair.key}}"
+        }
+        safe_env.push(sweat.types.EnvVar {
+            key: pair.key.clone(),
+            value: val,
+        })
+    }
+    let safe_headers: Vec<sweat.types.EnvVar> = []
+    for h in srv.headers {
+        let val = if h.value.trim().starts_with(r"${") || h.value.trim().is_empty() {
+            h.value.clone()
+        } else {
+            "$${${h.key}}"
+        }
+        safe_headers.push(sweat.types.EnvVar {
+            key: h.key.clone(),
+            value: val,
+        })
+    }
+    sweat.types.McpServer {
+        id: srv.id.clone(),
+        command: srv.command.clone(),
+        args: srv.args.clone(),
+        env: safe_env,
+        url: srv.url.clone(),
+        enabled: srv.enabled,
+        description: srv.description.clone(),
+        headers: safe_headers,
+        env_vars: srv.env_vars.clone(),
+        targets: srv.targets.clone(),
+    }
+}
+
+priv fn collect_inline_file(
+    packages_dir: str,
+    kind: str,
+    item: sweat.types.PackageItem,
+    mut out: Vec<BundledFile>,
+) needs { std.sys.Fs } {
+    let fname = if !item.entrypoint.trim().is_empty() {
+        item.entrypoint.trim()
+    } else if kind == "skill" {
+        "SKILL.md"
+    } else {
+        "AGENTS.md"
+    }
+    let primary = std.path.join(package_install_dir(packages_dir, item.id, item.git_ref), fname)
+    let flat = std.path.join(std.path.join(packages_dir, item.id), fname)
+    let content_opt: Option<str> = if path_exists(primary) {
+        bundle_read_text_opt(primary)
+    } else if path_exists(flat) {
+        bundle_read_text_opt(flat)
+    } else {
+        .None
+    }
+    if content_opt is .Some(body) {
+        // Keep bundle compact (< 64 KB per item)
+        if body.len() <= 65536u64 {
+            out.push(BundledFile {
+                id: item.id.clone(),
+                kind: kind.clone(),
+                filename: fname,
+                content: body,
+            })
+        }
+    }
+}
+
+/// Exports the active manifest, Workspace Profiles, and inline Markdown for installed skills/instructions
+/// into a portable, secret-scrubbed `.sweat-bundle.json`. Writes to `out_path` when non-empty.
+pub fn export_team_bundle(
+    opts: GlobalOpts,
+    out_path: str = "",
+) -> BundleExportResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { CoreError } {
+    let home = resolve_home_dir(opts)?
+    let packages_dir = std.path.join(home, "packages")
+    let manifest_path = normalize_slashes(opts.manifest_path.trim())
+    let manifest = if path_exists(manifest_path) {
+        read_manifest_file(manifest_path)?
+    } else {
+        default_manifest()
+    }
+    let profiles = list_workspace_profiles(home)
+
+    let safe_mcps: Vec<sweat.types.McpServer> = []
+    for srv in manifest.mcp_servers {
+        safe_mcps.push(scrub_mcp_for_bundle(srv))
+    }
+
+    let inline_files: Vec<BundledFile> = []
+    for sk in manifest.skills {
+        collect_inline_file(packages_dir, "skill", sk, mut inline_files)
+    }
+    for inst in manifest.instructions {
+        collect_inline_file(packages_dir, "instruction", inst, mut inline_files)
+    }
+
+    let bundle = TeamBundle {
+        version: "1",
+        exported_at: now_rfc3339(),
+        registry_url: manifest.registry_url,
+        skills: manifest.skills,
+        instructions: manifest.instructions,
+        mcp_servers: safe_mcps,
+        profiles: profiles,
+        inline_files: inline_files,
+    }
+
+    let dest = normalize_slashes(out_path.trim())
+    if !dest.is_empty() {
+        let raw_json = std.json.encode<TeamBundle>(bundle)
+        let pretty = std.json.format_pretty(raw_json) catch { std.json.Bad { .. } => raw_json }
+        std.sys.write_text(dest, "$pretty\n") catch {
+            std.sys.IoError { .. } => fail .Io { message: "failed to write bundle $dest" }
+        }
+    }
+
+    BundleExportResult {
+        out_path: dest,
+        skills_count: bundle.skills.len(),
+        instructions_count: bundle.instructions.len(),
+        mcps_count: bundle.mcp_servers.len(),
+        profiles_count: bundle.profiles.len(),
+        inline_files_count: bundle.inline_files.len(),
+        bundle: bundle,
+    }
+}
+
+/// Imports a portable `.sweat-bundle.json` payload into the active manifest, restoring inline
+/// skill/instruction files into `~/.sweat/packages/` and bundled Workspace Profiles.
+pub fn import_team_bundle(
+    opts: GlobalOpts,
+    raw_json: str,
+) -> BundleImportResult needs { std.sys.Fs, std.sys.Env } fails { CoreError } {
+    let bundle = std.json.decode<TeamBundle>(raw_json) catch {
+        std.json.Bad { .. } => fail .InvalidArgs { message: "invalid Sweat Team Bundle JSON" }
+    }
+    let home = resolve_home_dir(opts)?
+    let packages_dir = std.path.join(home, "packages")
+    let manifest_path = normalize_slashes(opts.manifest_path.trim())
+    let manifest = if path_exists(manifest_path) {
+        read_manifest_file(manifest_path)?
+    } else {
+        default_manifest()
+    }
+
+    let added_skills: u64 = 0u64
+    let added_instructions: u64 = 0u64
+    let added_mcps: u64 = 0u64
+    let restored_files: u64 = 0u64
+    let restored_profiles: u64 = 0u64
+    let skipped_existing: u64 = 0u64
+
+    for sk in bundle.skills {
+        let exists = for cur in manifest.skills {
+            if cur.id == sk.id { break true }
+        } else {
+            false
+        }
+        if exists {
+            skipped_existing += 1u64
+        } else {
+            manifest.skills.push(sk.clone())
+            added_skills += 1u64
+        }
+    }
+    for inst in bundle.instructions {
+        let exists = for cur in manifest.instructions {
+            if cur.id == inst.id { break true }
+        } else {
+            false
+        }
+        if exists {
+            skipped_existing += 1u64
+        } else {
+            manifest.instructions.push(inst.clone())
+            added_instructions += 1u64
+        }
+    }
+    for srv in bundle.mcp_servers {
+        let exists = for cur in manifest.mcp_servers {
+            if cur.id == srv.id { break true }
+        } else {
+            false
+        }
+        if exists {
+            skipped_existing += 1u64
+        } else {
+            manifest.mcp_servers.push(srv.clone())
+            added_mcps += 1u64
+        }
+    }
+    write_manifest_file(manifest_path, manifest)?
+
+    for bf in bundle.inline_files {
+        let safe_id = normalize_agentskills_slug(bf.id)
+        if safe_id.is_empty() {
+            continue
+        }
+        let dir = std.path.join(packages_dir, safe_id)
+        std.sys.Fs.make_dir_all(dir) catch {
+            std.sys.IoError { .. } => continue
+        }
+        let fname = if bf.filename.contains("/") || bf.filename.contains("\\") || bf.filename.contains("..") || bf.filename.trim().is_empty() {
+            if bf.kind == "skill" { "SKILL.md" } else { "AGENTS.md" }
+        } else {
+            bf.filename.trim()
+        }
+        let dest = std.path.join(dir, fname)
+        if !path_exists(dest) {
+            std.sys.write_text(dest, bf.content) catch {
+                std.sys.IoError { .. } => continue
+            }
+            restored_files += 1u64
+        }
+    }
+
+    if !bundle.profiles.is_empty() {
+        let pdir = workspace_profiles_dir(home)
+        std.sys.Fs.make_dir_all(pdir) catch {
+            std.sys.IoError { .. } => fail .Io { message: "failed to create profiles dir $pdir" }
+        }
+        for prof in bundle.profiles {
+            let pname = normalize_agentskills_slug(prof.name)
+            if pname.is_empty() {
+                continue
+            }
+            let ppath = std.path.join(pdir, "$pname.json")
+            if !path_exists(ppath) {
+                let raw_p = std.json.encode<WorkspaceProfile>(prof)
+                let pretty_p = std.json.format_pretty(raw_p) catch { std.json.Bad { .. } => raw_p }
+                std.sys.write_text(ppath, "$pretty_p\n") catch {
+                    std.sys.IoError { .. } => continue
+                }
+                restored_profiles += 1u64
+            }
+        }
+    }
+
+    BundleImportResult {
+        manifest_path: manifest_path,
+        added_skills: added_skills,
+        added_instructions: added_instructions,
+        added_mcps: added_mcps,
+        restored_files: restored_files,
+        restored_profiles: restored_profiles,
+        skipped_existing: skipped_existing,
+    }
+}

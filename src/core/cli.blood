@@ -71,6 +71,16 @@ pub enum Command {
     ProfileDelete {
         name: str
     }
+    NewSkill {
+        name: str
+        description: str
+    }
+    BundleExport {
+        out_path: str
+    }
+    BundleImport {
+        path: str
+    }
     Sync {
         target: str
         dry_run: bool = false
@@ -290,6 +300,9 @@ COMMANDS:
   lock                       Generate/update sweat.lock with deterministic SHA-256 package hashes
   verify                     Verify installed packages against sweat.lock (detects tampering or missing files)
   profile list|save|use|delete Manage Workspace Profiles (~/.sweat/workspace-profiles/) to switch stacks in 1 click
+  new <name> [--description D] Scaffold a new agentskills.io-compliant local skill under ~/.sweat/packages/<name>/
+  bundle export [path]       Export secret-scrubbed Team Bundle (.sweat-bundle.json) with profiles & inline skills
+  bundle import <path>       Import a Team Bundle into the active manifest without duplicating existing items
   sync <target> [--dry-run]  Export enabled items to a target agent's native config
   sync --global [target] [--dry-run] Sync ~/.sweat/global.yaml to all detected agents (or one target)
                              Targets: opencode, codex, claude, antigravity, hermes, cursor,
@@ -748,7 +761,8 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
     let saw_forge_flag = saw_harness_area || saw_harness_description
     let saw_publish_flag = saw_harness_out_dir
     let saw_any_harness_flag = saw_probe_flag || saw_run_flag || saw_harness_proxy_url || saw_swarm_flag || saw_forge_flag || saw_publish_flag || saw_harness_limit
-    let saw_non_dry_harness_flag = saw_probe_flag || saw_run_flag || saw_harness_proxy_url || saw_harness_tasks || harness_merge || harness_keep_worktrees || saw_forge_flag || saw_publish_flag || saw_harness_limit
+    let saw_non_shared_harness_flag = saw_probe_flag || saw_run_flag || saw_harness_proxy_url || saw_harness_tasks || harness_merge || harness_keep_worktrees || saw_harness_area || saw_publish_flag || saw_harness_limit
+    let saw_non_dry_harness_flag = saw_non_shared_harness_flag || saw_harness_description
     if positionals.is_empty() {
         if saw_ui_only_flag || saw_net_flag {
             fail .InvalidArgs { message: "UI/server options (--port/--host/--ui-dir/--no-open) require 'ui', 'serve', or 'harness proxy'" }
@@ -1064,7 +1078,8 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
             message: "unknown 'harness' subcommand '$hsub' (expected: probe, run, proxy, swarm, profiles, forge, publish, install-profile, runs, help)",
         }
     }
-    if saw_non_dry_harness_flag || (harness_dry_run && sub != "sync") {
+    let desc_allowed_sub = sub == "new" || sub == "profile" || sub == "profiles"
+    if saw_non_shared_harness_flag || (saw_harness_description && !desc_allowed_sub) || (harness_dry_run && sub != "sync") {
         fail .InvalidArgs { message: "Harness options (--url/--api-key-env/--worker/--profile/--area/--description/--limit) require 'sweat harness' or 'sweat run'" }
     }
     if sub == "sync" {
@@ -1237,6 +1252,46 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
             return ParsedCli { opts, cmd: .ProfileDelete { name: positionals[2].clone() } }
         }
         fail .InvalidArgs { message: "unknown 'profile' subcommand '$psub' (expected: list, save, use, delete)" }
+    }
+    if sub == "new" {
+        if positionals.len() < 2 {
+            fail .InvalidArgs { message: "usage: sweat new <skill-name> [--description \"...\"]" }
+        }
+        let desc = if !harness_description.trim().is_empty() {
+            harness_description.trim()
+        } else if positionals.len() > 2 {
+            std.text.join(positionals.slice(2, positionals.len()), " ")
+        } else {
+            ""
+        }
+        return ParsedCli {
+            opts,
+            cmd: .NewSkill {
+                name: positionals[1].clone(),
+                description: desc,
+            },
+        }
+    }
+    if sub == "bundle" {
+        if positionals.len() < 2 {
+            fail .InvalidArgs { message: "usage: sweat bundle <export [out.sweat-bundle.json] | import <file.json>>" }
+        }
+        let bsub = positionals[1]
+        if bsub == "export" {
+            let out_p = if positionals.len() >= 3 {
+                positionals[2].clone()
+            } else {
+                "sweat-team.sweat-bundle.json"
+            }
+            return ParsedCli { opts, cmd: .BundleExport { out_path: out_p } }
+        }
+        if bsub == "import" {
+            if positionals.len() != 3 {
+                fail .InvalidArgs { message: "usage: sweat bundle import <file.sweat-bundle.json>" }
+            }
+            return ParsedCli { opts, cmd: .BundleImport { path: positionals[2].clone() } }
+        }
+        fail .InvalidArgs { message: "unknown 'bundle' subcommand '$bsub' (expected: export, import)" }
     }
 
     fail .InvalidArgs { message: "unknown command '$sub' (run 'sweat --help')" }
@@ -2197,6 +2252,42 @@ priv fn cmd_profile_delete(opts: GlobalOpts, name: str) needs { std.sys.Fs, std.
     write_stdout("Deleted workspace profile '$name'.\n")?
 }
 
+priv fn cmd_new_skill(opts: GlobalOpts, name: str, description: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { CoreError } {
+    let res = create_local_skill(opts, name, description)?
+    if opts.json {
+        write_json_envelope("new", std.json.encode(res))?
+        return
+    }
+    write_stdout("Created local agentskills.io skill '${res.id}'\n")?
+    write_stdout("  SKILL.md: ${res.skill_md_path}\n")?
+    write_stdout("  Manifest: ${res.manifest_path}\n")?
+}
+
+priv fn cmd_bundle_export(opts: GlobalOpts, out_path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { CoreError } {
+    let res = export_team_bundle(opts, out_path)?
+    if opts.json {
+        write_json_envelope("bundle.export", std.json.encode(res))?
+        return
+    }
+    write_stdout("Exported secret-scrubbed Sweat Team Bundle to ${res.out_path}\n")?
+    write_stdout("  skills: ${res.skills_count} | instructions: ${res.instructions_count} | mcps: ${res.mcps_count} | profiles: ${res.profiles_count} | inline files: ${res.inline_files_count}\n")?
+}
+
+priv fn cmd_bundle_import(opts: GlobalOpts, path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { CoreError } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail .Io { message: "failed to read bundle file $path" }
+        std.Malformed { .. } => fail .InvalidArgs { message: "bundle file $path is not valid UTF-8" }
+    }
+    let res = import_team_bundle(opts, raw)?
+    if opts.json {
+        write_json_envelope("bundle.import", std.json.encode(res))?
+        return
+    }
+    write_stdout("Imported Sweat Team Bundle into ${res.manifest_path}\n")?
+    write_stdout("  added: ${res.added_skills} skills, ${res.added_instructions} instructions, ${res.added_mcps} mcps\n")?
+    write_stdout("  restored: ${res.restored_files} inline files, ${res.restored_profiles} profiles | skipped existing: ${res.skipped_existing}\n")?
+}
+
 priv fn cmd_audit_report(opts: GlobalOpts, mode: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { CoreError } {
     let report = run_workspace_audit(opts)?
     if opts.json {
@@ -2571,6 +2662,9 @@ priv fn dispatch(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Proces
         .ProfileSave { name, description } => cmd_profile_save(opts, name, description)?,
         .ProfileUse { name } => cmd_profile_use(opts, name)?,
         .ProfileDelete { name } => cmd_profile_delete(opts, name)?,
+        .NewSkill { name, description } => cmd_new_skill(opts, name, description)?,
+        .BundleExport { out_path } => cmd_bundle_export(opts, out_path)?,
+        .BundleImport { path } => cmd_bundle_import(opts, path)?,
         .Sync { target, dry_run } => cmd_sync(opts, target, dry_run)?,
         .SyncGlobal { target, dry_run } => cmd_sync_global(opts, target, dry_run)?,
         .McpSearch { query, refresh, global_scope } => cmd_mcp_search(opts, query, refresh, global_scope)?,

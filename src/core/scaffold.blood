@@ -1,0 +1,196 @@
+namespace sweat.core
+
+/// Result returned when scaffolding a new local `agentskills.io`-compliant skill.
+@derive(std.Json, Eq, Show)
+pub struct ScaffoldResult {
+    pub id: str
+    pub skill_dir: str
+    pub skill_md_path: str
+    pub manifest_path: str
+}
+
+/// Result returned after saving edited Markdown content for an installed skill or instruction.
+@derive(std.Json, Eq, Show)
+pub struct SaveItemContentResult {
+    pub id: str
+    pub kind: str
+    pub path: str
+    pub bytes: u64
+    pub valid_spec: bool
+}
+
+priv const SKILL_LOWER: str = "abcdefghijklmnopqrstuvwxyz"
+priv const SKILL_DIGITS: str = "0123456789"
+
+/// Normalizes a user-supplied skill name into an `agentskills.io`-valid slug (`[a-z0-9-]`, no `--`).
+pub fn normalize_agentskills_slug(raw: str) -> str {
+    let trimmed = raw.trim()
+    let out = ""
+    let prev_dash = true
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            let idx = (b - 97u8).to_u64()
+            out.push(SKILL_LOWER[idx..(idx + 1u64)])
+            prev_dash = false
+        } else if b >= 65u8 && b <= 90u8 {
+            let idx = (b - 65u8).to_u64()
+            out.push(SKILL_LOWER[idx..(idx + 1u64)])
+            prev_dash = false
+        } else if b >= 48u8 && b <= 57u8 {
+            let idx = (b - 48u8).to_u64()
+            out.push(SKILL_DIGITS[idx..(idx + 1u64)])
+            prev_dash = false
+        } else if !prev_dash {
+            out.push("-")
+            prev_dash = true
+        }
+    }
+    if out.ends_with("-") {
+        out[0u64..(out.len() - 1u64)].clone()
+    } else {
+        out
+    }
+}
+
+/// Creates a brand-new `agentskills.io`-compliant local skill under `~/.sweat/packages/<id>/`
+/// and registers it in the active manifest (`sweat.yaml` or `~/.sweat/global.yaml`).
+pub fn create_local_skill(
+    opts: GlobalOpts,
+    raw_name: str,
+    raw_description: str = "",
+    targets: Vec<str> = [],
+) -> ScaffoldResult needs { std.sys.Fs, std.sys.Env } fails { CoreError } {
+    let id = normalize_agentskills_slug(raw_name)
+    if !is_valid_agentskills_name(id) {
+        fail .InvalidArgs { message: "skill name '$raw_name' must normalize to 1-64 lowercase [a-z0-9-] chars" }
+    }
+    let home = resolve_home_dir(opts)?
+    let manifest_path = normalize_slashes(opts.manifest_path.trim())
+    let manifest = if path_exists(manifest_path) {
+        read_manifest_file(manifest_path)?
+    } else {
+        default_manifest()
+    }
+    for existing in manifest.skills {
+        if existing.id == id {
+            fail .InvalidArgs { message: "skill '$id' already exists in $manifest_path" }
+        }
+    }
+
+    let desc = if raw_description.trim().is_empty() {
+        "Specialized workflow instructions for $id."
+    } else {
+        raw_description.trim()
+    }
+    let packages_dir = std.path.join(home, "packages")
+    let skill_dir = std.path.join(packages_dir, id)
+    let refs_dir = std.path.join(skill_dir, "references")
+    let scripts_dir = std.path.join(skill_dir, "scripts")
+    std.sys.Fs.make_dir_all(refs_dir) catch {
+        std.sys.IoError { .. } => fail .Io { message: "failed to create $refs_dir" }
+    }
+    std.sys.Fs.make_dir_all(scripts_dir) catch {
+        std.sys.IoError { .. } => fail .Io { message: "failed to create $scripts_dir" }
+    }
+
+    let skill_md_path = std.path.join(skill_dir, "SKILL.md")
+    let template = "---\nname: $id\ndescription: $desc\n---\n\n# $id\n\n## When to Use\n- Trigger this skill when working on tasks related to `$id`.\n\n## Steps\n1. Inspect the relevant files before making edits.\n2. Follow repository conventions and keep changes focused.\n3. Run verification tests before reporting completion.\n\n## References\n- Place bulky reference material inside `references/` so it loads progressively.\n"
+    std.sys.write_text(skill_md_path, template) catch {
+        std.sys.IoError { .. } => fail .Io { message: "failed to write $skill_md_path" }
+    }
+
+    manifest.skills.push(sweat.types.PackageItem {
+        id: id.clone(),
+        kind: "skill",
+        source: "local:$id",
+        git_ref: "local",
+        path: "",
+        entrypoint: "SKILL.md",
+        enabled: true,
+        description: desc,
+        targets: targets.clone(),
+    })
+    write_manifest_file(manifest_path, manifest)?
+
+    ScaffoldResult {
+        id: id,
+        skill_dir: skill_dir,
+        skill_md_path: skill_md_path,
+        manifest_path: manifest_path,
+    }
+}
+
+/// Saves edited Markdown content for an installed skill or instruction directly to its local file
+/// under `~/.sweat/packages/<id>/` and validates `agentskills.io` frontmatter when saving a skill.
+pub fn save_item_markdown(
+    opts: GlobalOpts,
+    kind: str,
+    id: str,
+    content: str,
+) -> SaveItemContentResult needs { std.sys.Fs, std.sys.Env } fails { CoreError } {
+    if kind != "skill" && kind != "instruction" {
+        fail .InvalidArgs { message: "live edit is supported only for 'skill' or 'instruction' items" }
+    }
+    let home = resolve_home_dir(opts)?
+    let manifest_path = normalize_slashes(opts.manifest_path.trim())
+    let manifest = if path_exists(manifest_path) {
+        read_manifest_file(manifest_path)?
+    } else {
+        fail .NotFound { message: "manifest not found at $manifest_path" }
+    }
+    let list = if kind == "skill" { manifest.skills } else { manifest.instructions }
+    let found_opt: Option<sweat.types.PackageItem> = for item in list {
+        if item.id == id {
+            break .Some(item.clone())
+        }
+    } else {
+        .None
+    }
+    let .Some(item) = found_opt else {
+        fail .NotFound { message: "$kind '$id' not found in manifest" }
+    }
+
+    let packages_dir = std.path.join(home, "packages")
+    let pkg_dir = package_install_dir(packages_dir, item.id, item.git_ref)
+    let fallback_dir = std.path.join(packages_dir, item.id)
+    let target_dir = if path_exists(pkg_dir) {
+        pkg_dir
+    } else if path_exists(fallback_dir) {
+        fallback_dir
+    } else {
+        fallback_dir
+    }
+    std.sys.Fs.make_dir_all(target_dir) catch {
+        std.sys.IoError { .. } => fail .Io { message: "failed to create package dir $target_dir" }
+    }
+    let fname = if !item.entrypoint.trim().is_empty() {
+        item.entrypoint.trim()
+    } else if kind == "skill" {
+        "SKILL.md"
+    } else {
+        "AGENTS.md"
+    }
+    let dest = std.path.join(target_dir, fname)
+    std.sys.write_text(dest, content) catch {
+        std.sys.IoError { .. } => fail .Io { message: "failed to save $dest" }
+    }
+
+    let valid_spec = if kind == "skill" {
+        let fm = parse_skill_frontmatter(content)
+        fm.has_frontmatter
+            && is_valid_agentskills_name(fm.name)
+            && !fm.description.trim().is_empty()
+            && fm.description.len() <= 1024u64
+    } else {
+        true
+    }
+
+    SaveItemContentResult {
+        id: id.clone(),
+        kind: kind.clone(),
+        path: dest,
+        bytes: content.len(),
+        valid_spec: valid_spec,
+    }
+}

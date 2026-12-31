@@ -5360,6 +5360,7 @@
       filename: normKind === "mcp" ? `${id}.mcp.json` : (item && item.entrypoint) || "SKILL.md",
       content: "",
       mode: "formatted",
+      editing: false,
       error: null,
     };
 
@@ -5368,6 +5369,11 @@
     dom.drawerFilename.textContent = state.drawer.filename;
     dom.btnDrawerCopy.disabled = true;
     dom.drawerModeSwitch.hidden = true;
+    const editBtnInit = document.getElementById("btn-drawer-edit");
+    if (editBtnInit) {
+      editBtnInit.hidden = true;
+      editBtnInit.textContent = "Edit";
+    }
     renderDrawerMeta(item);
     syncDrawerToggleWithState();
 
@@ -5405,6 +5411,12 @@
 
       const isMarkdown = state.drawer.format === "markdown" || /\.md$/i.test(state.drawer.filename);
       dom.drawerModeSwitch.hidden = !isMarkdown;
+      const editBtn = document.getElementById("btn-drawer-edit");
+      const canEdit = isMarkdown && (normKind === "skill" || normKind === "instruction");
+      if (editBtn) {
+        editBtn.hidden = !canEdit;
+        editBtn.textContent = state.drawer.editing ? "Cancel" : "Edit";
+      }
       updateDrawerModeButtons();
       renderDrawerContent();
     } catch (err) {
@@ -5529,6 +5541,31 @@
 
     if (isJson) {
       dom.drawerBody.innerHTML = `<pre class="code-viewer">${highlightJson(state.drawer.content)}</pre>`;
+      return;
+    }
+
+    if (isMarkdown && state.drawer.editing) {
+      dom.drawerBody.innerHTML = `
+        <div class="drawer-editor-wrap">
+          <div class="drawer-edit-bar">
+            <span class="mono">Editing ${escapeHtml(state.drawer.filename)} (validates agentskills.io frontmatter on save)</span>
+            <div class="drawer-edit-bar-actions">
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-drawer-edit-cancel">Cancel</button>
+              <button type="button" class="btn btn-primary btn-sm" id="btn-drawer-edit-save">Save Changes</button>
+            </div>
+          </div>
+          <textarea id="drawer-md-editor" class="drawer-editor" spellcheck="false"></textarea>
+        </div>
+      `;
+      const ta = document.getElementById("drawer-md-editor");
+      if (ta) {
+        ta.value = state.drawer.content || "";
+        ta.focus();
+      }
+      const cBtn = document.getElementById("btn-drawer-edit-cancel");
+      const sBtn = document.getElementById("btn-drawer-edit-save");
+      if (cBtn) cBtn.addEventListener("click", () => setDrawerEditing(false));
+      if (sBtn) sBtn.addEventListener("click", () => saveDrawerMarkdown());
       return;
     }
 
@@ -7055,11 +7092,152 @@
   }
 
   // ------------------------------------------------------------------------
+  // P2: Local Skill Scaffold, Live SKILL.md Drawer Editor & Team Bundles
+  // ------------------------------------------------------------------------
+  function setDrawerEditing(enabled) {
+    if (!state.drawer.open) return;
+    state.drawer.editing = Boolean(enabled);
+    const editBtn = document.getElementById("btn-drawer-edit");
+    if (editBtn) editBtn.textContent = state.drawer.editing ? "Cancel" : "Edit";
+    renderDrawerContent();
+  }
+
+  async function saveDrawerMarkdown() {
+    const ta = document.getElementById("drawer-md-editor");
+    const saveBtn = document.getElementById("btn-drawer-edit-save");
+    if (!ta || !state.drawer.open) return;
+    const nextContent = ta.value;
+    if (saveBtn) {
+      saveBtn.disabled = true;
+      saveBtn.textContent = "Saving...";
+    }
+    try {
+      const res = await apiRequest("/api/item/save", {
+        method: "POST",
+        body: {
+          kind: normalizeKind(state.drawer.kind),
+          id: state.drawer.id,
+          content: nextContent,
+        },
+      });
+      state.drawer.content = nextContent;
+      state.drawer.editing = false;
+      const editBtn = document.getElementById("btn-drawer-edit");
+      if (editBtn) editBtn.textContent = "Edit";
+      renderDrawerContent();
+      loadAudit({ silent: true });
+      loadLockVerify({ silent: true });
+      showToast({
+        title: `Saved ${state.drawer.filename}`,
+        detail: res.valid_spec
+          ? `${res.bytes} bytes · valid agentskills.io frontmatter`
+          : `${res.bytes} bytes · warning: check frontmatter name & description`,
+        type: res.valid_spec ? "success" : "warning",
+      });
+    } catch (err) {
+      showToast({ title: "Save failed", detail: err.rawMessage || err.message, type: "error" });
+      if (saveBtn) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = "Save Changes";
+      }
+    }
+  }
+
+  async function createLocalSkillPrompt() {
+    const rawName = window.prompt("New skill name (agentskills.io slug, e.g. rust-perf-review):");
+    if (!rawName || !rawName.trim()) return;
+    const desc = window.prompt("Short description (used in agent progressive disclosure):", "") || "";
+    try {
+      const res = await apiRequest("/api/skills/create", {
+        method: "POST",
+        body: { name: rawName.trim(), description: desc.trim(), targets: [] },
+      });
+      await loadWorkspaceData();
+      loadAudit({ silent: true });
+      showToast({
+        title: `Created skill "${res.id}"`,
+        detail: res.skill_md_path,
+        type: "success",
+      });
+      await openInspector("skill", res.id);
+      setDrawerEditing(true);
+    } catch (err) {
+      showToast({ title: "Create skill failed", detail: err.rawMessage || err.message, type: "error" });
+    }
+  }
+
+  async function exportTeamBundleNow() {
+    try {
+      const res = await apiRequest("/api/bundle/export");
+      const jsonStr = JSON.stringify(res.bundle || res, null, 2) + "\n";
+      const blob = new Blob([jsonStr], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "sweat-team.sweat-bundle.json";
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showToast({
+        title: "Exported secret-scrubbed Team Bundle",
+        detail: `${res.skills_count || 0} skills · ${res.mcps_count || 0} MCPs · ${res.profiles_count || 0} profiles · ${res.inline_files_count || 0} inline files`,
+        type: "success",
+      });
+    } catch (err) {
+      showToast({ title: "Export bundle failed", detail: err.rawMessage || err.message, type: "error" });
+    }
+  }
+
+  async function importTeamBundleFile(file) {
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const res = await apiRequest("/api/bundle/import", {
+        method: "POST",
+        body: parsed,
+      });
+      await Promise.allSettled([loadWorkspaceData(), loadWorkspaceProfiles(), loadAudit({ silent: true })]);
+      showToast({
+        title: "Imported Sweat Team Bundle",
+        detail: `+${res.added_skills || 0} skills, +${res.added_instructions || 0} instructions, +${res.added_mcps || 0} MCPs, ${res.restored_files || 0} files, ${res.restored_profiles || 0} profiles`,
+        type: "success",
+      });
+    } catch (err) {
+      showToast({ title: "Import bundle failed", detail: err.rawMessage || err.message, type: "error" });
+    }
+  }
+
+  function bindP2Controls() {
+    const bNew = document.getElementById("btn-new-skill");
+    const bExp = document.getElementById("btn-bundle-export");
+    const bImp = document.getElementById("btn-bundle-import");
+    const fInp = document.getElementById("bundle-file-input");
+    const bEdit = document.getElementById("btn-drawer-edit");
+    if (bNew) bNew.addEventListener("click", createLocalSkillPrompt);
+    if (bExp) bExp.addEventListener("click", exportTeamBundleNow);
+    if (bImp && fInp) {
+      bImp.addEventListener("click", () => {
+        fInp.value = "";
+        fInp.click();
+      });
+      fInp.addEventListener("change", () => {
+        if (fInp.files && fInp.files[0]) importTeamBundleFile(fInp.files[0]);
+      });
+    }
+    if (bEdit) {
+      bEdit.addEventListener("click", () => setDrawerEditing(!state.drawer.editing));
+    }
+  }
+
+  // ------------------------------------------------------------------------
   // Bootstrap
   // ------------------------------------------------------------------------
   async function init() {
     bindEvents();
     bindP1Controls();
+    bindP2Controls();
     renderSyncView();
     renderAgentsView();
     renderAgentsLog();

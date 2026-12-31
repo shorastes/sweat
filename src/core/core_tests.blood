@@ -1996,3 +1996,98 @@ test "lockfile sha256 generation, tampering detection, workspace profiles, and i
         assert parse_cli(["import", "all"])?.cmd == .Import { agent: "all", no_sync: false }
     }
 }
+
+test "p2 scaffold local skill, live markdown save, and secret-scrubbed team bundles" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-p2-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let home_a = std.path.join(root, "home-a")
+        let proj_a = std.path.join(root, "proj-a")
+        std.sys.Fs.make_dir_all(proj_a)?
+        let manifest_a = std.path.join(proj_a, "sweat.yaml")
+
+        let opts_a = GlobalOpts {
+            manifest_path: manifest_a.clone(),
+            home_dir: home_a.clone(),
+            fetcher_path: "",
+        }
+
+        // 1. Scaffold local agentskills.io-compliant skill
+        let sc = create_local_skill(opts_a, "My Custom Skill!", "Reviews PRs cleanly")?
+        assert sc.id == "my-custom-skill"
+        assert std.sys.Fs.exists(sc.skill_md_path)?
+        assert std.sys.Fs.exists(std.path.join(sc.skill_dir, "references"))?
+        assert std.sys.Fs.exists(std.path.join(sc.skill_dir, "scripts"))?
+
+        // 2. Live save edited Markdown + validate frontmatter
+        let saved = save_item_markdown(
+            opts_a,
+            "skill",
+            "my-custom-skill",
+            "---\nname: my-custom-skill\ndescription: Updated review flow\n---\n\n# Updated\n",
+        )?
+        assert saved.valid_spec
+        let disk = std.sys.Fs.read_text(sc.skill_md_path)?
+        assert disk.contains("Updated review flow")
+
+        // 3. Add an MCP server with a raw secret and save a profile before exporting bundle
+        let m_a = read_manifest_file(manifest_a)?
+        m_a.mcp_servers.push(sweat.types.McpServer {
+            id: "stripe-mcp",
+            command: "npx",
+            args: ["-y", "@stripe/mcp"],
+            env: [sweat.types.EnvVar { key: "STRIPE_KEY", value: "sk_live_secret_12345" }],
+            headers: [sweat.types.EnvVar { key: "Authorization", value: "Bearer secret_tok" }],
+            url: "",
+            enabled: true,
+            description: "Stripe tools",
+        })
+        write_manifest_file(manifest_a, m_a)?
+        let _ = save_workspace_profile(opts_a, "team-default", "Standard stack")?
+
+        let bundle_path = std.path.join(root, "team.sweat-bundle.json")
+        let exp = export_team_bundle(opts_a, bundle_path)?
+        assert exp.skills_count == 1u64
+        assert exp.mcps_count == 1u64
+        assert exp.profiles_count == 1u64
+        assert exp.inline_files_count == 1u64
+        let raw_bundle = std.sys.Fs.read_text(bundle_path)?
+        assert !raw_bundle.contains("sk_live_secret_12345")
+        assert !raw_bundle.contains("Bearer secret_tok")
+        assert raw_bundle.contains("STRIPE_KEY")
+
+        // 4. Import bundle into a brand-new workspace B
+        let home_b = std.path.join(root, "home-b")
+        let proj_b = std.path.join(root, "proj-b")
+        std.sys.Fs.make_dir_all(proj_b)?
+        let manifest_b = std.path.join(proj_b, "sweat.yaml")
+        let opts_b = GlobalOpts {
+            manifest_path: manifest_b.clone(),
+            home_dir: home_b.clone(),
+            fetcher_path: "",
+        }
+        let imp1 = import_team_bundle(opts_b, raw_bundle)?
+        assert imp1.added_skills == 1u64
+        assert imp1.added_mcps == 1u64
+        assert imp1.restored_files == 1u64
+        assert imp1.restored_profiles == 1u64
+        let restored_md = std.path.join(std.path.join(std.path.join(home_b, "packages"), "my-custom-skill"), "SKILL.md")
+        assert (std.sys.Fs.read_text(restored_md)?).contains("Updated review flow")
+
+        // Re-importing the same bundle skips duplicates cleanly
+        let imp2 = import_team_bundle(opts_b, raw_bundle)?
+        assert imp2.added_skills == 0u64
+        assert imp2.added_mcps == 0u64
+        assert imp2.skipped_existing == 2u64
+
+        // 5. CLI parsing for new & bundle
+        assert parse_cli(["new", "perf-audit", "--description", "Perf checks"])?.cmd == .NewSkill {
+            name: "perf-audit",
+            description: "Perf checks",
+        }
+        assert parse_cli(["bundle", "export", "out.json"])?.cmd == .BundleExport { out_path: "out.json" }
+        assert parse_cli(["bundle", "import", "out.json"])?.cmd == .BundleImport { path: "out.json" }
+    }
+}

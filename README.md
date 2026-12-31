@@ -104,14 +104,21 @@ sweat add github:anomalyco/blood@dev/skills/blood
 sweat validate
 sweat audit
 sweat check
+sweat lock && sweat verify
 sweat sync claude --dry-run
 
-# 5. Sync to Claude Code, Codex, OpenCode, Qwen Code, or every detected agent globally
+# 5. Author local skills, switch Workspace Profiles, or share secret-scrubbed Team Bundles
+sweat new my-skill --description "Project workflow"
+sweat profile save backend-stack
+sweat bundle export team.sweat-bundle.json
+sweat bundle import team.sweat-bundle.json
+
+# 6. Sync to Claude Code, Codex, OpenCode, Qwen Code, or every detected agent globally
 sweat sync claude
 sweat sync codex
 sweat sync --global
 
-# 6. Open the local dark-mode Web UI (http://localhost:3333)
+# 7. Open the local dark-mode Web UI (http://localhost:3333) with live SKILL.md editing
 sweat ui
 ```
 

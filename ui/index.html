@@ -272,6 +272,9 @@
               </svg>
               <span>Refresh</span>
             </button>
+            <button type="button" id="btn-new-skill" class="btn btn-secondary" title="Scaffold a new agentskills.io-compliant local skill">
+              <span>+ New Skill</span>
+            </button>
             <button type="button" id="btn-quick-add" class="btn btn-primary">
               <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <line x1="12" y1="5" x2="12" y2="19"></line>
@@ -319,6 +322,13 @@
             <button type="button" id="btn-profile-save" class="btn btn-ghost btn-sm" title="Save currently enabled skills, instructions, and MCPs as a reusable profile">
               <span>+ Save Current as Profile</span>
             </button>
+            <button type="button" id="btn-bundle-export" class="btn btn-ghost btn-sm" title="Export a portable, secret-scrubbed .sweat-bundle.json for your team">
+              <span>Export Bundle</span>
+            </button>
+            <button type="button" id="btn-bundle-import" class="btn btn-ghost btn-sm" title="Import a .sweat-bundle.json without duplicating existing items">
+              <span>Import Bundle</span>
+            </button>
+            <input type="file" id="bundle-file-input" accept=".json,application/json" hidden />
           </div>
         </div>
 
@@ -1565,6 +1575,10 @@
           <button type="button" class="segment-btn is-active" data-drawer-mode="formatted">Rendered</button>
           <button type="button" class="segment-btn" data-drawer-mode="raw">Raw</button>
         </div>
+
+        <button type="button" id="btn-drawer-edit" class="btn btn-secondary btn-sm" title="Edit Markdown file directly" hidden>
+          <span class="btn-label">Edit</span>
+        </button>
 
         <button type="button" id="btn-drawer-copy" class="btn btn-secondary btn-sm" title="Copy raw content">
           <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
