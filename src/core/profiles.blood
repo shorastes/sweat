@@ -1,0 +1,320 @@
+namespace sweat.core
+
+/// A saved Workspace Profile capturing which skills, instructions, and MCP servers are active.
+/// Stored under `<home>/workspace-profiles/<name>.json` so switching stacks takes one click.
+@derive(std.Json, Eq, Show)
+pub struct WorkspaceProfile {
+    pub name: str
+    pub description: str = ""
+    pub created_at: str = ""
+    pub updated_at: str = ""
+    pub enabled_skills: Vec<str> = []
+    pub enabled_instructions: Vec<str> = []
+    pub enabled_mcps: Vec<str> = []
+}
+
+/// Result returned when applying a saved Workspace Profile onto the active manifest.
+@derive(std.Json, Eq, Show)
+pub struct ProfileApplyResult {
+    pub name: str
+    pub enabled_count: u64
+    pub disabled_count: u64
+    pub missing_items: Vec<str>
+}
+
+pub fn workspace_profiles_dir(home: str) -> str {
+    std.path.join(normalize_slashes(home.trim()), "workspace-profiles")
+}
+
+priv const PROFILE_LOWER: str = "abcdefghijklmnopqrstuvwxyz"
+priv const PROFILE_DIGITS: str = "0123456789"
+
+priv fn sanitize_profile_name(raw: str) -> str {
+    let trimmed = raw.trim()
+    let out = ""
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            let idx = (b - 97u8).to_u64()
+            out.push(PROFILE_LOWER[idx..(idx + 1u64)])
+        } else if b >= 65u8 && b <= 90u8 {
+            let idx = (b - 65u8).to_u64()
+            out.push(PROFILE_LOWER[idx..(idx + 1u64)])
+        } else if b >= 48u8 && b <= 57u8 {
+            let idx = (b - 48u8).to_u64()
+            out.push(PROFILE_DIGITS[idx..(idx + 1u64)])
+        } else if b == 45u8 || b == 32u8 || b == 46u8 || b == 47u8 {
+            out.push("-")
+        } else if b == 95u8 {
+            out.push("_")
+        }
+    }
+    out.trim()
+}
+
+priv fn profile_file_path(home: str, raw_name: str) -> str fails { CoreError } {
+    let name = sanitize_profile_name(raw_name)
+    if name.is_empty() || name.len() > 64u64 {
+        fail .InvalidArgs { message: "profile name must be 1-64 characters ([a-z0-9-_])" }
+    }
+    std.path.join(workspace_profiles_dir(home), "$name.json")
+}
+
+priv fn profile_read_text_opt(p: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(p)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn profile_vec_contains(xs: Vec<str>, needle: str) -> bool {
+    for x in xs {
+        if x == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Lists all saved Workspace Profiles under `<home>/workspace-profiles/`.
+pub fn list_workspace_profiles(
+    home: str,
+) -> Vec<WorkspaceProfile> needs { std.sys.Fs } {
+    let dir = workspace_profiles_dir(home)
+    let list_res = try std.sys.Fs.list(dir)
+    let .Ok(entries) = list_res else { return [] }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name.ends_with(".json") {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort_by { a, b => std.Ord.cmp(a, b) }
+    let out: Vec<WorkspaceProfile> = []
+    for fname in names {
+        let full = std.path.join(dir, fname)
+        if profile_read_text_opt(full) is .Some(raw) {
+            let parsed_opt: Option<WorkspaceProfile> = try {
+                .Some(std.json.decode<WorkspaceProfile>(raw)?)
+            } catch {
+                std.json.Bad { .. } => .None
+            }
+            if parsed_opt is .Some(prof) {
+                out.push(prof)
+            }
+        }
+    }
+    out
+}
+
+/// Snapshots the active manifest's enabled skills, instructions, and MCP servers into a named Workspace Profile.
+pub fn save_workspace_profile(
+    opts: GlobalOpts,
+    raw_name: str,
+    description: str = "",
+) -> WorkspaceProfile needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { CoreError } {
+    let home = resolve_home_dir(opts)?
+    let name = sanitize_profile_name(raw_name)
+    let path = profile_file_path(home, raw_name)?
+    let dir = workspace_profiles_dir(home)
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => fail .Io { message: "failed to create profiles dir $dir" }
+    }
+    let manifest_path = normalize_slashes(opts.manifest_path.trim())
+    let manifest = if path_exists(manifest_path) {
+        read_manifest_file(manifest_path)?
+    } else {
+        default_manifest()
+    }
+    let now = now_rfc3339()
+
+    let created_at = if path_exists(path) {
+        if profile_read_text_opt(path) is .Some(raw) {
+            let prev_opt: Option<WorkspaceProfile> = try {
+                .Some(std.json.decode<WorkspaceProfile>(raw)?)
+            } catch {
+                std.json.Bad { .. } => .None
+            }
+            match prev_opt {
+                .Some(prev) if !prev.created_at.is_empty() => prev.created_at,
+                _ => now.clone(),
+            }
+        } else {
+            now.clone()
+        }
+    } else {
+        now.clone()
+    }
+
+    let enabled_skills: Vec<str> = []
+    for sk in manifest.skills {
+        if sk.enabled {
+            enabled_skills.push(sk.id.clone())
+        }
+    }
+    let enabled_instructions: Vec<str> = []
+    for inst in manifest.instructions {
+        if inst.enabled {
+            enabled_instructions.push(inst.id.clone())
+        }
+    }
+    let enabled_mcps: Vec<str> = []
+    for srv in manifest.mcp_servers {
+        if srv.enabled {
+            enabled_mcps.push(srv.id.clone())
+        }
+    }
+
+    let prof = WorkspaceProfile {
+        name: name,
+        description: description.trim(),
+        created_at: created_at,
+        updated_at: now,
+        enabled_skills: enabled_skills,
+        enabled_instructions: enabled_instructions,
+        enabled_mcps: enabled_mcps,
+    }
+    let raw_json = std.json.encode<WorkspaceProfile>(prof)
+    let pretty = std.json.format_pretty(raw_json) catch { std.json.Bad { .. } => raw_json }
+    std.sys.write_text(path, "$pretty\n") catch {
+        std.sys.IoError { .. } => fail .Io { message: "failed to write profile $path" }
+    }
+    prof
+}
+
+/// Applies a saved Workspace Profile onto the active manifest (enabling items in the profile and
+/// disabling items outside it without uninstalling any package).
+pub fn apply_workspace_profile(
+    opts: GlobalOpts,
+    raw_name: str,
+) -> ProfileApplyResult needs { std.sys.Fs, std.sys.Env } fails { CoreError } {
+    let home = resolve_home_dir(opts)?
+    let path = profile_file_path(home, raw_name)?
+    let .Some(raw) = profile_read_text_opt(path) else {
+        fail .NotFound { message: "workspace profile '$raw_name' not found" }
+    }
+    let prof = std.json.decode<WorkspaceProfile>(raw) catch {
+        std.json.Bad { .. } => fail .InvalidArgs { message: "corrupt workspace profile '$raw_name'" }
+    }
+
+    let manifest_path = normalize_slashes(opts.manifest_path.trim())
+    let manifest = if path_exists(manifest_path) {
+        read_manifest_file(manifest_path)?
+    } else {
+        default_manifest()
+    }
+
+    let enabled_count: u64 = 0u64
+    let disabled_count: u64 = 0u64
+    let missing_items: Vec<str> = []
+
+    let new_skills: Vec<sweat.types.PackageItem> = []
+    for sk in manifest.skills {
+        let want = profile_vec_contains(prof.enabled_skills, sk.id)
+        if want { enabled_count += 1u64 } else { disabled_count += 1u64 }
+        new_skills.push(sweat.types.PackageItem {
+            id: sk.id.clone(),
+            kind: sk.kind.clone(),
+            source: sk.source.clone(),
+            git_ref: sk.git_ref.clone(),
+            path: sk.path.clone(),
+            entrypoint: sk.entrypoint.clone(),
+            enabled: want,
+            description: sk.description.clone(),
+            targets: sk.targets.clone(),
+        })
+    }
+    for want_id in prof.enabled_skills {
+        let found = for sk in manifest.skills {
+            if sk.id == want_id { break true }
+        } else {
+            false
+        }
+        if !found {
+            missing_items.push("skill:$want_id")
+        }
+    }
+
+    let new_instructions: Vec<sweat.types.PackageItem> = []
+    for inst in manifest.instructions {
+        let want = profile_vec_contains(prof.enabled_instructions, inst.id)
+        if want { enabled_count += 1u64 } else { disabled_count += 1u64 }
+        new_instructions.push(sweat.types.PackageItem {
+            id: inst.id.clone(),
+            kind: inst.kind.clone(),
+            source: inst.source.clone(),
+            git_ref: inst.git_ref.clone(),
+            path: inst.path.clone(),
+            entrypoint: inst.entrypoint.clone(),
+            enabled: want,
+            description: inst.description.clone(),
+            targets: inst.targets.clone(),
+        })
+    }
+    for want_id in prof.enabled_instructions {
+        let found = for inst in manifest.instructions {
+            if inst.id == want_id { break true }
+        } else {
+            false
+        }
+        if !found {
+            missing_items.push("instruction:$want_id")
+        }
+    }
+
+    let new_mcps: Vec<sweat.types.McpServer> = []
+    for srv in manifest.mcp_servers {
+        let want = profile_vec_contains(prof.enabled_mcps, srv.id)
+        if want { enabled_count += 1u64 } else { disabled_count += 1u64 }
+        new_mcps.push(sweat.types.McpServer {
+            id: srv.id.clone(),
+            command: srv.command.clone(),
+            args: srv.args.clone(),
+            env: srv.env.clone(),
+            url: srv.url.clone(),
+            enabled: want,
+            description: srv.description.clone(),
+            headers: srv.headers.clone(),
+            env_vars: srv.env_vars.clone(),
+            targets: srv.targets.clone(),
+        })
+    }
+    for want_id in prof.enabled_mcps {
+        let found = for srv in manifest.mcp_servers {
+            if srv.id == want_id { break true }
+        } else {
+            false
+        }
+        if !found {
+            missing_items.push("mcp:$want_id")
+        }
+    }
+
+    manifest.instructions = new_instructions
+    manifest.skills = new_skills
+    manifest.mcp_servers = new_mcps
+    write_manifest_file(manifest_path, manifest)?
+
+    ProfileApplyResult {
+        name: prof.name,
+        enabled_count: enabled_count,
+        disabled_count: disabled_count,
+        missing_items: missing_items,
+    }
+}
+
+/// Deletes a saved Workspace Profile by name.
+pub fn delete_workspace_profile(
+    home: str,
+    raw_name: str,
+) needs { std.sys.Fs } fails { CoreError } {
+    let path = profile_file_path(home, raw_name)?
+    if !path_exists(path) {
+        fail .NotFound { message: "workspace profile '$raw_name' not found" }
+    }
+    std.sys.Fs.remove(path) catch {
+        std.sys.IoError { .. } => fail .Io { message: "failed to remove profile $path" }
+    }
+}

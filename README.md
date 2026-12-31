@@ -255,9 +255,12 @@ All CLI commands support `--manifest <path>`, `--home <dir>`, `--fetcher <path>`
 - `sweat categories` — List all registry categories with entry counts.
 - `sweat add <source>` — Install by registry ID or direct GitHub source (`github:owner/repo[@ref][/path]`).
 - `sweat list` — Show all declared items with source, ref, targets, and `enabled` status.
-- `sweat detect` — Auto-detect all 13 supported coding agents across project and global roots.
-- `sweat import <agent> [--no-sync]` — Import skills & MCP servers from an existing agent (e.g. `claude-code`, `codex`, `opencode`) into `~/.sweat/global.yaml`.
-- `sweat sync <target>` / `sweat sync --global [target]` — Export enabled, target-matched items to native project or machine-global configs.
+- `sweat detect` — Auto-detect all 14 supported coding agents across project and global roots.
+- `sweat import <agent|all> [--no-sync]` — Import skills & MCP servers from an existing agent (or `all` detected agents) into `~/.sweat/global.yaml`.
+- `sweat validate` / `sweat audit` / `sweat check` — Validate `agentskills.io` frontmatter, scan OWASP Agentic Skills risks, compute Boot Token Budget & detect 14-harness drift.
+- `sweat lock` / `sweat verify` — Generate and verify deterministic SHA-256 content hashes in `sweat.lock` (detects tampering or missing files).
+- `sweat profile list | save <name> | use <name> | delete <name>` — Snapshot and switch Workspace Profiles (`~/.sweat/workspace-profiles/`) in 1 click.
+- `sweat sync <target> [--dry-run]` / `sweat sync --global [target] [--dry-run]` — Preview or export enabled, target-matched items to native project or machine-global configs.
 
 ### MCP Gateway Commands
 - `sweat mcp search [query] [--refresh] [--global]` — Discover & search tools across enabled MCP servers (cached in `mcp_tools_cache`).

@@ -1629,3 +1629,36 @@ test "ui api GET /api/audit and GET /api/sync/plan return health report and dry-
         }
     }
 }
+
+test "ui api profiles CRUD and SHA-256 lockfile generate/verify work end-to-end" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-ui-p1-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cfg = setup_fixture_workspace(tmp.path())?
+
+        provide { SweatUiApp(cfg) } {
+            // 1. Save, list, apply, and delete a workspace profile
+            let r_save = http.call(.Post, "/api/profiles/save", "Content-Type: application/json", "{\"name\":\"focus\",\"description\":\"Core stack\"}")
+            assert r_save.status == 200u16
+            let r_list = http.call(.Get, "/api/profiles")
+            assert r_list.status == 200u16
+            assert (response_body_text(r_list)?).contains("\"focus\"")
+
+            let r_apply = http.call(.Post, "/api/profiles/apply", "Content-Type: application/json", "{\"name\":\"focus\"}")
+            assert r_apply.status == 200u16
+            let r_del = http.call(.Post, "/api/profiles/delete", "Content-Type: application/json", "{\"name\":\"focus\"}")
+            assert r_del.status == 200u16
+
+            // 2. Generate and verify SHA-256 lockfile
+            let r_lock = http.call(.Post, "/api/lock", "Content-Type: application/json", "{}")
+            assert r_lock.status == 200u16
+            let lock_body = response_body_text(r_lock)?
+            assert lock_body.contains("\"sha256\"")
+
+            let r_ver = http.call(.Get, "/api/lock/verify")
+            assert r_ver.status == 200u16
+            let ver_body = response_body_text(r_ver)?
+            assert ver_body.contains("\"verified\":true")
+        }
+    }
+}

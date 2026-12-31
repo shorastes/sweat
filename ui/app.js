@@ -6847,6 +6847,211 @@
             .join("")}</tbody></table>`;
       }
     }
+    if (state.auditTab === "lockfile") {
+      renderLockfileTab();
+    }
+  }
+
+  // ------------------------------------------------------------------------
+  // P1: Workspace Profiles, SHA-256 Lockfile & Import All Detected
+  // ------------------------------------------------------------------------
+  let p1Profiles = [];
+  let p1LockReport = null;
+
+  async function loadWorkspaceProfiles() {
+    try {
+      const data = await apiRequest("/api/profiles");
+      p1Profiles = Array.isArray(data.profiles) ? data.profiles : [];
+      renderProfilesBar();
+    } catch (_err) {
+      // Non-fatal
+    }
+  }
+
+  function renderProfilesBar() {
+    const sel = document.getElementById("profile-select");
+    const btnApply = document.getElementById("btn-profile-apply");
+    const btnDel = document.getElementById("btn-profile-delete");
+    if (!sel) return;
+    const prev = sel.value;
+    if (!p1Profiles.length) {
+      sel.innerHTML = `<option value="">No saved profiles yet</option>`;
+      if (btnApply) btnApply.disabled = true;
+      if (btnDel) btnDel.disabled = true;
+      return;
+    }
+    sel.innerHTML = p1Profiles
+      .map(
+        (p) =>
+          `<option value="${escapeHtml(p.name)}">${escapeHtml(p.name)} (${(p.enabled_skills || []).length}s · ${(p.enabled_instructions || []).length}i · ${(p.enabled_mcps || []).length}m)</option>`
+      )
+      .join("");
+    if (prev && p1Profiles.some((p) => p.name === prev)) sel.value = prev;
+    if (btnApply) btnApply.disabled = false;
+    if (btnDel) btnDel.disabled = false;
+  }
+
+  async function saveCurrentAsProfile() {
+    const name = window.prompt("Profile name (e.g. backend-rust, frontend-react, minimal):");
+    if (!name || !name.trim()) return;
+    const desc = window.prompt("Optional short description:", "") || "";
+    try {
+      const prof = await apiRequest("/api/profiles/save", {
+        method: "POST",
+        body: { name: name.trim(), description: desc.trim() },
+      });
+      await loadWorkspaceProfiles();
+      const sel = document.getElementById("profile-select");
+      if (sel && prof && prof.name) sel.value = prof.name;
+      showToast({
+        title: `Profile "${prof.name}" saved`,
+        detail: `${(prof.enabled_skills || []).length} skills, ${(prof.enabled_instructions || []).length} instructions, ${(prof.enabled_mcps || []).length} MCPs`,
+        type: "success",
+      });
+    } catch (err) {
+      showToast({ title: "Save profile failed", detail: err.rawMessage || err.message, type: "error" });
+    }
+  }
+
+  async function applySelectedProfile() {
+    const sel = document.getElementById("profile-select");
+    const name = sel && sel.value;
+    if (!name) return;
+    try {
+      const res = await apiRequest("/api/profiles/apply", { method: "POST", body: { name } });
+      await loadWorkspaceData();
+      loadAudit({ silent: true });
+      showToast({
+        title: `Switched to profile "${res.name}"`,
+        detail: `${res.enabled_count} active · ${res.disabled_count} inactive${(res.missing_items || []).length ? ` · ${res.missing_items.length} not installed` : ""}`,
+        type: "success",
+      });
+    } catch (err) {
+      showToast({ title: "Apply profile failed", detail: err.rawMessage || err.message, type: "error" });
+    }
+  }
+
+  async function deleteSelectedProfile() {
+    const sel = document.getElementById("profile-select");
+    const name = sel && sel.value;
+    if (!name) return;
+    if (!window.confirm(`Delete workspace profile "${name}"?`)) return;
+    try {
+      await apiRequest("/api/profiles/delete", { method: "POST", body: { name } });
+      await loadWorkspaceProfiles();
+      showToast({ title: `Deleted profile "${name}"`, type: "info" });
+    } catch (err) {
+      showToast({ title: "Delete profile failed", detail: err.rawMessage || err.message, type: "error" });
+    }
+  }
+
+  async function loadLockVerify({ silent = false } = {}) {
+    try {
+      p1LockReport = await apiRequest("/api/lock/verify");
+      const badge = document.getElementById("audit-count-lockfile");
+      if (badge && p1LockReport) {
+        if (!p1LockReport.lockfile_exists) badge.textContent = "none";
+        else if (p1LockReport.verified) badge.textContent = "OK";
+        else badge.textContent = `${(p1LockReport.modified_count || 0) + (p1LockReport.missing_count || 0) + (p1LockReport.unlocked_count || 0)}!`;
+      }
+      if (state.auditTab === "lockfile") renderLockfileTab();
+    } catch (err) {
+      if (!silent) showToast({ title: "Lockfile verify failed", detail: err.rawMessage || err.message, type: "error" });
+    }
+  }
+
+  async function generateLockfileNow() {
+    try {
+      const rep = await apiRequest("/api/lock", { method: "POST", body: {} });
+      await loadLockVerify({ silent: true });
+      showToast({
+        title: `Locked ${rep.locked_count} package(s)`,
+        detail: rep.lockfile_path,
+        type: "success",
+      });
+    } catch (err) {
+      showToast({ title: "Lockfile generation failed", detail: err.rawMessage || err.message, type: "error" });
+    }
+  }
+
+  function renderLockfileTab() {
+    if (!dom.auditContent) return;
+    const r = p1LockReport;
+    if (!r) {
+      dom.auditContent.innerHTML = `<div class="audit-finding-card">Loading SHA-256 lockfile status...</div>`;
+      loadLockVerify({ silent: false });
+      return;
+    }
+    const statusBadge = !r.lockfile_exists
+      ? `<span class="sev-badge sev-medium">NO LOCKFILE</span>`
+      : r.verified
+        ? `<span class="sev-badge sev-ok">VERIFIED</span>`
+        : `<span class="sev-badge sev-high">DRIFT / TAMPERED</span>`;
+    const items = Array.isArray(r.items) ? r.items : [];
+    const summaryHtml = `<div class="lockfile-summary-bar">
+      <div class="audit-finding-badges">
+        ${statusBadge}
+        <span class="mono">${escapeHtml(r.lockfile_path || "sweat.lock")}</span>
+        <span class="mono muted-xs">ok: ${r.ok_count || 0} · modified: ${r.modified_count || 0} · missing: ${r.missing_count || 0} · unlocked: ${r.unlocked_count || 0}</span>
+      </div>
+      <div class="sync-plan-actions">
+        <button type="button" class="btn btn-primary btn-sm" id="btn-lock-gen-inline">Lock SHA-256</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-lock-verify-inline">Re-verify</button>
+      </div>
+    </div>`;
+    const tableHtml = items.length
+      ? `<table class="audit-skill-table">
+          <thead><tr><th>Package</th><th>Kind</th><th>Status</th><th>SHA-256</th><th>Files</th></tr></thead>
+          <tbody>${items
+            .map((it) => {
+              const sev = it.status === "ok" ? "sev-ok" : it.status === "unlocked" ? "sev-medium" : "sev-high";
+              const hash = it.actual_sha256 || it.expected_sha256 || "—";
+              return `<tr>
+                <td class="mono"><strong>${escapeHtml(it.id)}</strong></td>
+                <td><span class="kind-badge">${escapeHtml(it.kind)}</span></td>
+                <td><span class="sev-badge ${sev}">${escapeHtml(it.status.toUpperCase())}</span></td>
+                <td class="mono lock-hash" title="${escapeHtml(hash)}">${escapeHtml(hash.slice(0, 16))}${hash.length > 16 ? "…" : ""}</td>
+                <td class="mono">${it.file_count || 0}</td>
+              </tr>`;
+            })
+            .join("")}</tbody></table>`
+      : `<div class="audit-finding-card">No installed packages to lock yet.</div>`;
+    dom.auditContent.innerHTML = summaryHtml + tableHtml;
+    const gBtn = document.getElementById("btn-lock-gen-inline");
+    const vBtn = document.getElementById("btn-lock-verify-inline");
+    if (gBtn) gBtn.addEventListener("click", generateLockfileNow);
+    if (vBtn) vBtn.addEventListener("click", () => loadLockVerify({ silent: false }));
+  }
+
+  async function importAllDetectedAgents() {
+    const btn = document.getElementById("btn-import-all-agents");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiRequest("/api/import", { method: "POST", body: { target: "all" } });
+      await Promise.allSettled([loadWorkspaceData(), loadDetectedAgents({ silent: true }), loadAudit({ silent: true })]);
+      showToast({
+        title: "Imported from all detected agents",
+        detail: `${res.skills_imported || 0} skill(s) and ${res.mcps_imported || 0} MCP server(s) imported into Sweat Global.`,
+        type: "success",
+      });
+    } catch (err) {
+      showToast({ title: "Bulk import failed", detail: err.rawMessage || err.message, type: "error" });
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function bindP1Controls() {
+    const bSave = document.getElementById("btn-profile-save");
+    const bApply = document.getElementById("btn-profile-apply");
+    const bDel = document.getElementById("btn-profile-delete");
+    const bLock = document.getElementById("btn-audit-lock");
+    const bImpAll = document.getElementById("btn-import-all-agents");
+    if (bSave) bSave.addEventListener("click", saveCurrentAsProfile);
+    if (bApply) bApply.addEventListener("click", applySelectedProfile);
+    if (bDel) bDel.addEventListener("click", deleteSelectedProfile);
+    if (bLock) bLock.addEventListener("click", generateLockfileNow);
+    if (bImpAll) bImpAll.addEventListener("click", importAllDetectedAgents);
   }
 
   // ------------------------------------------------------------------------
@@ -6854,6 +7059,7 @@
   // ------------------------------------------------------------------------
   async function init() {
     bindEvents();
+    bindP1Controls();
     renderSyncView();
     renderAgentsView();
     renderAgentsLog();
@@ -6873,6 +7079,8 @@
       });
     }
     loadAudit({ silent: true });
+    loadWorkspaceProfiles();
+    loadLockVerify({ silent: true });
 
     // Silently prefetch harness runs so sidebar Harness badge is live
     if (!state.harness.loaded && !state.harness.loading && !state.harness.runsLoaded) {

@@ -58,6 +58,19 @@ pub enum Command {
     Validate
     Audit
     Check
+    Lock
+    Verify
+    ProfileList
+    ProfileSave {
+        name: str
+        description: str
+    }
+    ProfileUse {
+        name: str
+    }
+    ProfileDelete {
+        name: str
+    }
     Sync {
         target: str
         dry_run: bool = false
@@ -269,12 +282,18 @@ COMMANDS:
   categories                 List all registry categories and their entry counts
   add <source>               Install a registry ID, github:owner/repo[@ref][/path], or npm:/pypi:/docker:/remote: MCP
   list                       List all items in sweat.yaml with active/inactive status
-  import <agent> [--no-sync] Import skills and MCPs from an existing agent into ~/.sweat/global.yaml
+  import <agent|all> [--no-sync] Import skills and MCPs from an agent (or all detected) into ~/.sweat/global.yaml
   detect                     Auto-detect installed/configured agents and their items
-  sync <target>              Export enabled items to a target agent's native config
-  sync --global [target]     Sync ~/.sweat/global.yaml to all detected agents (or one target)
+  validate                   Validate skills against agentskills.io spec (frontmatter & progressive disclosure)
+  audit                      Scan skills, scripts, instructions & MCPs for OWASP Agentic risks
+  check                      Run full health report (spec + security + boot token budget + 14-harness drift)
+  lock                       Generate/update sweat.lock with deterministic SHA-256 package hashes
+  verify                     Verify installed packages against sweat.lock (detects tampering or missing files)
+  profile list|save|use|delete Manage Workspace Profiles (~/.sweat/workspace-profiles/) to switch stacks in 1 click
+  sync <target> [--dry-run]  Export enabled items to a target agent's native config
+  sync --global [target] [--dry-run] Sync ~/.sweat/global.yaml to all detected agents (or one target)
                              Targets: opencode, codex, claude, antigravity, hermes, cursor,
-                             grok, zcode, windsurf, copilot, gemini, cline
+                             grok, zcode, windsurf, copilot, gemini, cline, harness, qwen
   mcp search [query]         Search tools across enabled MCP servers (use --refresh to re-probe)
   mcp inspect <server>/<tool> Inspect full description and JSON inputSchema of an MCP tool
   mcp call <server>/<tool>   Invoke an upstream MCP tool (pass JSON object via --args '<json>')
@@ -1132,13 +1151,14 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
     if sub == "import" {
         if positionals.len() != 2 {
             fail .InvalidArgs {
-                message: "usage: sweat import <agent> [--no-sync] (supported: ${sweat.adapters.SUPPORTED_TARGETS_LIST})",
+                message: "usage: sweat import <agent|all> [--no-sync] (supported: all, ${sweat.adapters.SUPPORTED_TARGETS_LIST})",
             }
         }
-        let agent = sweat.adapters.canonical_target(positionals[1])
+        let raw_agent = to_ascii_lower(positionals[1].trim())
+        let agent = if raw_agent == "all" { "all" } else { sweat.adapters.canonical_target(positionals[1]) }
         if agent.is_empty() {
             fail .InvalidArgs {
-                message: "unsupported import target '${positionals[1]}' (expected one of: ${sweat.adapters.SUPPORTED_TARGETS_LIST})",
+                message: "unsupported import target '${positionals[1]}' (expected all or one of: ${sweat.adapters.SUPPORTED_TARGETS_LIST})",
             }
         }
         return ParsedCli { opts, cmd: .Import { agent, no_sync: import_no_sync } }
@@ -1166,6 +1186,57 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
             fail .InvalidArgs { message: "'sweat check' takes no positional arguments" }
         }
         return ParsedCli { opts, cmd: .Check }
+    }
+    if sub == "lock" {
+        if positionals.len() > 1 {
+            fail .InvalidArgs { message: "'sweat lock' takes no positional arguments" }
+        }
+        return ParsedCli { opts, cmd: .Lock }
+    }
+    if sub == "verify" {
+        if positionals.len() > 1 {
+            fail .InvalidArgs { message: "'sweat verify' takes no positional arguments" }
+        }
+        return ParsedCli { opts, cmd: .Verify }
+    }
+    if sub == "profile" || sub == "profiles" {
+        if positionals.len() < 2 {
+            return ParsedCli { opts, cmd: .ProfileList }
+        }
+        let psub = positionals[1]
+        if psub == "list" || psub == "ls" {
+            return ParsedCli { opts, cmd: .ProfileList }
+        }
+        if psub == "save" {
+            if positionals.len() < 3 {
+                fail .InvalidArgs { message: "usage: sweat profile save <name> [description...]" }
+            }
+            let desc = if positionals.len() > 3 {
+                std.text.join(positionals.slice(3, positionals.len()), " ")
+            } else {
+                harness_description
+            }
+            return ParsedCli {
+                opts,
+                cmd: .ProfileSave {
+                    name: positionals[2].clone(),
+                    description: desc,
+                },
+            }
+        }
+        if psub == "use" || psub == "apply" {
+            if positionals.len() != 3 {
+                fail .InvalidArgs { message: "usage: sweat profile use <name>" }
+            }
+            return ParsedCli { opts, cmd: .ProfileUse { name: positionals[2].clone() } }
+        }
+        if psub == "delete" || psub == "rm" {
+            if positionals.len() != 3 {
+                fail .InvalidArgs { message: "usage: sweat profile delete <name>" }
+            }
+            return ParsedCli { opts, cmd: .ProfileDelete { name: positionals[2].clone() } }
+        }
+        fail .InvalidArgs { message: "unknown 'profile' subcommand '$psub' (expected: list, save, use, delete)" }
     }
 
     fail .InvalidArgs { message: "unknown command '$sub' (run 'sweat --help')" }
@@ -2041,6 +2112,91 @@ priv fn cmd_sync_global(opts: GlobalOpts, target: str, dry_run: bool) needs { st
     }
 }
 
+priv fn cmd_lock(opts: GlobalOpts) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { CoreError } {
+    let report = generate_lockfile(opts)?
+    if opts.json {
+        write_json_envelope("lock", std.json.encode(report))?
+        return
+    }
+    write_stdout("Locked ${report.locked_count} package(s) -> ${report.lockfile_path}\n")?
+    for e in report.entries {
+        let short_hash = if e.sha256.len() >= 12u64 { e.sha256[0u64..12u64].clone() } else { e.sha256.clone() }
+        write_stdout("  [${e.kind}] ${e.id}  sha256:$short_hash  (${e.file_count} files, ${e.total_bytes} B)\n")?
+    }
+    if !report.skipped_missing.is_empty() {
+        write_stdout("Skipped missing packages: ${std.text.join(report.skipped_missing, ", ")}\n")?
+    }
+}
+
+priv fn cmd_verify(opts: GlobalOpts) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { CoreError } {
+    let report = verify_lockfile(opts)?
+    if opts.json {
+        write_json_envelope("verify", std.json.encode(report))?
+        return
+    }
+    if !report.lockfile_exists {
+        write_stdout("No lockfile found at ${report.lockfile_path}. Run `sweat lock` to create one.\n")?
+        return
+    }
+    let state_lbl = if report.verified { "VERIFIED" } else { "INTEGRITY ISSUES DETECTED" }
+    write_stdout("Sweat Lockfile Verification: $state_lbl (${report.lockfile_path})\n")?
+    write_stdout("  ok: ${report.ok_count} | modified: ${report.modified_count} | missing: ${report.missing_count} | unlocked: ${report.unlocked_count}\n")?
+    for it in report.items {
+        if it.status != "ok" {
+            write_stdout("  [${it.status}] ${it.kind}:${it.id}\n")?
+        }
+    }
+}
+
+priv fn cmd_profile_list(opts: GlobalOpts) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { CoreError } {
+    let home = resolve_home_dir(opts)?
+    let profiles = list_workspace_profiles(home)
+    if opts.json {
+        write_json_envelope("profile.list", std.json.encode(profiles))?
+        return
+    }
+    if profiles.is_empty() {
+        write_stdout("No workspace profiles saved yet. Run `sweat profile save <name>` to snapshot your active stack.\n")?
+        return
+    }
+    write_stdout("Saved Workspace Profiles (${profiles.len()}):\n")?
+    for p in profiles {
+        let desc = if p.description.is_empty() { "" } else { " — ${p.description}" }
+        write_stdout("  ${p.name} (${p.enabled_skills.len()} skills, ${p.enabled_instructions.len()} instructions, ${p.enabled_mcps.len()} mcps)$desc\n")?
+    }
+}
+
+priv fn cmd_profile_save(opts: GlobalOpts, name: str, description: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { CoreError } {
+    let prof = save_workspace_profile(opts, name, description)?
+    if opts.json {
+        write_json_envelope("profile.save", std.json.encode(prof))?
+        return
+    }
+    write_stdout("Saved workspace profile '${prof.name}' (${prof.enabled_skills.len()} skills, ${prof.enabled_instructions.len()} instructions, ${prof.enabled_mcps.len()} mcps)\n")?
+}
+
+priv fn cmd_profile_use(opts: GlobalOpts, name: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { CoreError } {
+    let res = apply_workspace_profile(opts, name)?
+    if opts.json {
+        write_json_envelope("profile.use", std.json.encode(res))?
+        return
+    }
+    write_stdout("Applied workspace profile '${res.name}': ${res.enabled_count} active, ${res.disabled_count} inactive.\n")?
+    if !res.missing_items.is_empty() {
+        write_stdout("  Not installed locally: ${std.text.join(res.missing_items, ", ")}\n")?
+    }
+}
+
+priv fn cmd_profile_delete(opts: GlobalOpts, name: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { CoreError } {
+    let home = resolve_home_dir(opts)?
+    delete_workspace_profile(home, name)?
+    if opts.json {
+        write_json_envelope("profile.delete", "{\"deleted\":true,\"name\":${std.json.encode(name)}}")?
+        return
+    }
+    write_stdout("Deleted workspace profile '$name'.\n")?
+}
+
 priv fn cmd_audit_report(opts: GlobalOpts, mode: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { CoreError } {
     let report = run_workspace_audit(opts)?
     if opts.json {
@@ -2409,6 +2565,12 @@ priv fn dispatch(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Proces
         .Validate => cmd_audit_report(opts, "validate")?,
         .Audit => cmd_audit_report(opts, "audit")?,
         .Check => cmd_audit_report(opts, "check")?,
+        .Lock => cmd_lock(opts)?,
+        .Verify => cmd_verify(opts)?,
+        .ProfileList => cmd_profile_list(opts)?,
+        .ProfileSave { name, description } => cmd_profile_save(opts, name, description)?,
+        .ProfileUse { name } => cmd_profile_use(opts, name)?,
+        .ProfileDelete { name } => cmd_profile_delete(opts, name)?,
         .Sync { target, dry_run } => cmd_sync(opts, target, dry_run)?,
         .SyncGlobal { target, dry_run } => cmd_sync_global(opts, target, dry_run)?,
         .McpSearch { query, refresh, global_scope } => cmd_mcp_search(opts, query, refresh, global_scope)?,

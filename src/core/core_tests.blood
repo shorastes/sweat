@@ -1870,3 +1870,129 @@ test "workspace audit validates agentskills.io, scans OWASP risks, detects drift
         assert run_cli(["--home", home_dir.clone(), "--manifest", manifest_path.clone(), "--json", "sync", "claude", "--dry-run"]) == 0u8
     }
 }
+
+test "lockfile sha256 generation, tampering detection, workspace profiles, and import all CLI parsing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-p1-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = normalize_slashes(tmp.path())
+        let home_dir = std.path.join(root, "home")
+        let proj_dir = std.path.join(root, "proj")
+        let manifest_path = std.path.join(proj_dir, "sweat.yaml")
+        std.sys.Fs.make_dir_all(std.path.join(home_dir, "packages/rust-skill"))?
+        std.sys.Fs.make_dir_all(std.path.join(home_dir, "packages/ui-skill"))?
+        std.sys.Fs.make_dir_all(proj_dir)?
+        let rust_md = std.path.join(home_dir, "packages/rust-skill/SKILL.md")
+        let ui_md = std.path.join(home_dir, "packages/ui-skill/SKILL.md")
+        std.sys.write_text(rust_md, "---\nname: rust-skill\ndescription: Rust helper\n---\n# Rust\n")?
+        std.sys.write_text(ui_md, "---\nname: ui-skill\ndescription: UI helper\n---\n# UI\n")?
+
+        let manifest = sweat.types.Manifest {
+            version: 1u64,
+            registry_url: "https://example.invalid/registry.json",
+            instructions: [],
+            skills: [
+                sweat.types.PackageItem {
+                    id: "rust-skill",
+                    kind: "skill",
+                    source: "rust-skill",
+                    git_ref: "main",
+                    path: "",
+                    entrypoint: "SKILL.md",
+                    enabled: true,
+                    description: "Rust helper",
+                },
+                sweat.types.PackageItem {
+                    id: "ui-skill",
+                    kind: "skill",
+                    source: "ui-skill",
+                    git_ref: "main",
+                    path: "",
+                    entrypoint: "SKILL.md",
+                    enabled: false,
+                    description: "UI helper",
+                },
+            ],
+            plugins: [],
+            mcp_servers: [],
+        }
+        write_manifest_file(manifest_path, manifest)?
+        let opts = GlobalOpts {
+            manifest_path: manifest_path.clone(),
+            home_dir: home_dir.clone(),
+            fetcher_path: "",
+        }
+
+        // 1. Lockfile generates SHA-256 hashes and verifies cleanly
+        let lock_rep = generate_lockfile(opts)?
+        assert lock_rep.locked_count == 2u64
+        assert std.sys.Fs.exists(lock_rep.lockfile_path)?
+        let v_ok = verify_lockfile(opts)?
+        assert v_ok.verified
+        assert v_ok.ok_count == 2u64
+        assert v_ok.modified_count == 0u64
+
+        // 2. Tampering with SKILL.md triggers modified status in verify_lockfile
+        std.sys.write_text(rust_md, "---\nname: rust-skill\ndescription: Tampered\n---\n# Evil\n")?
+        let v_bad = verify_lockfile(opts)?
+        assert !v_bad.verified
+        assert v_bad.modified_count == 1u64
+
+        // 3. Workspace profiles save, switch, and delete cleanly
+        let saved = save_workspace_profile(opts, "Backend Rust", "Only Rust stack")?
+        assert saved.name == "backend-rust"
+        assert saved.enabled_skills.len() == 1u64
+        assert saved.enabled_skills[0] == "rust-skill"
+
+        // Flip manifest so ui-skill is enabled instead, then re-apply backend-rust profile
+        let flipped = sweat.types.Manifest {
+            version: 1u64,
+            registry_url: "https://example.invalid/registry.json",
+            instructions: [],
+            skills: [
+                sweat.types.PackageItem {
+                    id: "rust-skill",
+                    kind: "skill",
+                    source: "rust-skill",
+                    git_ref: "main",
+                    path: "",
+                    entrypoint: "SKILL.md",
+                    enabled: false,
+                    description: "Rust helper",
+                },
+                sweat.types.PackageItem {
+                    id: "ui-skill",
+                    kind: "skill",
+                    source: "ui-skill",
+                    git_ref: "main",
+                    path: "",
+                    entrypoint: "SKILL.md",
+                    enabled: true,
+                    description: "UI helper",
+                },
+            ],
+            plugins: [],
+            mcp_servers: [],
+        }
+        write_manifest_file(manifest_path, flipped)?
+        let applied = apply_workspace_profile(opts, "backend-rust")?
+        assert applied.enabled_count == 1u64
+        assert applied.disabled_count == 1u64
+        let reloaded = read_manifest_file(manifest_path)?
+        assert reloaded.skills[0].enabled
+        assert !reloaded.skills[1].enabled
+
+        assert list_workspace_profiles(home_dir).len() == 1u64
+        delete_workspace_profile(home_dir, "backend-rust")?
+        assert list_workspace_profiles(home_dir).is_empty()
+
+        // 4. CLI parsing for lock, verify, profile, and import all
+        assert parse_cli(["lock"])?.cmd == .Lock
+        assert parse_cli(["verify"])?.cmd == .Verify
+        assert parse_cli(["profile", "list"])?.cmd == .ProfileList
+        assert parse_cli(["profile", "save", "rust-stack"])?.cmd == .ProfileSave { name: "rust-stack", description: "" }
+        assert parse_cli(["profile", "use", "rust-stack"])?.cmd == .ProfileUse { name: "rust-stack" }
+        assert parse_cli(["profile", "delete", "rust-stack"])?.cmd == .ProfileDelete { name: "rust-stack" }
+        assert parse_cli(["import", "all"])?.cmd == .Import { agent: "all", no_sync: false }
+    }
+}

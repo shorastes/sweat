@@ -1231,7 +1231,7 @@ pub fn detect_agents(home: str, project_dir: str) -> Vec<DetectedAgent> needs { 
     results
 }
 
-/// Imports skills and MCP servers from one existing agent target (project + global roots)
+/// Imports skills and MCP servers from one existing agent target (or `"all"` detected targets)
 /// into `~/.sweat/global.yaml`. Unless `no_sync` is true, also replicates globally to
 /// detected agents.
 pub fn import_agent(
@@ -1240,6 +1240,51 @@ pub fn import_agent(
     raw_target: str,
     no_sync: bool = false,
 ) -> ImportResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { CoreError } {
+    if to_ascii_lower(raw_target.trim()) == "all" {
+        let detected = detect_agents(home, project_dir)
+        let all_skills: Vec<str> = []
+        let all_mcps: Vec<str> = []
+        let all_skipped: Vec<str> = []
+        for agent in detected {
+            if !agent.detected || (agent.skills_count == 0u64 && agent.mcp_count == 0u64) {
+                continue
+            }
+            let partial = import_agent(home, project_dir, agent.target, true)?
+            for s in partial.imported_skills {
+                if !vec_has_str(all_skills, s) {
+                    all_skills.push(s.clone())
+                }
+            }
+            for m in partial.imported_mcp_servers {
+                if !vec_has_str(all_mcps, m) {
+                    all_mcps.push(m.clone())
+                }
+            }
+            for sk in partial.skipped {
+                if !vec_has_str(all_skipped, sk) {
+                    all_skipped.push(sk.clone())
+                }
+            }
+        }
+        let synced_targets: Vec<str> = []
+        let sync_summaries: Vec<sweat.types.SyncSummary> = []
+        if !no_sync {
+            let summaries = sync_global_from(home, project_dir, "")?
+            for sm in summaries {
+                synced_targets.push(sm.target.clone())
+                sync_summaries.push(sm.clone())
+            }
+        }
+        return ImportResult {
+            target: "all",
+            manifest_path: global_manifest_path(normalize_slashes(home.trim())),
+            imported_skills: all_skills,
+            imported_mcp_servers: all_mcps,
+            skipped: all_skipped,
+            synced_targets: synced_targets,
+            sync_summaries: sync_summaries,
+        }
+    }
     let target = sweat.adapters.canonical_target(raw_target)
     if target.is_empty() {
         fail .InvalidArgs {

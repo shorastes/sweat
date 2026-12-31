@@ -35,6 +35,12 @@ priv const ROUTE_API_ITEM_TARGETS: u32 = 29u32
 priv const ROUTE_API_REMOVE: u32 = 33u32
 priv const ROUTE_API_AUDIT: u32 = 34u32
 priv const ROUTE_API_SYNC_PLAN: u32 = 35u32
+priv const ROUTE_API_PROFILES: u32 = 36u32
+priv const ROUTE_API_PROFILES_SAVE: u32 = 37u32
+priv const ROUTE_API_PROFILES_APPLY: u32 = 38u32
+priv const ROUTE_API_PROFILES_DELETE: u32 = 39u32
+priv const ROUTE_API_LOCK: u32 = 40u32
+priv const ROUTE_API_LOCK_VERIFY: u32 = 41u32
 priv const ROUTE_STATIC: u32 = 100u32
 
 /// CLI options for `sweat ui`.
@@ -2001,12 +2007,17 @@ priv fn handle_import(cfg: UiConfig, req: http.Request) -> http.Response needs {
             return err_response(400u16, "INVALID_JSON", "expected JSON body {\"target\": \"<agent>\"}")
         }
     }
-    let canonical = sweat.adapters.canonical_target(payload.target)
+    let trimmed_target = payload.target.trim()
+    let canonical = if trimmed_target == "all" || trimmed_target == "ALL" {
+        "all"
+    } else {
+        sweat.adapters.canonical_target(trimmed_target)
+    }
     if canonical.is_empty() {
         return err_response(
             400u16,
             "INVALID_TARGET",
-            "unsupported import target '${payload.target}' (expected one of: ${sweat.adapters.SUPPORTED_TARGETS_LIST})",
+            "unsupported import target '${payload.target}' (expected all or one of: ${sweat.adapters.SUPPORTED_TARGETS_LIST})",
         )
     }
 
@@ -2081,6 +2092,92 @@ priv fn handle_sync_global(cfg: UiConfig, req: http.Request) -> http.Response ne
         synced_count: results.len(),
         results,
     })
+}
+
+@derive(std.Json, Eq, Show)
+priv struct ProfileSaveRequest {
+    name: str
+    description: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+priv struct ProfileNameRequest {
+    name: str
+}
+
+@derive(std.Json, Eq, Show)
+priv struct ProfilesApiData {
+    profiles: Vec<sweat.core.WorkspaceProfile>
+}
+
+@derive(std.Json, Eq, Show)
+priv struct ProfileDeleteData {
+    deleted: bool
+    name: str
+}
+
+priv fn handle_profiles_list(cfg: UiConfig) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let home = sweat.core.resolve_home_dir(cfg.opts) catch {
+        err => return core_error_response(err)
+    }
+    let profiles = sweat.core.list_workspace_profiles(home)
+    ok_response(ProfilesApiData { profiles })
+}
+
+priv fn handle_profiles_save(cfg: UiConfig, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let body_str = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return err_response(400u16, "INVALID_UTF8", "request body must be valid UTF-8")
+    }
+    let payload = std.json.decode<ProfileSaveRequest>(body_str) catch {
+        std.json.Bad { .. } => return err_response(400u16, "INVALID_JSON", "expected JSON body {\"name\": \"<profile>\"}")
+    }
+    let prof = sweat.core.save_workspace_profile(cfg.opts, payload.name, payload.description) catch {
+        err => return core_error_response(err)
+    }
+    ok_response(prof)
+}
+
+priv fn handle_profiles_apply(cfg: UiConfig, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let body_str = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return err_response(400u16, "INVALID_UTF8", "request body must be valid UTF-8")
+    }
+    let payload = std.json.decode<ProfileNameRequest>(body_str) catch {
+        std.json.Bad { .. } => return err_response(400u16, "INVALID_JSON", "expected JSON body {\"name\": \"<profile>\"}")
+    }
+    let res = sweat.core.apply_workspace_profile(cfg.opts, payload.name) catch {
+        err => return core_error_response(err)
+    }
+    ok_response(res)
+}
+
+priv fn handle_profiles_delete(cfg: UiConfig, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let body_str = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return err_response(400u16, "INVALID_UTF8", "request body must be valid UTF-8")
+    }
+    let payload = std.json.decode<ProfileNameRequest>(body_str) catch {
+        std.json.Bad { .. } => return err_response(400u16, "INVALID_JSON", "expected JSON body {\"name\": \"<profile>\"}")
+    }
+    let home = sweat.core.resolve_home_dir(cfg.opts) catch {
+        err => return core_error_response(err)
+    }
+    sweat.core.delete_workspace_profile(home, payload.name) catch {
+        err => return core_error_response(err)
+    }
+    ok_response(ProfileDeleteData { deleted: true, name: payload.name })
+}
+
+priv fn handle_lock_generate(cfg: UiConfig) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let report = sweat.core.generate_lockfile(cfg.opts) catch {
+        err => return core_error_response(err)
+    }
+    ok_response(report)
+}
+
+priv fn handle_lock_verify(cfg: UiConfig) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let report = sweat.core.verify_lockfile(cfg.opts) catch {
+        err => return core_error_response(err)
+    }
+    ok_response(report)
 }
 
 priv fn handle_audit(cfg: UiConfig) -> http.Response needs { std.sys.Fs, std.sys.Env } {
@@ -2712,6 +2809,12 @@ pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/api/sync/global", ROUTE_API_SYNC_GLOBAL)?
     b.add(.Get, "/api/sync/plan", ROUTE_API_SYNC_PLAN)?
     b.add(.Get, "/api/audit", ROUTE_API_AUDIT)?
+    b.add(.Get, "/api/profiles", ROUTE_API_PROFILES)?
+    b.add(.Post, "/api/profiles/save", ROUTE_API_PROFILES_SAVE)?
+    b.add(.Post, "/api/profiles/apply", ROUTE_API_PROFILES_APPLY)?
+    b.add(.Post, "/api/profiles/delete", ROUTE_API_PROFILES_DELETE)?
+    b.add(.Post, "/api/lock", ROUTE_API_LOCK)?
+    b.add(.Get, "/api/lock/verify", ROUTE_API_LOCK_VERIFY)?
     b.add(.Post, "/api/update", ROUTE_API_UPDATE)?
     b.add(.Get, "/api/detect", ROUTE_API_DETECT)?
     b.add(.Post, "/api/import", ROUTE_API_IMPORT)?
@@ -2766,6 +2869,12 @@ pub fn handle_request(
         ROUTE_API_SYNC_GLOBAL => handle_sync_global(ready_cfg, req),
         ROUTE_API_SYNC_PLAN => handle_sync_plan(ready_cfg, req),
         ROUTE_API_AUDIT => handle_audit(ready_cfg),
+        ROUTE_API_PROFILES => handle_profiles_list(ready_cfg),
+        ROUTE_API_PROFILES_SAVE => handle_profiles_save(ready_cfg, req),
+        ROUTE_API_PROFILES_APPLY => handle_profiles_apply(ready_cfg, req),
+        ROUTE_API_PROFILES_DELETE => handle_profiles_delete(ready_cfg, req),
+        ROUTE_API_LOCK => handle_lock_generate(ready_cfg),
+        ROUTE_API_LOCK_VERIFY => handle_lock_verify(ready_cfg),
         ROUTE_API_UPDATE => handle_update(ready_cfg, req),
         ROUTE_API_DETECT => handle_detect(ready_cfg),
         ROUTE_API_IMPORT => handle_import(ready_cfg, req),

@@ -301,6 +301,27 @@
           </div>
         </div>
 
+        <!-- Workspace Profiles Switcher Strip -->
+        <div id="profiles-bar" class="profiles-bar" role="region" aria-label="Workspace profiles">
+          <div class="profiles-bar-left">
+            <span class="profiles-label">Workspace Profile</span>
+            <select id="profile-select" class="profile-select mono" aria-label="Saved workspace profiles">
+              <option value="">No saved profiles yet</option>
+            </select>
+            <button type="button" id="btn-profile-apply" class="btn btn-secondary btn-sm" disabled title="Switch active skills, instructions, and MCPs to this profile">
+              <span>Apply</span>
+            </button>
+            <button type="button" id="btn-profile-delete" class="btn btn-ghost btn-sm" disabled title="Delete selected workspace profile">
+              <span>Delete</span>
+            </button>
+          </div>
+          <div class="profiles-bar-right">
+            <button type="button" id="btn-profile-save" class="btn btn-ghost btn-sm" title="Save currently enabled skills, instructions, and MCPs as a reusable profile">
+              <span>+ Save Current as Profile</span>
+            </button>
+          </div>
+        </div>
+
         <!-- Compact Metric Strip -->
         <div class="metric-strip" role="region" aria-label="Installed package metrics">
           <button type="button" class="metric-card" data-metric-filter="all">
@@ -572,7 +593,7 @@
         <header class="view-header">
           <div class="view-header-text">
             <h1 id="heading-agents" class="view-title">Detected Agents</h1>
-            <p id="agents-summary" class="view-subtitle mono">Scanning 13 supported coding agents on this machine...</p>
+            <p id="agents-summary" class="view-subtitle mono">Scanning 14 supported coding agents on this machine...</p>
           </div>
           <div class="view-header-actions">
             <button type="button" id="btn-agents-rescan" class="btn btn-secondary" title="Rescan local and global agent configurations">
@@ -581,6 +602,9 @@
                 <path d="M21 3v5h-5"></path>
               </svg>
               <span class="btn-label">Rescan</span>
+            </button>
+            <button type="button" id="btn-import-all-agents" class="btn btn-secondary" title="Import discovered skills and MCPs from every detected agent into ~/.sweat/global.yaml">
+              <span class="btn-label">Import All Detected</span>
             </button>
             <button type="button" id="btn-sync-global" class="btn btn-primary" title="Sync Sweat Global manifest across detected machine-level agent configs">
               <span class="btn-spinner" aria-hidden="true" hidden></span>
@@ -600,13 +624,13 @@
         <div class="toolbar">
           <div class="filter-pills" id="agents-filters" role="tablist" aria-label="Filter detected agents by status">
             <button type="button" class="filter-pill is-active" data-agents-filter="all" role="tab" aria-selected="true">
-              All <span class="pill-count" data-agents-count="all">13</span>
+              All <span class="pill-count" data-agents-count="all">14</span>
             </button>
             <button type="button" class="filter-pill" data-agents-filter="detected" role="tab" aria-selected="false">
               Detected <span class="pill-count" data-agents-count="detected">0</span>
             </button>
             <button type="button" class="filter-pill" data-agents-filter="not-found" role="tab" aria-selected="false">
-              Not Found <span class="pill-count" data-agents-count="not-found">13</span>
+              Not Found <span class="pill-count" data-agents-count="not-found">14</span>
             </button>
           </div>
 
@@ -767,6 +791,9 @@
             <p id="audit-subtitle" class="view-subtitle">OWASP Agentic Skills scanner, agentskills.io spec validator, boot token budget, and cross-harness drift detection.</p>
           </div>
           <div class="view-header-actions">
+            <button type="button" id="btn-audit-lock" class="btn btn-secondary" title="Compute SHA-256 hashes of all installed packages and write sweat.lock">
+              <span class="btn-label">Update Lockfile</span>
+            </button>
             <button type="button" id="btn-audit-fix-drift" class="btn btn-primary" hidden>
               <span class="btn-label">Fix Drift (Sync Detected)</span>
             </button>
@@ -816,6 +843,9 @@
             </button>
             <button type="button" class="filter-pill" data-audit-tab="skills" role="tab" aria-selected="false">
               Skills Spec &amp; Tokens <span class="pill-count" id="audit-count-skills">0</span>
+            </button>
+            <button type="button" class="filter-pill" data-audit-tab="lockfile" role="tab" aria-selected="false">
+              SHA-256 Lockfile <span class="pill-count" id="audit-count-lockfile">—</span>
             </button>
           </div>
         </div>

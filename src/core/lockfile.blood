@@ -1,0 +1,426 @@
+namespace sweat.core
+
+/// One locked package record inside `sweat.lock` / `global.lock`.
+@derive(std.Json, Eq, Show)
+pub struct LockEntry {
+    pub id: str
+    pub kind: str
+    pub source: str
+    pub git_ref: str
+    pub sha256: str
+    pub file_count: u64
+    pub total_bytes: u64
+    pub locked_at: str
+}
+
+/// Top-level JSON document stored in `sweat.lock` (or `~/.sweat/global.lock`).
+@derive(std.Json, Eq, Show)
+pub struct Lockfile {
+    pub version: str = "1"
+    pub generated_at: str
+    pub entries: Vec<LockEntry>
+}
+
+/// Summary returned by `sweat lock` / `POST /api/lock`.
+@derive(std.Json, Eq, Show)
+pub struct LockfileReport {
+    pub lockfile_path: str
+    pub locked_count: u64
+    pub skipped_missing: Vec<str>
+    pub generated_at: str
+    pub entries: Vec<LockEntry>
+}
+
+/// Verification status for one package against `sweat.lock`.
+@derive(std.Json, Eq, Show)
+pub struct LockVerifyItem {
+    pub id: str
+    pub kind: str
+    /// "ok" | "modified" | "missing" | "unlocked"
+    pub status: str
+    pub expected_sha256: str
+    pub actual_sha256: str
+    pub file_count: u64
+    pub total_bytes: u64
+}
+
+/// Full integrity report returned by `sweat verify` / `GET /api/lock/verify`.
+@derive(std.Json, Eq, Show)
+pub struct LockVerifyReport {
+    pub lockfile_path: str
+    pub lockfile_exists: bool
+    pub verified: bool
+    pub ok_count: u64
+    pub modified_count: u64
+    pub missing_count: u64
+    pub unlocked_count: u64
+    pub items: Vec<LockVerifyItem>
+}
+
+priv struct TreeHashSummary {
+    sha256: str
+    file_count: u64
+    total_bytes: u64
+}
+
+/// Resolves the lockfile path paired with a manifest (`sweat.yaml` -> `sweat.lock`, `global.yaml` -> `global.lock`).
+pub fn resolve_lockfile_path(manifest_path: str) -> str {
+    let norm = normalize_slashes(manifest_path.trim())
+    if norm.ends_with(".yaml") {
+        let stem = norm[0u64..(norm.len() - 5u64)].clone()
+        return "$stem.lock"
+    }
+    if norm.ends_with(".yml") {
+        let stem = norm[0u64..(norm.len() - 4u64)].clone()
+        return "$stem.lock"
+    }
+    "$norm.lock"
+}
+
+priv const HEX_DIGITS: str = "0123456789abcdef"
+
+/// Encodes a 32-byte SHA-256 digest into a 64-character lowercase hex string.
+pub fn sha256_digest_hex(digest: [u8; 32]) -> str {
+    let out = ""
+    for i in 0..32u64 {
+        let b = digest[i]
+        let hi = ((b >> 4u8) & 15u8).to_u64()
+        let lo = (b & 15u8).to_u64()
+        out.push(HEX_DIGITS[hi..(hi + 1u64)])
+        out.push(HEX_DIGITS[lo..(lo + 1u64)])
+    }
+    out
+}
+
+priv fn lock_is_dir(p: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.list(p)).is_ok()
+}
+
+priv fn lock_read_bytes_opt(p: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read(p)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn lock_read_text_opt(p: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(p)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn collect_files_recursive(
+    dir: str,
+    rel_prefix: str,
+    depth: u64,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } {
+    if depth > 12u64 {
+        return
+    }
+    let list_res = try std.sys.Fs.list(dir)
+    let .Ok(entries) = list_res else { return }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name == ".git" || e.name == "node_modules" || e.name == ".DS_Store" {
+            continue
+        }
+        names.push(e.name.clone())
+    }
+    names.sort_by { a, b => std.Ord.cmp(a, b) }
+    for name in names {
+        let full = std.path.join(dir, name)
+        let rel = if rel_prefix.is_empty() { name.clone() } else { "$rel_prefix/$name" }
+        if lock_is_dir(full) {
+            collect_files_recursive(full, rel, depth + 1u64, mut out)
+        } else {
+            out.push(rel)
+        }
+    }
+}
+
+/// Computes a deterministic SHA-256 hash over a package file or directory tree.
+/// Each file contributes `<relative_path>\0<raw_bytes>\0` in sorted relative-path order.
+pub fn hash_package_path(root_path: str) -> Option<TreeHashSummary> needs { std.sys.Fs } {
+    if !path_exists(root_path) {
+        return .None
+    }
+    let hasher = std.crypto.Sha256.new()
+    let file_count: u64 = 0u64
+    let total_bytes: u64 = 0u64
+    let zero_sep: [u8; 1] = [0u8]
+
+    if lock_is_dir(root_path) {
+        let rel_files: Vec<str> = []
+        collect_files_recursive(root_path, "", 0u64, mut rel_files)
+        rel_files.sort_by { a, b => std.Ord.cmp(a, b) }
+        for rel in rel_files {
+            let full = std.path.join(root_path, rel)
+            if lock_read_bytes_opt(full) is .Some(raw) {
+                let path_bytes = std.bytes.of_str(rel)
+                hasher.update(path_bytes.view_of())
+                hasher.update(zero_sep)
+                hasher.update(raw.view_of())
+                hasher.update(zero_sep)
+                file_count += 1u64
+                total_bytes += raw.len()
+            }
+        }
+        if file_count == 0u64 {
+            return .None
+        }
+    } else {
+        let .Some(raw) = lock_read_bytes_opt(root_path) else { return .None }
+        let name_bytes = std.bytes.of_str("file")
+        hasher.update(name_bytes.view_of())
+        hasher.update(zero_sep)
+        hasher.update(raw.view_of())
+        hasher.update(zero_sep)
+        file_count = 1u64
+        total_bytes = raw.len()
+    }
+
+    let digest = hasher.finish()
+    .Some(TreeHashSummary {
+        sha256: sha256_digest_hex(digest),
+        file_count: file_count,
+        total_bytes: total_bytes,
+    })
+}
+
+priv fn resolve_lock_item_path(
+    packages_dir: str,
+    project_dir: str,
+    item: sweat.types.PackageItem,
+) -> str needs { std.sys.Fs } {
+    let primary = package_install_dir(packages_dir, item.id, item.git_ref)
+    if path_exists(primary) {
+        return primary
+    }
+    let flat = std.path.join(packages_dir, item.id)
+    if path_exists(flat) {
+        return flat
+    }
+    if !item.path.is_empty() {
+        let local_p = std.path.join(project_dir, item.path)
+        if path_exists(local_p) {
+            return local_p
+        }
+    }
+    primary
+}
+
+priv fn append_locked_items(
+    packages_dir: str,
+    project_dir: str,
+    kind: str,
+    items: Vec<sweat.types.PackageItem>,
+    now: str,
+    mut entries: Vec<LockEntry>,
+    mut skipped_missing: Vec<str>,
+) needs { std.sys.Fs } {
+    for item in items {
+        let target_path = resolve_lock_item_path(packages_dir, project_dir, item)
+        match hash_package_path(target_path) {
+            .Some(summary) => {
+                entries.push(LockEntry {
+                    id: item.id.clone(),
+                    kind: kind.clone(),
+                    source: item.source.clone(),
+                    git_ref: item.git_ref.clone(),
+                    sha256: summary.sha256,
+                    file_count: summary.file_count,
+                    total_bytes: summary.total_bytes,
+                    locked_at: now.clone(),
+                })
+            },
+            .None => {
+                skipped_missing.push("$kind:${item.id}")
+            },
+        }
+    }
+}
+
+/// Computes SHA-256 content hashes for all installed skills, instructions, and plugins in the
+/// active manifest and writes `sweat.lock` (or `global.lock`).
+pub fn generate_lockfile(
+    opts: GlobalOpts,
+) -> LockfileReport needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { CoreError } {
+    let home = resolve_home_dir(opts)?
+    let packages_dir = std.path.join(home, "packages")
+    let manifest_path = normalize_slashes(opts.manifest_path.trim())
+    let project_dir = project_dir_for_manifest(manifest_path)
+    let lock_path = resolve_lockfile_path(manifest_path)
+    let manifest = if path_exists(manifest_path) {
+        read_manifest_file(manifest_path)?
+    } else {
+        default_manifest()
+    }
+    let now = now_rfc3339()
+
+    let entries: Vec<LockEntry> = []
+    let skipped_missing: Vec<str> = []
+    append_locked_items(packages_dir, project_dir, "skill", manifest.skills, now, mut entries, mut skipped_missing)
+    append_locked_items(packages_dir, project_dir, "instruction", manifest.instructions, now, mut entries, mut skipped_missing)
+    append_locked_items(packages_dir, project_dir, "plugin", manifest.plugins, now, mut entries, mut skipped_missing)
+
+    let lock = Lockfile {
+        version: "1",
+        generated_at: now.clone(),
+        entries: entries.clone(),
+    }
+    let raw_json = std.json.encode<Lockfile>(lock)
+    let pretty = std.json.format_pretty(raw_json) catch { std.json.Bad { .. } => raw_json }
+    std.sys.write_text(lock_path, "$pretty\n") catch {
+        std.sys.IoError { .. } => fail .Io { message: "failed to write lockfile $lock_path" }
+    }
+
+    LockfileReport {
+        lockfile_path: lock_path,
+        locked_count: entries.len(),
+        skipped_missing: skipped_missing,
+        generated_at: now,
+        entries: entries,
+    }
+}
+
+priv fn find_lock_entry(entries: Vec<LockEntry>, kind: str, id: str) -> Option<LockEntry> {
+    for e in entries {
+        if e.kind == kind && e.id == id {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+priv fn verify_item_list(
+    packages_dir: str,
+    project_dir: str,
+    kind: str,
+    items: Vec<sweat.types.PackageItem>,
+    locked_entries: Vec<LockEntry>,
+    mut out: Vec<LockVerifyItem>,
+) needs { std.sys.Fs } {
+    for item in items {
+        let target_path = resolve_lock_item_path(packages_dir, project_dir, item)
+        let current = hash_package_path(target_path)
+        let expected_opt = find_lock_entry(locked_entries, kind, item.id)
+        match (expected_opt, current) {
+            (.Some(exp), .Some(cur)) => {
+                let status = if exp.sha256 == cur.sha256 { "ok" } else { "modified" }
+                out.push(LockVerifyItem {
+                    id: item.id.clone(),
+                    kind: kind.clone(),
+                    status: status,
+                    expected_sha256: exp.sha256,
+                    actual_sha256: cur.sha256,
+                    file_count: cur.file_count,
+                    total_bytes: cur.total_bytes,
+                })
+            },
+            (.Some(exp), .None) => {
+                out.push(LockVerifyItem {
+                    id: item.id.clone(),
+                    kind: kind.clone(),
+                    status: "missing",
+                    expected_sha256: exp.sha256,
+                    actual_sha256: "",
+                    file_count: 0u64,
+                    total_bytes: 0u64,
+                })
+            },
+            (.None, .Some(cur)) => {
+                out.push(LockVerifyItem {
+                    id: item.id.clone(),
+                    kind: kind.clone(),
+                    status: "unlocked",
+                    expected_sha256: "",
+                    actual_sha256: cur.sha256,
+                    file_count: cur.file_count,
+                    total_bytes: cur.total_bytes,
+                })
+            },
+            (.None, .None) => {
+                if item.enabled {
+                    out.push(LockVerifyItem {
+                        id: item.id.clone(),
+                        kind: kind.clone(),
+                        status: "missing",
+                        expected_sha256: "",
+                        actual_sha256: "",
+                        file_count: 0u64,
+                        total_bytes: 0u64,
+                    })
+                }
+            },
+        }
+    }
+}
+
+/// Verifies every package in the active manifest against the SHA-256 digests recorded in `sweat.lock`.
+pub fn verify_lockfile(
+    opts: GlobalOpts,
+) -> LockVerifyReport needs { std.sys.Fs, std.sys.Env } fails { CoreError } {
+    let home = resolve_home_dir(opts)?
+    let packages_dir = std.path.join(home, "packages")
+    let manifest_path = normalize_slashes(opts.manifest_path.trim())
+    let project_dir = project_dir_for_manifest(manifest_path)
+    let lock_path = resolve_lockfile_path(manifest_path)
+    let manifest = if path_exists(manifest_path) {
+        read_manifest_file(manifest_path)?
+    } else {
+        default_manifest()
+    }
+
+    let lockfile_exists = path_exists(lock_path)
+    let locked_entries: Vec<LockEntry> = if lockfile_exists {
+        match lock_read_text_opt(lock_path) {
+            .Some(raw) => {
+                let parsed = std.json.decode<Lockfile>(raw) catch {
+                    std.json.Bad { .. } => fail .InvalidArgs { message: "corrupt lockfile JSON at $lock_path" }
+                }
+                parsed.entries
+            },
+            .None => [],
+        }
+    } else {
+        []
+    }
+
+    let items: Vec<LockVerifyItem> = []
+    verify_item_list(packages_dir, project_dir, "skill", manifest.skills, locked_entries, mut items)
+    verify_item_list(packages_dir, project_dir, "instruction", manifest.instructions, locked_entries, mut items)
+    verify_item_list(packages_dir, project_dir, "plugin", manifest.plugins, locked_entries, mut items)
+
+    let ok_count: u64 = 0u64
+    let modified_count: u64 = 0u64
+    let missing_count: u64 = 0u64
+    let unlocked_count: u64 = 0u64
+    for it in items {
+        if it.status == "ok" {
+            ok_count += 1u64
+        } else if it.status == "modified" {
+            modified_count += 1u64
+        } else if it.status == "missing" {
+            missing_count += 1u64
+        } else {
+            unlocked_count += 1u64
+        }
+    }
+    let verified = lockfile_exists && modified_count == 0u64 && missing_count == 0u64 && unlocked_count == 0u64
+
+    LockVerifyReport {
+        lockfile_path: lock_path,
+        lockfile_exists: lockfile_exists,
+        verified: verified,
+        ok_count: ok_count,
+        modified_count: modified_count,
+        missing_count: missing_count,
+        unlocked_count: unlocked_count,
+        items: items,
+    }
+}
