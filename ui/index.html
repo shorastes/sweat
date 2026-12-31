@@ -351,16 +351,33 @@
             <kbd class="search-kbd" aria-hidden="true">/</kbd>
           </div>
 
-          <button
-            type="button"
-            id="btn-toggle-all"
-            class="btn btn-secondary"
-            data-toggle-all="false"
-            title="Disable every installed item (skills, instructions, plugins and MCPs) in one click"
-            aria-live="polite"
-          >
-            <span id="btn-toggle-all-label">Disable all</span>
-          </button>
+          <div class="filter-pills status-filter-pills" id="installed-status-filters" role="group" aria-label="Filter by status">
+            <button type="button" class="filter-pill is-active" data-status="all" aria-pressed="true">All</button>
+            <button type="button" class="filter-pill" data-status="active" aria-pressed="false">Active</button>
+            <button type="button" class="filter-pill" data-status="inactive" aria-pressed="false">Inactive</button>
+          </div>
+
+          <div class="bulk-toggle-group">
+            <button
+              type="button"
+              id="btn-enable-all"
+              class="btn btn-secondary"
+              title="Enable every item in the current view (or all skills) in one click"
+              aria-live="polite"
+            >
+              <span id="btn-enable-all-label">Enable all</span>
+            </button>
+            <button
+              type="button"
+              id="btn-toggle-all"
+              class="btn btn-secondary"
+              data-toggle-all="false"
+              title="Disable every active item in the current view in one click"
+              aria-live="polite"
+            >
+              <span id="btn-toggle-all-label">Disable all</span>
+            </button>
+          </div>
         </div>
 
         <!-- Installed Items Grid -->

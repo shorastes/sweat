@@ -153,6 +153,7 @@
     items: [],
     itemsLoaded: false,
     installedFilter: "all",
+    installedStatusFilter: "all", // "all" | "active" | "inactive"
     installedQuery: "",
     installedLimit: PAGE_SIZE,
 
@@ -351,8 +352,11 @@
     metricMcps: $("metric-mcps"),
     metricCards: Array.from(document.querySelectorAll("[data-metric-filter]")),
     installedFilters: $("installed-filters"),
+    installedStatusFilters: $("installed-status-filters"),
     installedSearch: $("installed-search"),
     installedGrid: $("installed-grid"),
+    btnEnableAll: $("btn-enable-all"),
+    btnEnableAllLabel: $("btn-enable-all-label"),
     btnToggleAll: $("btn-toggle-all"),
     btnToggleAllLabel: $("btn-toggle-all-label"),
 
@@ -1219,6 +1223,12 @@
       if (state.installedFilter !== "all" && normKind !== state.installedFilter) {
         return false;
       }
+      if (state.installedStatusFilter === "active" && !item.enabled) {
+        return false;
+      }
+      if (state.installedStatusFilter === "inactive" && item.enabled) {
+        return false;
+      }
       if (!needle) return true;
       const haystack = [
         item.id,
@@ -1843,26 +1853,57 @@
   // ------------------------------------------------------------------------
   // Toggle Action (Optimistic with Rollback)
   // ------------------------------------------------------------------------
+  function getToggleAllScope() {
+    const kind = state.installedFilter;
+    const scoped = kind === "all"
+      ? state.items
+      : state.items.filter((it) => normalizeKind(it.kind) === kind);
+    const noun = kind === "skill"
+      ? "skills"
+      : kind === "instruction"
+        ? "instructions"
+        : kind === "plugin"
+          ? "plugins"
+          : kind === "mcp"
+            ? "MCPs"
+            : "all";
+    const kinds = kind === "all" ? [] : [kind];
+    return { kind, kinds, noun, scoped };
+  }
+
   function updateToggleAllButton() {
-    const btn = dom.btnToggleAll;
-    const label = dom.btnToggleAllLabel;
-    if (!btn || !label) return;
-    const enabledItems = state.items.filter((it) => it.enabled).length;
-    const allDisabled = state.items.length > 0 && enabledItems === 0;
-    const wantEnable = allDisabled;
-    btn.dataset.toggleAll = wantEnable ? "true" : "false";
-    btn.disabled = state.items.length === 0 || state.toggleAllBusy;
-    btn.classList.toggle("btn-danger-ghost", !wantEnable);
-    label.textContent = state.toggleAllBusy
-      ? (wantEnable ? "Enabling..." : "Disabling...")
-      : state.pendingToggleAll
-        ? "Click again to confirm"
-        : wantEnable
-          ? "Enable all"
-          : "Disable all";
-    btn.title = wantEnable
-      ? "Re-enable every disabled item in one click"
-      : "Disable every installed item (skills, instructions, plugins and MCPs) in one click";
+    const enableBtn = dom.btnEnableAll;
+    const enableLabel = dom.btnEnableAllLabel;
+    const disableBtn = dom.btnToggleAll;
+    const disableLabel = dom.btnToggleAllLabel;
+    const { noun, scoped } = getToggleAllScope();
+    const enabledCount = scoped.filter((it) => it.enabled).length;
+    const disabledCount = scoped.length - enabledCount;
+    const suffix = noun === "all" ? "all" : `all ${noun}`;
+
+    if (enableBtn && enableLabel) {
+      enableBtn.disabled = disabledCount === 0 || state.toggleAllBusy;
+      enableLabel.textContent = state.toggleAllBusy && state.toggleAllDir === true
+        ? "Enabling..."
+        : `Enable ${suffix}`;
+      enableBtn.title = disabledCount > 0
+        ? `Enable ${disabledCount} inactive ${noun === "all" ? "item(s)" : noun} in one click`
+        : `Every ${noun === "all" ? "item" : noun} is already enabled`;
+    }
+
+    if (disableBtn && disableLabel) {
+      disableBtn.dataset.toggleAll = "false";
+      disableBtn.disabled = enabledCount === 0 || state.toggleAllBusy;
+      disableBtn.classList.add("btn-danger-ghost");
+      disableLabel.textContent = state.toggleAllBusy && state.toggleAllDir === false
+        ? "Disabling..."
+        : state.pendingToggleAll
+          ? "Click again to confirm"
+          : `Disable ${suffix}`;
+      disableBtn.title = enabledCount > 0
+        ? `Disable ${enabledCount} active ${noun === "all" ? "item(s)" : noun} in one click`
+        : `No active ${noun === "all" ? "items" : noun} to disable`;
+    }
   }
 
   function resetToggleAllConfirm() {
@@ -1874,10 +1915,12 @@
     updateToggleAllButton();
   }
 
-  async function handleToggleAll() {
-    if (state.toggleAllBusy || state.items.length === 0) return;
-    const enabledItems = state.items.filter((it) => it.enabled).length;
-    const wantEnable = enabledItems === 0;
+  async function handleToggleAll(wantEnable = false) {
+    const { kind, kinds, noun, scoped } = getToggleAllScope();
+    if (state.toggleAllBusy || scoped.length === 0) return;
+    const targetCount = scoped.filter((it) => Boolean(it.enabled) !== wantEnable).length;
+    if (targetCount === 0) return;
+
     if (!wantEnable && !state.pendingToggleAll) {
       state.pendingToggleAll = true;
       updateToggleAllButton();
@@ -1887,8 +1930,8 @@
         updateToggleAllButton();
       }, 4000);
       showToast({
-        title: "Disable every item?",
-        detail: `Click "Click again to confirm" to turn off ${enabledItems} active item${enabledItems === 1 ? "" : "s"}. Nothing is deleted.`,
+        title: `Disable ${noun === "all" ? "every item" : `all ${noun}`}?`,
+        detail: `Click "Click again to confirm" to turn off ${targetCount} active item${targetCount === 1 ? "" : "s"}. Nothing is deleted.`,
         type: "info",
         duration: 4000,
       });
@@ -1900,16 +1943,24 @@
     }
     state.pendingToggleAll = false;
     state.toggleAllBusy = true;
+    state.toggleAllDir = wantEnable;
     updateToggleAllButton();
     try {
+      const body = kinds.length ? { enabled: wantEnable, kinds } : { enabled: wantEnable };
       const data = await apiRequest("/api/toggle-all", {
         method: "POST",
-        body: { enabled: wantEnable },
+        body,
       });
-      for (const item of state.items) item.enabled = wantEnable;
+      for (const item of state.items) {
+        if (kind === "all" || normalizeKind(item.kind) === kind) {
+          item.enabled = wantEnable;
+        }
+      }
       showToast({
-        title: wantEnable ? "All items enabled" : "All items disabled",
-        detail: `${data.updated || 0} item${data.updated === 1 ? "" : "s"} updated in sweat.yaml — run Sync to push the change to your agents.`,
+        title: wantEnable
+          ? `${noun === "all" ? "All items" : `All ${noun}`} enabled`
+          : `${noun === "all" ? "All items" : `All ${noun}`} disabled`,
+        detail: `${data.updated || targetCount} item${(data.updated || targetCount) === 1 ? "" : "s"} updated in manifest — run Sync to push to your agents.`,
         type: "success",
         duration: 4200,
       });
@@ -1920,12 +1971,13 @@
       if (typeof renderAgentsView === "function") renderAgentsView();
     } catch (err) {
       showToast({
-        title: "Failed to update all items",
+        title: "Failed to update items",
         detail: err.rawMessage || err.message,
         type: "error",
       });
     } finally {
       state.toggleAllBusy = false;
+      state.toggleAllDir = null;
       updateToggleAllButton();
     }
   }
@@ -5493,11 +5545,25 @@
   function setInstalledFilter(kind) {
     state.installedFilter = kind;
     state.installedLimit = PAGE_SIZE;
+    resetToggleAllConfirm();
     dom.installedFilters.querySelectorAll(".filter-pill").forEach((pill) => {
       const active = pill.dataset.kind === kind;
       pill.classList.toggle("is-active", active);
       pill.setAttribute("aria-selected", active ? "true" : "false");
     });
+    renderInstalledView();
+  }
+
+  function setInstalledStatusFilter(status) {
+    state.installedStatusFilter = status;
+    state.installedLimit = PAGE_SIZE;
+    if (dom.installedStatusFilters) {
+      dom.installedStatusFilters.querySelectorAll(".filter-pill").forEach((pill) => {
+        const active = pill.dataset.status === status;
+        pill.classList.toggle("is-active", active);
+        pill.setAttribute("aria-pressed", active ? "true" : "false");
+      });
+    }
     renderInstalledView();
   }
 
@@ -5730,9 +5796,21 @@
 
     // Delegated card actions across Installed, Explore, and MCPs
     document.addEventListener("click", async (e) => {
+      const enableAllBtn = e.target.closest("#btn-enable-all");
+      if (enableAllBtn) {
+        handleToggleAll(true);
+        return;
+      }
+
       const toggleAllBtn = e.target.closest("#btn-toggle-all");
       if (toggleAllBtn) {
-        handleToggleAll();
+        handleToggleAll(false);
+        return;
+      }
+
+      const statusPill = e.target.closest("#installed-status-filters .filter-pill");
+      if (statusPill) {
+        setInstalledStatusFilter(statusPill.dataset.status || "all");
         return;
       }
 

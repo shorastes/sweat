@@ -2846,6 +2846,17 @@ kbd {
   background: var(--accent-crimson-soft);
 }
 
+.bulk-toggle-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.status-filter-pills {
+  flex-shrink: 0;
+}
+
 /* Inline Rollback Confirm Bar */
 .rollback-confirm-bar {
   display: flex;
