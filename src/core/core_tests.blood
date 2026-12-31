@@ -605,7 +605,7 @@ test "cli contract json flags hub routing import detect sync global parsing and 
     assert sweat.adapters.canonical_target("github-copilot") == "copilot"
     assert sweat.adapters.canonical_target("unknown") == ""
     assert sweat.adapters.target_layout("opencode").skills_dir == ".opencode/skills"
-    assert sweat.adapters.all_targets().len() == 13u64
+    assert sweat.adapters.all_targets().len() == 14u64
 
     let bad_import = try parse_cli(["import", "nope"])
     assert bad_import.is_err()
@@ -710,7 +710,7 @@ test "sweat global auto-detect import and sync workflow" {
         std.sys.write_text(std.path.join(project_dir, "opencode.json"), oc_cfg)?
 
         let detected = detect_agents(home, project_dir)
-        assert detected.len() == 13u64
+        assert detected.len() == 14u64
         let saw_oc = false
         for a in detected {
             if a.target == "opencode" {

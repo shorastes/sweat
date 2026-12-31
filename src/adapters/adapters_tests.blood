@@ -1564,3 +1564,74 @@ permissions:
         assert merged.contains("id: blood")
     }
 }
+
+test "global paths for windsurf copilot cline qwen, claude skill dirs, opencode mcp, and harness safety" {
+    provide { std.sys.MemFs } {
+        let root = "/home/user/.sweat"
+        let pkgs = "$root/packages"
+        let home = "/home/user"
+        let proj = "/work/demo"
+        std.sys.Fs.make_dir_all(pkgs)?
+        std.sys.Fs.make_dir_all(proj)?
+        seed_packages(pkgs)?
+        let m = sample_manifest()
+
+        // 1. Claude skill dirs fixed (no longer returns .mcp.json/.claude.json)
+        let claude_dirs = target_skills_dirs("claude")
+        assert claude_dirs.len() == 1u64
+        assert claude_dirs[0] == ".claude/skills"
+
+        // 2. Canonical aliases for agy & qwen-code
+        assert canonical_target("agy") == "antigravity"
+        assert canonical_target("qwen-code") == "qwen"
+        assert is_supported_target("qwen")
+
+        // 3. Windsurf global paths (.codeium/windsurf/...)
+        let ws = sync_target_scoped("windsurf", m, pkgs, home, true)?
+        assert ws.skills_synced == 1u64
+        assert std.sys.Fs.exists("$home/.codeium/windsurf/skills/blood/SKILL.md")?
+        assert std.sys.Fs.exists("$home/.codeium/windsurf/memories/global_rules.md")?
+        assert std.sys.Fs.exists("$home/.codeium/windsurf/mcp_config.json")?
+        assert !std.sys.Fs.exists("$home/.windsurf/skills/blood/SKILL.md")?
+
+        // 4. Copilot global paths (.copilot/...)
+        let cp = sync_target_scoped("copilot", m, pkgs, home, true)?
+        assert cp.skills_synced == 1u64
+        assert std.sys.Fs.exists("$home/.copilot/skills/blood/SKILL.md")?
+        assert std.sys.Fs.exists("$home/.copilot/copilot-instructions.md")?
+        assert std.sys.Fs.exists("$home/.copilot/mcp-config.json")?
+
+        // 5. Cline global rules stay inside .cline/rules/sweat.md
+        let cl = sync_target_scoped("cline", m, pkgs, home, true)?
+        assert cl.skills_synced == 1u64
+        assert std.sys.Fs.exists("$home/.cline/rules/sweat.md")?
+        assert std.sys.Fs.exists("$home/.cline/skills/blood/SKILL.md")?
+        assert !std.sys.Fs.exists("$home/.clinerules/sweat.md")?
+
+        // 6. Qwen Code project + global
+        let qw_proj = sync_target_scoped("qwen", m, pkgs, proj, false)?
+        assert qw_proj.skills_synced == 1u64
+        assert std.sys.Fs.exists("$proj/QWEN.md")?
+        assert std.sys.Fs.exists("$proj/.qwen/skills/blood/SKILL.md")?
+        assert std.sys.Fs.exists("$proj/.qwen/settings.json")?
+        let qw_glob = sync_target_scoped("qwen", m, pkgs, home, true)?
+        assert qw_glob.skills_synced == 1u64
+        assert std.sys.Fs.exists("$home/.qwen/QWEN.md")?
+        assert std.sys.Fs.exists("$home/.qwen/skills/blood/SKILL.md")?
+
+        // 7. OpenCode re-sync recognizes its own managed entries under "mcp" without false warnings
+        let _oc1 = sync_target_scoped("opencode", m, pkgs, proj, false)?
+        let oc2 = sync_target_scoped("opencode", m, pkgs, proj, false)?
+        assert oc2.mcp_servers_synced == 3u64
+        assert oc2.warnings.is_empty()
+
+        // 8. Project-scoped sync_harness preserves existing global.yaml & copies companion files
+        std.sys.write_text("$root/global.yaml", "version: 1\n# KEEP_GLOBAL_SENTINEL\n")?
+        let hr = sync_target_scoped("harness", m, pkgs, proj, false)?
+        assert hr.skills_synced == 1u64
+        assert std.sys.Fs.exists("$root/packages/blood/SKILL.md")?
+        assert std.sys.Fs.exists("$root/packages/blood/references/language.md")?
+        let kept = std.sys.Fs.read_text("$root/global.yaml")?
+        assert kept.contains("KEEP_GLOBAL_SENTINEL")
+    }
+}

@@ -7,7 +7,7 @@
   "use strict";
 
   // ------------------------------------------------------------------------
-  // Sync Provider Catalog (13 Supported AI Coding Agents)
+  // Sync Provider Catalog (14 Supported AI Coding Agents)
   // ------------------------------------------------------------------------
   const SYNC_PROVIDERS = [
     {
@@ -19,6 +19,9 @@
       instructions: "AGENTS.md",
       skills: ".opencode/skills/",
       mcps: "opencode.json",
+      globalInstructions: "~/.config/opencode/AGENTS.md",
+      globalSkills: "~/.config/opencode/skills/",
+      globalMcps: "~/.config/opencode/opencode.json",
     },
     {
       id: "codex",
@@ -29,6 +32,9 @@
       instructions: "AGENTS.md",
       skills: ".agents/skills/",
       mcps: ".codex/config.toml",
+      globalInstructions: "~/.codex/AGENTS.md",
+      globalSkills: "~/.agents/skills/",
+      globalMcps: "~/.codex/config.toml",
     },
     {
       id: "claude",
@@ -39,6 +45,9 @@
       instructions: "CLAUDE.md",
       skills: ".claude/skills/",
       mcps: ".mcp.json",
+      globalInstructions: "~/.claude/CLAUDE.md",
+      globalSkills: "~/.claude/skills/",
+      globalMcps: "~/.claude.json",
     },
     {
       id: "antigravity",
@@ -49,6 +58,9 @@
       instructions: ".agents/rules/sweat.md",
       skills: ".agents/skills/",
       mcps: ".gemini/antigravity/mcp_config.json",
+      globalInstructions: "~/.agents/rules/sweat.md",
+      globalSkills: "~/.agents/skills/",
+      globalMcps: "~/.gemini/antigravity/mcp_config.json",
     },
     {
       id: "hermes",
@@ -59,6 +71,9 @@
       instructions: "AGENTS.md",
       skills: ".hermes/skills/",
       mcps: ".hermes/config.yaml",
+      globalInstructions: "~/.hermes/AGENTS.md",
+      globalSkills: "~/.hermes/skills/",
+      globalMcps: "~/.hermes/config.yaml",
     },
     {
       id: "cursor",
@@ -69,6 +84,9 @@
       instructions: ".cursor/rules/sweat.mdc",
       skills: ".cursor/skills/",
       mcps: ".cursor/mcp.json",
+      globalInstructions: "~/.cursor/rules/sweat.mdc",
+      globalSkills: "~/.cursor/skills/",
+      globalMcps: "~/.cursor/mcp.json",
     },
     {
       id: "grok",
@@ -79,6 +97,9 @@
       instructions: "AGENTS.md",
       skills: ".grok/skills/",
       mcps: ".grok/config.toml",
+      globalInstructions: "~/.grok/AGENTS.md",
+      globalSkills: "~/.grok/skills/",
+      globalMcps: "~/.grok/config.toml",
     },
     {
       id: "zcode",
@@ -89,6 +110,9 @@
       instructions: "AGENTS.md",
       skills: ".zcode/skills/",
       mcps: ".zcode/config.json",
+      globalInstructions: "~/.zcode/AGENTS.md",
+      globalSkills: "~/.zcode/skills/",
+      globalMcps: "~/.zcode/config.json",
     },
     {
       id: "windsurf",
@@ -99,6 +123,9 @@
       instructions: ".windsurf/rules/sweat.md",
       skills: ".windsurf/skills/",
       mcps: ".windsurf/mcp_config.json",
+      globalInstructions: "~/.codeium/windsurf/memories/global_rules.md",
+      globalSkills: "~/.codeium/windsurf/skills/",
+      globalMcps: "~/.codeium/windsurf/mcp_config.json",
     },
     {
       id: "copilot",
@@ -109,6 +136,9 @@
       instructions: ".github/copilot-instructions.md",
       skills: ".github/skills/",
       mcps: ".vscode/mcp.json",
+      globalInstructions: "~/.copilot/copilot-instructions.md",
+      globalSkills: "~/.copilot/skills/",
+      globalMcps: "~/.copilot/mcp-config.json",
     },
     {
       id: "gemini",
@@ -119,6 +149,9 @@
       instructions: "GEMINI.md",
       skills: ".gemini/skills/",
       mcps: ".gemini/settings.json",
+      globalInstructions: "~/.gemini/GEMINI.md",
+      globalSkills: "~/.gemini/skills/",
+      globalMcps: "~/.gemini/settings.json",
     },
     {
       id: "cline",
@@ -129,6 +162,22 @@
       instructions: ".clinerules/sweat.md",
       skills: ".cline/skills/",
       mcps: ".cline/mcp.json",
+      globalInstructions: "~/.cline/rules/sweat.md",
+      globalSkills: "~/.cline/skills/",
+      globalMcps: "~/.cline/mcp.json",
+    },
+    {
+      id: "qwen",
+      name: "Qwen Code",
+      monogram: "QW",
+      category: "cli",
+      categoryLabel: "CLI",
+      instructions: "QWEN.md",
+      skills: ".qwen/skills/",
+      mcps: ".qwen/settings.json",
+      globalInstructions: "~/.qwen/QWEN.md",
+      globalSkills: "~/.qwen/skills/",
+      globalMcps: "~/.qwen/settings.json",
     },
     {
       id: "harness",
@@ -136,11 +185,23 @@
       monogram: "SH",
       category: "agent",
       categoryLabel: "Agent",
-      instructions: ".sweat/global.yaml",
-      skills: ".sweat/packages/",
-      mcps: ".sweat/global.yaml",
+      instructions: "~/.sweat/global.yaml",
+      skills: "~/.sweat/packages/",
+      mcps: "~/.sweat/global.yaml",
+      globalInstructions: "~/.sweat/global.yaml",
+      globalSkills: "~/.sweat/packages/",
+      globalMcps: "~/.sweat/global.yaml",
     },
   ];
+
+  function providerPathsForScope(provider) {
+    const isGlobal = Boolean(state.status && state.status.is_global_manifest);
+    return {
+      instructions: isGlobal && provider.globalInstructions ? provider.globalInstructions : provider.instructions,
+      skills: isGlobal && provider.globalSkills ? provider.globalSkills : provider.skills,
+      mcps: isGlobal && provider.globalMcps ? provider.globalMcps : provider.mcps,
+    };
+  }
 
   // ------------------------------------------------------------------------
   // State
@@ -178,7 +239,7 @@
 
     agents: [],
     agentsDetectedCount: 0,
-    agentsTotalTargets: 13,
+    agentsTotalTargets: 14,
     agentsLoaded: false,
     agentsLoading: false,
     agentsError: null,
@@ -2601,7 +2662,7 @@
   }
 
   function updateAgentsBadgeAndCounts() {
-    const total = state.agentsTotalTargets || 13;
+    const total = state.agentsTotalTargets || SYNC_PROVIDERS.length;
     const detected = state.agentsDetectedCount || 0;
     const notFound = Math.max(0, total - detected);
 
@@ -3244,18 +3305,22 @@
         </div>
 
         <ul class="sync-targets-list mono">
-          <li title="Instructions: ${escapeHtml(provider.instructions)}">
+          ${(() => {
+            const p = providerPathsForScope(provider);
+            return `
+          <li title="Instructions: ${escapeHtml(p.instructions)}">
             <span class="target-role">Rules</span>
-            <span class="target-path">${escapeHtml(provider.instructions)}</span>
+            <span class="target-path">${escapeHtml(p.instructions)}</span>
           </li>
-          <li title="Skills: ${escapeHtml(provider.skills)}">
+          <li title="Skills: ${escapeHtml(p.skills)}">
             <span class="target-role">Skills</span>
-            <span class="target-path">${escapeHtml(provider.skills)}</span>
+            <span class="target-path">${escapeHtml(p.skills)}</span>
           </li>
-          <li title="MCP Config: ${escapeHtml(provider.mcps)}">
+          <li title="MCP Config: ${escapeHtml(p.mcps)}">
             <span class="target-role">MCP</span>
-            <span class="target-path">${escapeHtml(provider.mcps)}</span>
-          </li>
+            <span class="target-path">${escapeHtml(p.mcps)}</span>
+          </li>`;
+          })()}
         </ul>
 
         <div class="sync-card-actions">

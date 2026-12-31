@@ -671,7 +671,7 @@ test "ui api detect import and sync global endpoints" {
             assert r_det.status == 200u16
             let det = std.json.decode<DetectResp>(response_body_text(r_det)?)?
             assert det.ok
-            assert det.data.total_targets == 13u64
+            assert det.data.total_targets == 14u64
             assert det.data.detected_count >= 2u64
 
             let saw_oc = false

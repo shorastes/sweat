@@ -1817,8 +1817,8 @@ priv fn handle_sync(cfg: UiConfig, req: http.Request) -> http.Response needs { s
             return err_response(400u16, "INVALID_JSON", "expected JSON body {\"target\": \"<agent>\"}")
         }
     }
-    let target = sweat.core.to_ascii_lower(payload.target.trim())
-    if !sweat.adapters.is_supported_target(target) {
+    let target = sweat.adapters.canonical_target(payload.target)
+    if target.is_empty() {
         return err_response(
             400u16,
             "INVALID_TARGET",
@@ -1867,6 +1867,7 @@ priv fn target_display_name(target: str) -> str {
     if target == "copilot" { return "GitHub Copilot" }
     if target == "gemini" { return "Gemini CLI" }
     if target == "cline" { return "Cline" }
+    if target == "qwen" { return "Qwen Code" }
     if target == "harness" { return "Sweat Harness" }
     target.clone()
 }

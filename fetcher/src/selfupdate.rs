@@ -76,14 +76,24 @@ pub fn platform_asset(tag: &str) -> String {
     }
 }
 
+fn normalize_asset_name(name: &str) -> String {
+    name.trim()
+        .trim_start_matches('*')
+        .replace(' ', ".")
+        .to_ascii_lowercase()
+}
+
 /// Finds the expected hex digest for `name` inside a `SHA256SUMS.txt` body.
+/// Handles filenames with spaces as well as GitHub Releases' space-to-dot renaming.
 pub fn digest_for(sums_text: &str, name: &str) -> Option<String> {
+    let want = normalize_asset_name(name);
     for line in sums_text.lines() {
-        let mut it = line.split_whitespace();
-        let Some(hash) = it.next() else { continue };
-        let Some(file) = it.next() else { continue };
-        let file = file.trim_start_matches('*');
-        if file == name && hash.len() == 64 {
+        let trimmed = line.trim();
+        let Some((hash, rest)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let file = rest.trim().trim_start_matches('*');
+        if normalize_asset_name(file) == want && hash.len() == 64 {
             return Some(hash.to_ascii_lowercase());
         }
     }

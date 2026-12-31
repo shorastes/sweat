@@ -1889,8 +1889,8 @@ pub fn run_sync(
     opts: GlobalOpts,
     raw_target: str,
 ) -> sweat.types.SyncSummary needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { CoreError } {
-    let target = to_ascii_lower(raw_target.trim())
-    if !sweat.adapters.is_supported_target(target) {
+    let target = sweat.adapters.canonical_target(raw_target)
+    if target.is_empty() {
         fail .InvalidArgs {
             message: "unsupported sync target '$raw_target' (expected one of: ${sweat.adapters.SUPPORTED_TARGETS_LIST})",
         }

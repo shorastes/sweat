@@ -7,13 +7,17 @@ pub fn harness_root_dir(packages_dir: str) -> str {
 }
 
 /// Exports the manifest into the files the Sweat Harness (Rust companion) actually reads:
-/// - `global.yaml`: merges `instructions`, `skills`, `plugins`, and `mcp_servers` safely while
-///   preserving Harness-owned sections (`workers`, `routers`, `routing`, `permissions`, `swarm`, `image_workers`).
-/// - `packages/<id>/SKILL.md` for every enabled skill and instruction targeting `harness` (or all agents).
+/// - Global scope (`is_global == true`): merges `instructions`, `skills`, `plugins`, and
+///   `mcp_servers` into `~/.sweat/global.yaml` safely while preserving Harness-owned sections
+///   (`workers`, `routers`, `routing`, `permissions`, `swarm`, `image_workers`).
+/// - Project scope (`is_global == false`): leaves `~/.sweat/global.yaml` intact (Sweat Harness
+///   merges project `sweat.yaml` over `global.yaml` automatically) while ensuring enabled skills
+///   and companion files are materialized under `packages/<id>/`.
 pub fn sync_harness(
     manifest: sweat.types.Manifest,
     packages_dir: str,
     project_dir: str,
+    is_global: bool = false,
 ) -> sweat.types.SyncSummary needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let root = harness_root_dir(packages_dir)
     let files_written: Vec<str> = []
@@ -21,14 +25,17 @@ pub fn sync_harness(
 
     ensure_dir(root)?
     let global_path = path_join(root, "global.yaml")
-    let rendered = if std.sys.Fs.exists(global_path)? {
-        let existing = std.sys.Fs.read_text(global_path)?
-        sweat.core.merge_hub_sections_preserving_harness(existing, manifest)
-    } else {
-        sweat.core.emit_manifest(manifest)
+    let global_exists = std.sys.Fs.exists(global_path)?
+    if is_global || project_dir.replace("\\", "/") == root.replace("\\", "/") || !global_exists {
+        let rendered = if global_exists {
+            let existing = std.sys.Fs.read_text(global_path)?
+            sweat.core.merge_hub_sections_preserving_harness(existing, manifest)
+        } else {
+            sweat.core.emit_manifest(manifest)
+        }
+        std.sys.write_text(global_path, rendered)?
+        files_written.push("global.yaml")
     }
-    std.sys.write_text(global_path, rendered)?
-    files_written.push("global.yaml")
 
     let instructions_synced: u64 = 0
     let skills_synced: u64 = 0
@@ -51,11 +58,28 @@ pub fn sync_harness(
             continue
         }
         validate_item_id(item.id)?
-        let body = read_skill_body(item, packages_dir, project_dir)?
         let dest_dir = path_join(path_join(root, "packages"), item.id)
+        let pkg_dir = resolve_pkg_dir(packages_dir, item)?
         ensure_dir(dest_dir)?
-        std.sys.write_text(path_join(dest_dir, "SKILL.md"), body)?
-        files_written.push(path_join(path_join("packages", item.id), "SKILL.md"))
+        if is_dir(pkg_dir)? && pkg_dir.replace("\\", "/") != dest_dir.replace("\\", "/") {
+            let saw_skill_md = false
+            copy_dir_recursive(
+                pkg_dir,
+                dest_dir,
+                path_join("packages", item.id),
+                mut files_written,
+                mut saw_skill_md,
+            )?
+            if !saw_skill_md {
+                let body = read_skill_body(item, packages_dir, project_dir)?
+                std.sys.write_text(path_join(dest_dir, "SKILL.md"), body)?
+                files_written.push(path_join(path_join("packages", item.id), "SKILL.md"))
+            }
+        } else {
+            let body = read_skill_body(item, packages_dir, project_dir)?
+            std.sys.write_text(path_join(dest_dir, "SKILL.md"), body)?
+            files_written.push(path_join(path_join("packages", item.id), "SKILL.md"))
+        }
         skills_synced += 1u64
     }
 

@@ -75,7 +75,7 @@ priv fn sync_opencode_mcp(
     let cfg_path = path_join(project_dir, rel_path)
     let exists = std.sys.Fs.exists(cfg_path)?
     let existing = if exists { std.sys.Fs.read_text(cfg_path)? } else { "" }
-    let existing_keys = json_existing_mcp_keys(existing, .StandardMcpServers)
+    let existing_keys = json_existing_mcp_keys(existing, .OpencodeMcp)
     let mcp_buf = std.bytes.Bytes.new()
     mcp_buf.push_str("{")
     let count: u64 = 0
@@ -102,7 +102,7 @@ priv fn sync_opencode_mcp(
         if existing_keys.contains(norm_key) {
             let managed = json_existing_entry_is_managed(
                 existing,
-                .StandardMcpServers,
+                .OpencodeMcp,
                 server.id,
                 server.command.trim(),
                 server.url.trim(),

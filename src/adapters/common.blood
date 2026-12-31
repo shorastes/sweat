@@ -21,6 +21,7 @@ priv enum McpJsonEntryKind {
     StandardMcpServers
     CopilotServers
     ZcodeNestedServers
+    OpencodeMcp
 }
 
 priv struct McpJsonTarget {
@@ -660,6 +661,7 @@ priv fn json_existing_mcp_keys(existing_text: str, entry_kind: McpJsonEntryKind)
             let mcp_raw = json_object_field_raw(existing_text, "mcp")
             json_object_field_raw(mcp_raw, "servers")
         },
+        .OpencodeMcp => json_object_field_raw(existing_text, "mcp"),
     }
     if raw_object.is_empty() {
         return keys
@@ -723,6 +725,7 @@ priv fn json_existing_entry_is_managed(
             let mcp_raw = json_object_field_raw(existing_text, "mcp")
             json_object_field_raw(mcp_raw, "servers")
         },
+        .OpencodeMcp => json_object_field_raw(existing_text, "mcp"),
     }
     if raw_object.is_empty() {
         return false
@@ -749,6 +752,18 @@ priv fn json_existing_entry_is_managed(
                 if cmd_res is .Ok(cmd_opt) {
                     if cmd_opt is .Some(s) {
                         ex_cmd = s
+                    }
+                }
+                if ex_cmd.is_empty() && entry_kind == .OpencodeMcp {
+                    let cmd_field_res = try val.field("command")
+                    if cmd_field_res is .Ok(arr_cur) {
+                        let first_res = try arr_cur.index(0u64)
+                        if first_res is .Ok(first_el) {
+                            let s_res = try first_el.as_str()
+                            if s_res is .Ok(s) {
+                                ex_cmd = s
+                            }
+                        }
                     }
                 }
                 let url_res = try val.opt_str("url")
@@ -1048,6 +1063,7 @@ priv fn sync_mcp_json_file(
         .StandardMcpServers => false,
         .CopilotServers => true,
         .ZcodeNestedServers => true,
+        .OpencodeMcp => false,
     }
     let include_enabled = match dest.entry_kind {
         .ZcodeNestedServers => true,
@@ -1175,6 +1191,15 @@ priv fn sync_mcp_json_file(
                 target_key: "servers",
                 default_extra_key: "",
                 default_extra_val_json: "",
+            },
+            servers_json,
+        )?,
+        .OpencodeMcp => merge_json_object_field(
+            existing,
+            JsonMergeSpec {
+                target_key: "mcp",
+                default_extra_key: r"$schema",
+                default_extra_val_json: "\"https://opencode.ai/config.json\"",
             },
             servers_json,
         )?,

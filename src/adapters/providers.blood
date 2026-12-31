@@ -1,7 +1,7 @@
 namespace sweat.adapters
 
-/// Comma-separated list of all 13 supported sync provider target IDs.
-pub const SUPPORTED_TARGETS_LIST: str = "opencode, codex, claude, antigravity, hermes, cursor, grok, zcode, windsurf, copilot, gemini, cline, harness"
+/// Comma-separated list of all 14 supported sync provider target IDs.
+pub const SUPPORTED_TARGETS_LIST: str = "opencode, codex, claude, antigravity, hermes, cursor, grok, zcode, windsurf, copilot, gemini, cline, qwen, harness"
 
 priv const CURSOR_MDC_FRONTMATTER: str = "---\ndescription: Sweat Hub managed project instructions\nalwaysApply: true\n---"
 
@@ -53,7 +53,7 @@ pub fn canonical_target(raw: str) -> str {
     if t == "claude" || t == "claude-code" || t == "claude_code" || t == "claudecode" || t == "claude code" || t == "claude code cli" {
         return "claude"
     }
-    if t == "antigravity" || t == "google-antigravity" || t == "google_antigravity" || t == "google antigravity" {
+    if t == "antigravity" || t == "agy" || t == "agy-cli" || t == "agy cli" || t == "google-antigravity" || t == "google_antigravity" || t == "google antigravity" {
         return "antigravity"
     }
     if t == "hermes" || t == "hermes-agent" || t == "hermes_agent" || t == "hermes agent" {
@@ -79,6 +79,9 @@ pub fn canonical_target(raw: str) -> str {
     }
     if t == "cline" {
         return "cline"
+    }
+    if t == "qwen" || t == "qwen-code" || t == "qwen_code" || t == "qwen code" || t == "qwen cli" {
+        return "qwen"
     }
     if t == "harness" || t == "sweat-harness" || t == "sweat_harness" || t == "sweat harness" || t == "sweat harness (rust)" {
         return "harness"
@@ -196,6 +199,15 @@ pub fn target_layout(target: str) -> TargetLayout {
             mcp_path: ".cline/mcp.json",
         }
     }
+    if target == "qwen" {
+        return TargetLayout {
+            target: "qwen",
+            instructions_file: "QWEN.md",
+            skills_dir: ".qwen/skills",
+            plugins_dir: ".qwen/plugins",
+            mcp_path: ".qwen/settings.json",
+        }
+    }
     if target == "harness" {
         return TargetLayout {
             target: "harness",
@@ -222,8 +234,6 @@ pub fn target_detect_markers(target: str) -> Vec<str> {
         [".codex"]
     } else if target == "claude" {
         [".claude", ".mcp.json", ".claude.json", "CLAUDE.md"]
-    } else if target == "claude" {
-        [".mcp.json", ".claude.json"]
     } else if target == "antigravity" {
         [".gemini/antigravity", ".gemini/config/mcp_config.json", ".agents/rules"]
     } else if target == "hermes" {
@@ -235,13 +245,15 @@ pub fn target_detect_markers(target: str) -> Vec<str> {
     } else if target == "zcode" {
         [".zcode"]
     } else if target == "windsurf" {
-        [".windsurf"]
+        [".windsurf", ".codeium/windsurf"]
     } else if target == "copilot" {
-        [".github/copilot-instructions.md", ".github/skills", ".vscode/mcp.json"]
+        [".copilot", ".github/copilot-instructions.md", ".github/skills", ".vscode/mcp.json"]
     } else if target == "gemini" {
         [".gemini"]
     } else if target == "cline" {
         [".cline", ".clinerules"]
+    } else if target == "qwen" {
+        [".qwen", "QWEN.md"]
     } else if target == "harness" {
         [".sweat/global.yaml", ".sweat/packages", "sweat-harness"]
     } else {
@@ -256,9 +268,13 @@ pub fn target_skills_dirs(target: str) -> Vec<str> {
     } else if target == "codex" {
         [".agents/skills", ".codex/skills"]
     } else if target == "claude" {
-        [".mcp.json", ".claude.json"]
+        [".claude/skills"]
     } else if target == "antigravity" {
         [".agents/skills", ".gemini/antigravity/skills", ".gemini/config/skills"]
+    } else if target == "windsurf" {
+        [".windsurf/skills", ".codeium/windsurf/skills"]
+    } else if target == "copilot" {
+        [".github/skills", ".copilot/skills"]
     } else if target == "harness" {
         [".sweat/packages"]
     } else {
@@ -280,6 +296,10 @@ pub fn target_mcp_paths(target: str) -> Vec<str> {
         [".mcp.json", ".claude.json"]
     } else if target == "antigravity" {
         [".gemini/antigravity/mcp_config.json", ".gemini/config/mcp_config.json"]
+    } else if target == "windsurf" {
+        [".windsurf/mcp_config.json", ".codeium/windsurf/mcp_config.json"]
+    } else if target == "copilot" {
+        [".vscode/mcp.json", ".copilot/mcp-config.json"]
     } else if target == "harness" {
         [".sweat/global.yaml"]
     } else {
@@ -296,12 +316,18 @@ pub fn target_instruction_files(target: str) -> Vec<str> {
         ["AGENTS.md", ".codex/AGENTS.md"]
     } else if target == "claude" {
         ["CLAUDE.md", ".claude/CLAUDE.md"]
-    } else if target == "claude" {
-        [".mcp.json", ".claude.json"]
     } else if target == "antigravity" {
         [".agents/rules/sweat.md", "AGENTS.md"]
+    } else if target == "windsurf" {
+        [".windsurf/rules/sweat.md", ".codeium/windsurf/memories/global_rules.md"]
+    } else if target == "copilot" {
+        [".github/copilot-instructions.md", ".copilot/copilot-instructions.md"]
+    } else if target == "cline" {
+        [".clinerules/sweat.md", ".cline/rules/sweat.md"]
     } else if target == "gemini" {
         ["GEMINI.md", ".gemini/GEMINI.md"]
+    } else if target == "qwen" {
+        ["QWEN.md", ".qwen/QWEN.md"]
     } else if target == "harness" {
         [".sweat/global.yaml"]
     } else {
@@ -310,7 +336,7 @@ pub fn target_instruction_files(target: str) -> Vec<str> {
     }
 }
 
-/// Ordered list of all 13 canonical target IDs.
+/// Ordered list of all 14 canonical target IDs.
 pub fn all_targets() -> Vec<str> {
     [
         "opencode",
@@ -325,11 +351,12 @@ pub fn all_targets() -> Vec<str> {
         "copilot",
         "gemini",
         "cline",
+        "qwen",
         "harness",
     ]
 }
 
-/// Returns true if `target` (already trimmed & ASCII-lowercased) is one of the 13 supported sync providers.
+/// Returns true if `target` (already trimmed & ASCII-lowercased) is one of the 14 supported sync providers.
 pub fn is_supported_target(target: str) -> bool {
     target == "opencode"
         || target == "codex"
@@ -343,6 +370,7 @@ pub fn is_supported_target(target: str) -> bool {
         || target == "copilot"
         || target == "gemini"
         || target == "cline"
+        || target == "qwen"
         || target == "harness"
 }
 
@@ -391,19 +419,22 @@ pub fn sync_target_scoped(
         return sync_zcode(manifest, packages_dir, project_dir, is_global)?
     }
     if target == "windsurf" {
-        return sync_windsurf(manifest, packages_dir, project_dir)?
+        return sync_windsurf(manifest, packages_dir, project_dir, is_global)?
     }
     if target == "copilot" {
-        return sync_copilot(manifest, packages_dir, project_dir)?
+        return sync_copilot(manifest, packages_dir, project_dir, is_global)?
     }
     if target == "gemini" {
         return sync_gemini(manifest, packages_dir, project_dir, is_global)?
     }
     if target == "cline" {
-        return sync_cline(manifest, packages_dir, project_dir)?
+        return sync_cline(manifest, packages_dir, project_dir, is_global)?
+    }
+    if target == "qwen" {
+        return sync_qwen(manifest, packages_dir, project_dir, is_global)?
     }
     if target == "harness" {
-        return sync_harness(manifest, packages_dir, project_dir)?
+        return sync_harness(manifest, packages_dir, project_dir, is_global)?
     }
     fail std.sys.IoError { kind: .Invalid, path: target.clone() }
 }
@@ -791,58 +822,65 @@ pub fn sync_zcode(
     )?
 }
 
-/// Exports enabled Sweat manifest items into Windsurf's native project files:
-/// - `.windsurf/rules/sweat.md` (instructions inside managed markers)
-/// - `.windsurf/skills/<id>/SKILL.md` (and companion files)
-/// - `.windsurf/plugins/<id>/...` (installed enabled plugins)
-/// - `.windsurf/mcp_config.json` (`mcpServers` JSON)
+/// Exports enabled Sweat manifest items into Windsurf's native files:
+/// - Project scope: `.windsurf/rules/sweat.md`, `.windsurf/skills/<id>/SKILL.md`, `.windsurf/mcp_config.json`
+/// - Global scope (`~/`): `.codeium/windsurf/memories/global_rules.md`, `.codeium/windsurf/skills/<id>/SKILL.md`, `.codeium/windsurf/mcp_config.json`
 pub fn sync_windsurf(
     manifest: sweat.types.Manifest,
     packages_dir: str,
     project_dir: str,
+    is_global: bool = false,
 ) -> sweat.types.SyncSummary needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let instr_rel = if is_global { ".codeium/windsurf/memories/global_rules.md" } else { ".windsurf/rules/sweat.md" }
+    let skills_rel = if is_global { ".codeium/windsurf/skills" } else { ".windsurf/skills" }
+    let plugins_rel = if is_global { ".codeium/windsurf/plugins" } else { ".windsurf/plugins" }
+    let mcp_rel = if is_global { ".codeium/windsurf/mcp_config.json" } else { ".windsurf/mcp_config.json" }
     sync_json_provider(
         manifest,
         packages_dir,
         project_dir,
         JsonProviderSpec {
             target: "windsurf",
-            instructions_file: ".windsurf/rules/sweat.md",
-            skills_dir: ".windsurf/skills",
-            plugins_dir: ".windsurf/plugins",
-            mcp_path: ".windsurf/mcp_config.json",
+            instructions_file: instr_rel,
+            skills_dir: skills_rel,
+            plugins_dir: plugins_rel,
+            mcp_path: mcp_rel,
             mcp_kind: .StandardMcpServers,
         },
     )?
 }
 
-/// Exports enabled Sweat manifest items into GitHub Copilot's native project files:
-/// - `.github/copilot-instructions.md` (instructions inside managed markers)
-/// - `.github/skills/<id>/SKILL.md` (and companion files)
-/// - `.github/plugins/<id>/...` (installed enabled plugins)
-/// - `.vscode/mcp.json` (`servers` JSON key with `type: "stdio"|"http"`)
+/// Exports enabled Sweat manifest items into GitHub Copilot's native files:
+/// - Project scope: `.github/copilot-instructions.md`, `.github/skills/<id>/SKILL.md`, `.vscode/mcp.json` (`servers`)
+/// - Global scope (`~/`): `.copilot/copilot-instructions.md`, `.copilot/skills/<id>/SKILL.md`, `.copilot/mcp-config.json` (`mcpServers`)
 pub fn sync_copilot(
     manifest: sweat.types.Manifest,
     packages_dir: str,
     project_dir: str,
+    is_global: bool = false,
 ) -> sweat.types.SyncSummary needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let instr_rel = if is_global { ".copilot/copilot-instructions.md" } else { ".github/copilot-instructions.md" }
+    let skills_rel = if is_global { ".copilot/skills" } else { ".github/skills" }
+    let plugins_rel = if is_global { ".copilot/plugins" } else { ".github/plugins" }
+    let mcp_rel = if is_global { ".copilot/mcp-config.json" } else { ".vscode/mcp.json" }
+    let mcp_kind = if is_global { McpJsonEntryKind.StandardMcpServers } else { McpJsonEntryKind.CopilotServers }
     sync_json_provider(
         manifest,
         packages_dir,
         project_dir,
         JsonProviderSpec {
             target: "copilot",
-            instructions_file: ".github/copilot-instructions.md",
-            skills_dir: ".github/skills",
-            plugins_dir: ".github/plugins",
-            mcp_path: ".vscode/mcp.json",
-            mcp_kind: .CopilotServers,
+            instructions_file: instr_rel,
+            skills_dir: skills_rel,
+            plugins_dir: plugins_rel,
+            mcp_path: mcp_rel,
+            mcp_kind: mcp_kind,
         },
     )?
 }
 
 /// Exports enabled Sweat manifest items into Gemini CLI's native project files:
-/// - `GEMINI.md` (instructions inside managed markers)
+/// - `GEMINI.md` (or `.gemini/GEMINI.md` globally)
 /// - `.gemini/skills/<id>/SKILL.md` (and companion files)
 /// - `.gemini/plugins/<id>/...` (installed enabled plugins)
 /// - `.gemini/settings.json` (`mcpServers` JSON)
@@ -868,26 +906,51 @@ pub fn sync_gemini(
     )?
 }
 
-/// Exports enabled Sweat manifest items into Cline's native project files:
-/// - `.clinerules/sweat.md` (instructions inside managed markers)
-/// - `.cline/skills/<id>/SKILL.md` (and companion files)
-/// - `.cline/plugins/<id>/...` (installed enabled plugins)
-/// - `.cline/mcp.json` (`mcpServers` JSON)
+/// Exports enabled Sweat manifest items into Cline's native files:
+/// - Project scope: `.clinerules/sweat.md`, `.cline/skills/<id>/SKILL.md`, `.cline/mcp.json`
+/// - Global scope (`~/`): `.cline/rules/sweat.md`, `.cline/skills/<id>/SKILL.md`, `.cline/mcp.json`
 pub fn sync_cline(
     manifest: sweat.types.Manifest,
     packages_dir: str,
     project_dir: str,
+    is_global: bool = false,
 ) -> sweat.types.SyncSummary needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let instr_rel = if is_global { ".cline/rules/sweat.md" } else { ".clinerules/sweat.md" }
     sync_json_provider(
         manifest,
         packages_dir,
         project_dir,
         JsonProviderSpec {
             target: "cline",
-            instructions_file: ".clinerules/sweat.md",
+            instructions_file: instr_rel,
             skills_dir: ".cline/skills",
             plugins_dir: ".cline/plugins",
             mcp_path: ".cline/mcp.json",
+            mcp_kind: .StandardMcpServers,
+        },
+    )?
+}
+
+/// Exports enabled Sweat manifest items into Qwen Code's native files:
+/// - Project scope: `QWEN.md`, `.qwen/skills/<id>/SKILL.md`, `.qwen/plugins/<id>/`, `.qwen/settings.json`
+/// - Global scope (`~/`): `.qwen/QWEN.md`, `.qwen/skills/<id>/SKILL.md`, `.qwen/plugins/<id>/`, `.qwen/settings.json`
+pub fn sync_qwen(
+    manifest: sweat.types.Manifest,
+    packages_dir: str,
+    project_dir: str,
+    is_global: bool = false,
+) -> sweat.types.SyncSummary needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let instr_rel = if is_global { ".qwen/QWEN.md" } else { "QWEN.md" }
+    sync_json_provider(
+        manifest,
+        packages_dir,
+        project_dir,
+        JsonProviderSpec {
+            target: "qwen",
+            instructions_file: instr_rel,
+            skills_dir: ".qwen/skills",
+            plugins_dir: ".qwen/plugins",
+            mcp_path: ".qwen/settings.json",
             mcp_kind: .StandardMcpServers,
         },
     )?
