@@ -257,6 +257,12 @@
     syncBatchRunning: false,
     syncStatus: {},
     syncLog: [],
+    syncPlan: null,
+    syncPlanLoading: false,
+
+    auditReport: null,
+    auditLoading: false,
+    auditTab: "findings",
 
     togglingKeys: new Set(),
     removingKeys: new Set(),
@@ -370,6 +376,7 @@
     badgeMcps: $("badge-mcps"),
     badgeAgents: $("badge-agents"),
     badgeSync: $("badge-sync"),
+    badgeAudit: $("badge-audit"),
     badgeHarness: $("badge-harness"),
 
     manifestPill: $("manifest-pill"),
@@ -393,6 +400,7 @@
       mcps: $("view-mcps"),
       agents: $("view-agents"),
       sync: $("view-sync"),
+      audit: $("view-audit"),
       harness: $("view-harness"),
     },
 
@@ -455,7 +463,14 @@
 
     // Sync
     btnSyncClearSelection: $("btn-sync-clear-selection"),
+    btnSyncPreview: $("btn-sync-preview"),
     btnSyncAll: $("btn-sync-all"),
+    syncPlanPanel: $("sync-plan-panel"),
+    syncPlanTitle: $("sync-plan-title"),
+    syncPlanSummary: $("sync-plan-summary"),
+    syncPlanList: $("sync-plan-list"),
+    btnSyncPlanApply: $("btn-sync-plan-apply"),
+    btnSyncPlanClose: $("btn-sync-plan-close"),
     syncFilters: $("sync-filters"),
     syncSearch: $("sync-search"),
     syncGrid: $("sync-grid"),
@@ -463,6 +478,21 @@
     btnCopySyncLog: $("btn-copy-sync-log"),
     btnClearSyncLog: $("btn-clear-sync-log"),
     syncLogBody: $("sync-log-body"),
+
+    // Health & Security Audit
+    btnAuditRefresh: $("btn-audit-refresh"),
+    btnAuditFixDrift: $("btn-audit-fix-drift"),
+    auditMetricScore: $("audit-metric-score"),
+    auditMetricSecurity: $("audit-metric-security"),
+    auditMetricSpec: $("audit-metric-spec"),
+    auditMetricTokens: $("audit-metric-tokens"),
+    auditMetricDrift: $("audit-metric-drift"),
+    auditFilters: $("audit-filters"),
+    auditCountFindings: $("audit-count-findings"),
+    auditCountSecurity: $("audit-count-security"),
+    auditCountDrift: $("audit-count-drift"),
+    auditCountSkills: $("audit-count-skills"),
+    auditContent: $("audit-content"),
 
     // Harness
     harnessSubtitle: $("harness-subtitle"),
@@ -5527,6 +5557,7 @@
         mcps: "MCP Servers",
         agents: "Detected Agents",
         sync: "Sync Targets",
+        audit: "Health & Security",
         harness: "Meta-Harness",
       };
       topbarLabel.textContent = titles[viewName] || "Workspace";
@@ -5555,6 +5586,13 @@
     closeMobileSidebar();
 
     // Pre-load or render cached registry items when opening Explore
+    if (viewName === "audit") {
+      if (!state.auditReport && !state.auditLoading) {
+        loadAudit();
+      } else {
+        renderAuditView();
+      }
+    }
     if (viewName === "explore") {
       if (!state.exploreLoaded && !state.exploreLoading) {
         loadExploreSearch(state.exploreQuery);
@@ -6584,6 +6622,231 @@
         switchView(hashView);
       }
     });
+
+    if (dom.btnSyncPreview) {
+      dom.btnSyncPreview.addEventListener("click", () => {
+        loadSyncPlan();
+      });
+    }
+    if (dom.btnSyncPlanClose) {
+      dom.btnSyncPlanClose.addEventListener("click", () => {
+        state.syncPlan = null;
+        if (dom.syncPlanPanel) dom.syncPlanPanel.hidden = true;
+      });
+    }
+    if (dom.btnSyncPlanApply) {
+      dom.btnSyncPlanApply.addEventListener("click", async () => {
+        if (dom.syncPlanPanel) dom.syncPlanPanel.hidden = true;
+        if (dom.btnSyncAll) dom.btnSyncAll.click();
+      });
+    }
+    if (dom.btnAuditRefresh) {
+      dom.btnAuditRefresh.addEventListener("click", () => {
+        loadAudit({ silent: false });
+      });
+    }
+    if (dom.btnAuditFixDrift) {
+      dom.btnAuditFixDrift.addEventListener("click", async () => {
+        dom.btnAuditFixDrift.disabled = true;
+        try {
+          if (state.status && state.status.is_global_manifest) {
+            await runSyncGlobal();
+          } else {
+            await runSyncAllTargets();
+          }
+          await loadAudit({ silent: true });
+        } finally {
+          dom.btnAuditFixDrift.disabled = false;
+        }
+      });
+    }
+    if (dom.auditFilters) {
+      dom.auditFilters.addEventListener("click", (e) => {
+        const pill = e.target.closest("[data-audit-tab]");
+        if (!pill) return;
+        state.auditTab = pill.dataset.auditTab || "findings";
+        dom.auditFilters.querySelectorAll("[data-audit-tab]").forEach((btn) => {
+          const active = btn === pill;
+          btn.classList.toggle("is-active", active);
+          btn.setAttribute("aria-selected", active ? "true" : "false");
+        });
+        renderAuditView();
+      });
+    }
+  }
+
+  // ------------------------------------------------------------------------
+  // Health & Security Audit + Dry-Run Sync Plan
+  // ------------------------------------------------------------------------
+  async function loadSyncPlan() {
+    if (state.syncPlanLoading) return;
+    state.syncPlanLoading = true;
+    try {
+      const selected = Array.from(state.syncSelected);
+      const q = selected.length === 1 ? `?target=${encodeURIComponent(selected[0])}` : "";
+      const plan = await apiRequest(`/api/sync/plan${q}`);
+      state.syncPlan = plan;
+      renderSyncPlan();
+    } catch (err) {
+      showToast({
+        title: "Dry-run preview failed",
+        detail: err.rawMessage || err.message,
+        type: "error",
+      });
+    } finally {
+      state.syncPlanLoading = false;
+    }
+  }
+
+  function renderSyncPlan() {
+    if (!dom.syncPlanPanel || !state.syncPlan) return;
+    const p = state.syncPlan;
+    dom.syncPlanPanel.hidden = false;
+    if (dom.syncPlanTitle) {
+      dom.syncPlanTitle.textContent = `Dry-Run Sync Plan (${p.scope || "project"} · writes_started=false)`;
+    }
+    if (dom.syncPlanSummary) {
+      dom.syncPlanSummary.textContent = `Root: ${p.sync_dir || "."} · +${p.create_count || 0} create · ~${p.update_count || 0} update · -${p.remove_count || 0} remove`;
+    }
+    if (dom.syncPlanList) {
+      const actions = Array.isArray(p.actions) ? p.actions : [];
+      if (!actions.length) {
+        dom.syncPlanList.innerHTML = `<div class="muted-xs">No file mutations needed for detected targets.</div>`;
+      } else {
+        dom.syncPlanList.innerHTML = actions
+          .slice(0, 120)
+          .map(
+            (a) => `<div class="plan-action-row">
+              <span class="plan-badge is-${escapeHtml(a.action)}">${escapeHtml(a.action)}</span>
+              <span class="kind-badge">${escapeHtml(a.target)}</span>
+              <span>${escapeHtml(a.path)}</span>
+            </div>`
+          )
+          .join("");
+      }
+    }
+  }
+
+  async function loadAudit(options = {}) {
+    if (state.auditLoading) return;
+    state.auditLoading = true;
+    try {
+      const report = await apiRequest("/api/audit");
+      state.auditReport = report;
+      renderAuditBadge();
+      renderAuditView();
+    } catch (err) {
+      if (!options.silent) {
+        showToast({
+          title: "Audit failed",
+          detail: err.rawMessage || err.message,
+          type: "error",
+        });
+      }
+    } finally {
+      state.auditLoading = false;
+    }
+  }
+
+  function renderAuditBadge() {
+    const r = state.auditReport;
+    if (!dom.badgeAudit || !r) return;
+    if (r.high_count > 0) {
+      dom.badgeAudit.textContent = `${r.high_count}!`;
+      dom.badgeAudit.classList.add("is-danger");
+    } else {
+      dom.badgeAudit.textContent = `${r.score}%`;
+      dom.badgeAudit.classList.remove("is-danger");
+    }
+  }
+
+  function renderAuditView() {
+    const r = state.auditReport;
+    if (!dom.auditContent) return;
+    if (!r) {
+      dom.auditContent.innerHTML = `<div class="empty-state"><p>Click <strong>Run Audit</strong> to scan installed skills, validate agentskills.io frontmatter, calculate boot token budget, and detect harness drift.</p></div>`;
+      return;
+    }
+    const tb = r.token_budget || {};
+    if (dom.auditMetricScore) dom.auditMetricScore.textContent = `${r.score}/100`;
+    if (dom.auditMetricSecurity) dom.auditMetricSecurity.textContent = `${r.high_count}H · ${r.medium_count}M`;
+    if (dom.auditMetricSpec) dom.auditMetricSpec.textContent = `${r.spec_valid_count}/${r.spec_total_count}`;
+    if (dom.auditMetricTokens) dom.auditMetricTokens.textContent = `~${tb.boot_catalog_tokens || 0} tok`;
+    const totalDrift = (r.drift_missing_count || 0) + (r.drift_stale_count || 0);
+    if (dom.auditMetricDrift) dom.auditMetricDrift.textContent = `${totalDrift} (${r.drift_untracked_count || 0} local)`;
+    if (dom.btnAuditFixDrift) dom.btnAuditFixDrift.hidden = totalDrift === 0;
+
+    const findings = Array.isArray(r.findings) ? r.findings : [];
+    const secFindings = findings.filter((f) => f.category === "security" || f.category === "mcp");
+    const driftList = Array.isArray(r.drift) ? r.drift : [];
+    const skills = Array.isArray(r.skills) ? r.skills : [];
+
+    if (dom.auditCountFindings) dom.auditCountFindings.textContent = String(findings.length);
+    if (dom.auditCountSecurity) dom.auditCountSecurity.textContent = String(secFindings.length);
+    if (dom.auditCountDrift) dom.auditCountDrift.textContent = String(driftList.length);
+    if (dom.auditCountSkills) dom.auditCountSkills.textContent = String(skills.length);
+
+    const renderFinding = (f) => `
+      <div class="audit-finding-card sev-${escapeHtml(f.severity)}">
+        <div class="audit-finding-top">
+          <div class="audit-finding-badges">
+            <span class="sev-badge sev-${escapeHtml(f.severity)}">${escapeHtml(f.severity)}</span>
+            <span class="kind-badge">${escapeHtml(f.category)}</span>
+            <strong class="mono">${escapeHtml(f.item_id)}</strong>
+            <span class="mono muted-xs">${escapeHtml(f.code)}</span>
+          </div>
+          ${f.path ? `<span class="mono audit-finding-meta">${escapeHtml(f.path)}</span>` : ""}
+        </div>
+        <div class="audit-finding-msg">${escapeHtml(f.message)}</div>
+        ${f.suggestion ? `<div class="audit-finding-meta">Fix: ${escapeHtml(f.suggestion)}</div>` : ""}
+      </div>`;
+
+    if (state.auditTab === "findings") {
+      dom.auditContent.innerHTML = findings.length
+        ? findings.map(renderFinding).join("")
+        : `<div class="audit-finding-card"><div class="audit-finding-badges"><span class="sev-badge sev-ok">CLEAN</span><strong>Zero security, spec, or drift issues found.</strong></div></div>`;
+    } else if (state.auditTab === "security") {
+      dom.auditContent.innerHTML = secFindings.length
+        ? secFindings.map(renderFinding).join("")
+        : `<div class="audit-finding-card"><div class="audit-finding-badges"><span class="sev-badge sev-ok">SECURE</span><strong>No OWASP prompt-injection, hidden Unicode, or plaintext MCP secret issues detected.</strong></div></div>`;
+    } else if (state.auditTab === "drift") {
+      dom.auditContent.innerHTML = driftList.length
+        ? driftList
+            .map(
+              (d) => `<div class="audit-finding-card">
+                <div class="audit-finding-top">
+                  <div class="audit-finding-badges">
+                    <span class="sev-badge ${d.status === "untracked" ? "sev-low" : "sev-medium"}">${escapeHtml(d.status)}</span>
+                    <span class="kind-badge">${escapeHtml(d.target)}</span>
+                    <strong class="mono">${escapeHtml(d.id)}</strong>
+                  </div>
+                  <span class="mono audit-finding-meta">${escapeHtml(d.path)}</span>
+                </div>
+                <div class="audit-finding-msg">${escapeHtml(d.detail)}</div>
+              </div>`
+            )
+            .join("")
+        : `<div class="audit-finding-card"><div class="audit-finding-badges"><span class="sev-badge sev-ok">IN SYNC</span><strong>All detected harnesses match your manifest with zero drift.</strong></div></div>`;
+    } else {
+      if (!skills.length) {
+        dom.auditContent.innerHTML = `<div class="audit-finding-card">No skills installed yet.</div>`;
+      } else {
+        dom.auditContent.innerHTML = `<table class="audit-skill-table">
+          <thead><tr><th>Skill</th><th>Spec</th><th>Lines</th><th>Boot Catalog</th><th>Full Body</th><th>Security</th></tr></thead>
+          <tbody>${skills
+            .map(
+              (s) => `<tr>
+                <td class="mono"><strong>${escapeHtml(s.id)}</strong> ${s.enabled ? "" : '<span class="muted-xs">(off)</span>'}</td>
+                <td><span class="sev-badge ${s.valid_spec ? "sev-ok" : "sev-medium"}">${s.valid_spec ? "VALID" : "WARN"}</span></td>
+                <td class="mono">${s.lines || 0}</td>
+                <td class="mono">~${s.catalog_tokens || 0} tok</td>
+                <td class="mono">~${s.body_tokens || 0} tok</td>
+                <td>${s.security_high > 0 ? `<span class="sev-badge sev-high">${s.security_high} HIGH</span>` : s.security_medium > 0 ? `<span class="sev-badge sev-medium">${s.security_medium} MED</span>` : `<span class="sev-badge sev-ok">OK</span>`}</td>
+              </tr>`
+            )
+            .join("")}</tbody></table>`;
+      }
+    }
   }
 
   // ------------------------------------------------------------------------
@@ -6609,6 +6872,7 @@
         renderHubOverviewStrip();
       });
     }
+    loadAudit({ silent: true });
 
     // Silently prefetch harness runs so sidebar Harness badge is live
     if (!state.harness.loaded && !state.harness.loading && !state.harness.runsLoaded) {

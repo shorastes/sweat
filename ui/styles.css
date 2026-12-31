@@ -4487,3 +4487,199 @@ body {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+/* ==========================================================================
+   Health & Security Audit + Dry-Run Sync Plan Preview
+   ========================================================================== */
+.sync-plan-panel {
+  margin-bottom: 16px;
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid rgba(220, 38, 38, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sync-plan-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.sync-plan-head strong {
+  display: block;
+  font-size: 13.5px;
+  color: var(--text-primary);
+}
+
+.sync-plan-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sync-plan-list {
+  max-height: 220px;
+  overflow-y: auto;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.plan-action-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  line-height: 1.4;
+}
+
+.plan-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 56px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+}
+
+.plan-badge.is-create {
+  background: rgba(16, 185, 129, 0.14);
+  color: #34d399;
+}
+
+.plan-badge.is-update {
+  background: rgba(59, 130, 246, 0.14);
+  color: #93c5fd;
+}
+
+.plan-badge.is-remove {
+  background: rgba(220, 38, 38, 0.16);
+  color: #fda4af;
+}
+
+.audit-content {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.audit-finding-card {
+  padding: 13px 15px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.audit-finding-card.sev-high {
+  border-color: rgba(220, 38, 38, 0.55);
+  background: linear-gradient(90deg, rgba(220, 38, 38, 0.08), var(--bg-surface) 35%);
+}
+
+.audit-finding-card.sev-medium {
+  border-color: rgba(245, 158, 11, 0.45);
+}
+
+.audit-finding-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.audit-finding-badges {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.sev-badge {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 4px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.sev-badge.sev-high {
+  background: rgba(220, 38, 38, 0.2);
+  color: #fda4af;
+}
+
+.sev-badge.sev-medium {
+  background: rgba(245, 158, 11, 0.18);
+  color: #fcd34d;
+}
+
+.sev-badge.sev-low {
+  background: rgba(161, 161, 170, 0.14);
+  color: var(--text-secondary);
+}
+
+.sev-badge.sev-ok {
+  background: rgba(16, 185, 129, 0.15);
+  color: #34d399;
+}
+
+.audit-finding-msg {
+  font-size: 13px;
+  color: var(--text-primary);
+  line-height: 1.45;
+}
+
+.audit-finding-meta {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.audit-skill-table {
+  width: 100%;
+  border-collapse: collapse;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  font-size: 12.5px;
+}
+
+.audit-skill-table th,
+.audit-skill-table td {
+  padding: 9px 12px;
+  text-align: left;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.audit-skill-table th {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+  background: var(--bg-canvas);
+}
+
+.audit-skill-table tr:last-child td {
+  border-bottom: none;
+}
+
+.nav-badge.is-danger {
+  background: rgba(220, 38, 38, 0.25);
+  color: #fecdd3;
+  border-color: rgba(220, 38, 38, 0.5);
+}

@@ -55,8 +55,17 @@ pub enum Command {
         no_sync: bool
     }
     Detect
-    Sync { target: str }
-    SyncGlobal { target: str }
+    Validate
+    Audit
+    Check
+    Sync {
+        target: str
+        dry_run: bool = false
+    }
+    SyncGlobal {
+        target: str
+        dry_run: bool = false
+    }
     McpSearch {
         query: str
         refresh: bool
@@ -720,6 +729,7 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
     let saw_forge_flag = saw_harness_area || saw_harness_description
     let saw_publish_flag = saw_harness_out_dir
     let saw_any_harness_flag = saw_probe_flag || saw_run_flag || saw_harness_proxy_url || saw_swarm_flag || saw_forge_flag || saw_publish_flag || saw_harness_limit
+    let saw_non_dry_harness_flag = saw_probe_flag || saw_run_flag || saw_harness_proxy_url || saw_harness_tasks || harness_merge || harness_keep_worktrees || saw_forge_flag || saw_publish_flag || saw_harness_limit
     if positionals.is_empty() {
         if saw_ui_only_flag || saw_net_flag {
             fail .InvalidArgs { message: "UI/server options (--port/--host/--ui-dir/--no-open) require 'ui', 'serve', or 'harness proxy'" }
@@ -1035,14 +1045,14 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
             message: "unknown 'harness' subcommand '$hsub' (expected: probe, run, proxy, swarm, profiles, forge, publish, install-profile, runs, help)",
         }
     }
-    if saw_any_harness_flag {
+    if saw_non_dry_harness_flag || (harness_dry_run && sub != "sync") {
         fail .InvalidArgs { message: "Harness options (--url/--api-key-env/--worker/--profile/--area/--description/--limit) require 'sweat harness' or 'sweat run'" }
     }
     if sub == "sync" {
         if global_flag {
             if positionals.len() > 2 {
                 fail .InvalidArgs {
-                    message: "usage: sweat sync --global [target] (supported: ${sweat.adapters.SUPPORTED_TARGETS_LIST})",
+                    message: "usage: sweat sync --global [target] [--dry-run] (supported: ${sweat.adapters.SUPPORTED_TARGETS_LIST})",
                 }
             }
             let target = ""
@@ -1055,11 +1065,11 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
                 }
                 target = canon
             }
-            return ParsedCli { opts, cmd: .SyncGlobal { target } }
+            return ParsedCli { opts, cmd: .SyncGlobal { target, dry_run: harness_dry_run } }
         }
         if positionals.len() != 2 {
             fail .InvalidArgs {
-                message: "usage: sweat sync <target> (supported: ${sweat.adapters.SUPPORTED_TARGETS_LIST})",
+                message: "usage: sweat sync <target> [--dry-run] (supported: ${sweat.adapters.SUPPORTED_TARGETS_LIST})",
             }
         }
         let target = sweat.adapters.canonical_target(positionals[1])
@@ -1068,7 +1078,7 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
                 message: "unsupported sync target '${positionals[1]}' (expected one of: ${sweat.adapters.SUPPORTED_TARGETS_LIST})",
             }
         }
-        return ParsedCli { opts, cmd: .Sync { target } }
+        return ParsedCli { opts, cmd: .Sync { target, dry_run: harness_dry_run } }
     }
     if global_flag {
         fail .InvalidArgs { message: "'--global' is only valid with 'sweat sync', 'sweat mcp', or 'sweat serve'" }
@@ -1138,6 +1148,24 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
             fail .InvalidArgs { message: "'sweat detect' takes no positional arguments" }
         }
         return ParsedCli { opts, cmd: .Detect }
+    }
+    if sub == "validate" {
+        if positionals.len() > 1 {
+            fail .InvalidArgs { message: "'sweat validate' takes no positional arguments" }
+        }
+        return ParsedCli { opts, cmd: .Validate }
+    }
+    if sub == "audit" {
+        if positionals.len() > 1 {
+            fail .InvalidArgs { message: "'sweat audit' takes no positional arguments" }
+        }
+        return ParsedCli { opts, cmd: .Audit }
+    }
+    if sub == "check" {
+        if positionals.len() > 1 {
+            fail .InvalidArgs { message: "'sweat check' takes no positional arguments" }
+        }
+        return ParsedCli { opts, cmd: .Check }
     }
 
     fail .InvalidArgs { message: "unknown command '$sub' (run 'sweat --help')" }
@@ -1936,7 +1964,25 @@ priv fn print_sync_summary(summary: sweat.types.SyncSummary, heading: str) needs
     }
 }
 
-priv fn cmd_sync(opts: GlobalOpts, target: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { CoreError } {
+priv fn print_sync_plan(plan: SyncPlan) needs { std.sys.Stdio } fails { CoreError } {
+    write_stdout("Dry-run sync plan (writes_started=false, scope=${plan.scope}, root=${plan.sync_dir}):\n")?
+    write_stdout("  create: ${plan.create_count}  update: ${plan.update_count}  remove: ${plan.remove_count}\n")?
+    for a in plan.actions {
+        let sign = if a.action == "create" { "+" } else if a.action == "remove" { "-" } else { "~" }
+        write_stdout("  [$sign] (${a.target}) ${a.path}\n")?
+    }
+}
+
+priv fn cmd_sync(opts: GlobalOpts, target: str, dry_run: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { CoreError } {
+    if dry_run {
+        let plan = plan_sync(opts, target)?
+        if opts.json {
+            write_json_envelope("sync-plan", std.json.encode(plan))?
+            return
+        }
+        print_sync_plan(plan)?
+        return
+    }
     let home = resolve_home_dir(opts)?
     let sync_dir = sync_dir_for_manifest(opts.manifest_path, home)
     let summary = run_sync(opts, target)?
@@ -1947,7 +1993,25 @@ priv fn cmd_sync(opts: GlobalOpts, target: str) needs { std.sys.Fs, std.sys.Env,
     print_sync_summary(summary, "Synced target '${summary.target}' into $sync_dir:")?
 }
 
-priv fn cmd_sync_global(opts: GlobalOpts, target: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { CoreError } {
+priv fn cmd_sync_global(opts: GlobalOpts, target: str, dry_run: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { CoreError } {
+    if dry_run {
+        let home = resolve_home_dir(opts)?
+        let g_opts = GlobalOpts {
+            manifest_path: global_manifest_path(home),
+            home_dir: opts.home_dir.clone(),
+            fetcher_path: opts.fetcher_path.clone(),
+            json: opts.json,
+            yes: opts.yes,
+            no_tty: opts.no_tty,
+        }
+        let plan = plan_sync(g_opts, target)?
+        if opts.json {
+            write_json_envelope("sync-plan", std.json.encode(plan))?
+            return
+        }
+        print_sync_plan(plan)?
+        return
+    }
     let home = resolve_home_dir(opts)?
     let project_dir = project_dir_for_manifest(opts.manifest_path)
     let summaries = sync_global_from(home, project_dir, target)?
@@ -1974,6 +2038,28 @@ priv fn cmd_sync_global(opts: GlobalOpts, target: str) needs { std.sys.Fs, std.s
     for s in summaries {
         let t = s.target.clone()
         print_sync_summary(s, "Synced global target '$t' into $global_root:")?
+    }
+}
+
+priv fn cmd_audit_report(opts: GlobalOpts, mode: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { CoreError } {
+    let report = run_workspace_audit(opts)?
+    if opts.json {
+        write_json_envelope(mode, std.json.encode(report))?
+        return
+    }
+    write_stdout("Sweat Hub ${mode} (scope=${report.scope}, health=${report.score}/100)\n")?
+    write_stdout("  agentskills.io spec: ${report.spec_valid_count}/${report.spec_total_count} valid\n")?
+    write_stdout("  Boot token budget:   ~${report.token_budget.boot_catalog_tokens} catalog tokens (${report.token_budget.active_skills} active skills, ${report.token_budget.active_mcps} MCPs)\n")?
+    write_stdout("  Security & checks:   ${report.high_count} high, ${report.medium_count} medium, ${report.low_count} low\n")?
+    write_stdout("  Harness drift:       ${report.drift_missing_count} missing, ${report.drift_stale_count} stale, ${report.drift_untracked_count} untracked\n")?
+    for f in report.findings {
+        if mode == "validate" && f.category != "spec" {
+            continue
+        }
+        if mode == "check" && f.category != "drift" {
+            continue
+        }
+        write_stdout("  [${f.severity}/${f.category}] ${f.item_id}: ${f.message}\n")?
     }
 }
 
@@ -2320,8 +2406,11 @@ priv fn dispatch(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Proces
         .Categories => cmd_categories(opts)?,
         .Import { agent, no_sync } => cmd_import(opts, agent, no_sync)?,
         .Detect => cmd_detect(opts)?,
-        .Sync { target } => cmd_sync(opts, target)?,
-        .SyncGlobal { target } => cmd_sync_global(opts, target)?,
+        .Validate => cmd_audit_report(opts, "validate")?,
+        .Audit => cmd_audit_report(opts, "audit")?,
+        .Check => cmd_audit_report(opts, "check")?,
+        .Sync { target, dry_run } => cmd_sync(opts, target, dry_run)?,
+        .SyncGlobal { target, dry_run } => cmd_sync_global(opts, target, dry_run)?,
         .McpSearch { query, refresh, global_scope } => cmd_mcp_search(opts, query, refresh, global_scope)?,
         .McpInspect { spec, refresh, global_scope } => cmd_mcp_inspect(opts, spec, refresh, global_scope)?,
         .McpCall { spec, args_json, global_scope } => cmd_mcp_call(opts, spec, args_json, global_scope)?,

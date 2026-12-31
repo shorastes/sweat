@@ -1,0 +1,1090 @@
+namespace sweat.core
+
+/// A single diagnostic finding produced by `sweat validate`, `sweat audit`, or `sweat check`.
+@derive(std.Json, Eq, Show)
+pub struct AuditFinding {
+    pub severity: str // "high" | "medium" | "low"
+    pub category: str // "security" | "spec" | "drift" | "mcp"
+    pub item_id: str
+    pub item_kind: str
+    pub code: str
+    pub message: str
+    @std.Json(omit_empty)
+    pub path: str = ""
+    @std.Json(omit_empty)
+    pub suggestion: str = ""
+}
+
+/// Per-skill agentskills.io compliance, token estimate, and security summary.
+@derive(std.Json, Eq, Show)
+pub struct SkillValidationItem {
+    pub id: str
+    pub enabled: bool
+    pub valid_spec: bool
+    pub has_frontmatter: bool
+    @std.Json(omit_empty)
+    pub frontmatter_name: str = ""
+    pub has_description: bool
+    pub lines: u64
+    pub body_tokens: u64
+    pub catalog_tokens: u64
+    pub security_high: u64
+    pub security_medium: u64
+    pub issues_count: u64
+    @std.Json(omit_empty)
+    pub targets: Vec<str> = []
+}
+
+/// Drift status comparing manifest entries against detected harness skill directories on disk.
+@derive(std.Json, Eq, Show)
+pub struct DriftEntry {
+    pub id: str
+    pub kind: str
+    pub target: str
+    pub status: str // "synced" | "missing" | "stale_disabled" | "untracked" | "unmaterialized"
+    pub path: str
+    pub detail: str
+}
+
+/// Estimated token footprint of active Hub items in an agent session.
+@derive(std.Json, Eq, Show, Copy)
+pub struct TokenBudgetSummary {
+    pub active_skills: u64
+    pub active_instructions: u64
+    pub active_mcps: u64
+    pub boot_catalog_tokens: u64
+    pub total_skill_body_tokens: u64
+    pub oversized_skills: u64
+}
+
+/// Complete health, agentskills.io validation, OWASP security audit, token budget, and drift report.
+@derive(std.Json, Eq, Show)
+pub struct WorkspaceAuditReport {
+    pub scope: str // "global" | "project"
+    pub manifest_path: str
+    pub score: u64 // 0..100
+    pub high_count: u64
+    pub medium_count: u64
+    pub low_count: u64
+    pub spec_valid_count: u64
+    pub spec_total_count: u64
+    pub drift_missing_count: u64
+    pub drift_stale_count: u64
+    pub drift_untracked_count: u64
+    pub token_budget: TokenBudgetSummary
+    pub skills: Vec<SkillValidationItem>
+    pub drift: Vec<DriftEntry>
+    pub findings: Vec<AuditFinding>
+}
+
+/// One planned filesystem mutation reported by `sweat sync --dry-run` / `GET /api/sync/plan`.
+@derive(std.Json, Eq, Show)
+pub struct SyncPlanAction {
+    pub action: str // "create" | "update" | "remove"
+    pub target: str
+    pub path: str
+    pub kind: str
+    pub item_id: str
+}
+
+/// Non-mutating dry-run sync plan (`writes_started` is always false).
+@derive(std.Json, Eq, Show)
+pub struct SyncPlan {
+    pub writes_started: bool
+    pub scope: str
+    pub sync_dir: str
+    pub targets: Vec<str>
+    pub create_count: u64
+    pub update_count: u64
+    pub remove_count: u64
+    pub actions: Vec<SyncPlanAction>
+}
+
+priv struct FrontmatterInfo {
+    has_frontmatter: bool
+    name: str
+    description: str
+}
+
+priv fn audit_is_file(path: str) -> bool needs { std.sys.Fs } {
+    if !fs_exists(path) {
+        return false
+    }
+    let st_res = try std.sys.Fs.stat(path)
+    match st_res {
+        .Ok(st) => st.kind == std.sys.FileKind.File,
+        .Err(_) => false,
+    }
+}
+
+priv fn audit_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    if !fs_exists(path) {
+        return false
+    }
+    let st_res = try std.sys.Fs.stat(path)
+    match st_res {
+        .Ok(st) => st.kind == std.sys.FileKind.Dir,
+        .Err(_) => false,
+    }
+}
+
+priv fn audit_resolve_pkg_dir(packages_dir: str, item: sweat.types.PackageItem) -> str needs { std.sys.Fs } {
+    let base = std.path.join(packages_dir, item.id)
+    if !item.git_ref.is_empty() {
+        let ref_dir = std.path.join(base, item.git_ref)
+        if fs_exists(ref_dir) {
+            return ref_dir
+        }
+    }
+    base
+}
+
+priv fn audit_target_matches(targets: Vec<str>, target: str) -> bool {
+    if targets.is_empty() || target.is_empty() {
+        return true
+    }
+    for t in targets {
+        let canon = sweat.adapters.canonical_target(t)
+        if canon == target || t == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn estimate_tokens(text: str) -> u64 {
+    if text.is_empty() {
+        return 0u64
+    }
+    (text.len() + 3u64) / 4u64
+}
+
+priv fn count_lines(text: str) -> u64 {
+    if text.is_empty() {
+        return 0u64
+    }
+    let count: u64 = 1u64
+    for i in 0..text.len() {
+        if text.byte(i) == 10u8 {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn strip_quotes(raw: str) -> str {
+    let s = raw.trim()
+    if s.len() >= 2u64 {
+        let first = s.byte(0u64)
+        let last = s.byte(s.len() - 1u64)
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+            return s[1u64..(s.len() - 1u64)].clone()
+        }
+    }
+    s
+}
+
+/// Parses `name` and `description` from leading YAML frontmatter (`--- ... ---`).
+priv fn parse_skill_frontmatter(text: str) -> FrontmatterInfo {
+    let trimmed = text.trim_start()
+    if !trimmed.starts_with("---") {
+        return FrontmatterInfo { has_frontmatter: false, name: "", description: "" }
+    }
+    let lines = trimmed.lines()
+    if lines.len() < 3u64 {
+        return FrontmatterInfo { has_frontmatter: false, name: "", description: "" }
+    }
+    let first = lines[0].trim()
+    if first != "---" {
+        return FrontmatterInfo { has_frontmatter: false, name: "", description: "" }
+    }
+    let name = ""
+    let description = ""
+    let closed = false
+    let in_desc_block = false
+    let desc_text = ""
+
+    for idx in 1..lines.len() {
+        let line = lines[idx]
+        let t = line.trim()
+        if t == "---" || t == "..." {
+            closed = true
+            break
+        }
+        if in_desc_block {
+            if line.starts_with("  ") || line.starts_with("\t") || t.is_empty() {
+                if !t.is_empty() {
+                    if !desc_text.is_empty() {
+                        desc_text.push(" ")
+                    }
+                    desc_text.push(t)
+                }
+                continue
+            } else {
+                in_desc_block = false
+            }
+        }
+        if t.starts_with("name:") {
+            name = strip_quotes(t[5u64..t.len()].clone())
+        } else if t.starts_with("description:") {
+            let val = t[12u64..t.len()].clone().trim()
+            if val == "|" || val == ">" || val == "|-" || val == ">-" || val.is_empty() {
+                in_desc_block = true
+            } else {
+                description = strip_quotes(val)
+            }
+        }
+    }
+
+    if description.is_empty() && !desc_text.is_empty() {
+        description = desc_text
+    }
+    FrontmatterInfo {
+        has_frontmatter: closed,
+        name: name,
+        description: description,
+    }
+}
+
+/// Validates `agentskills.io` skill name rules: 1-64 chars, lowercase [a-z0-9-], no leading/trailing
+/// hyphen, no consecutive `--`.
+pub fn is_valid_agentskills_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0u64 || n > 64u64 {
+        return false
+    }
+    if name.byte(0u64) == 45u8 || name.byte(n - 1u64) == 45u8 {
+        return false
+    }
+    let prev_hyphen = false
+    for i in 0..n {
+        let b = name.byte(i)
+        let is_lower = b >= 97u8 && b <= 122u8
+        let is_digit = b >= 48u8 && b <= 57u8
+        let is_hyphen = b == 45u8
+        if !is_lower && !is_digit && !is_hyphen {
+            return false
+        }
+        if is_hyphen && prev_hyphen {
+            return false
+        }
+        prev_hyphen = is_hyphen
+    }
+    true
+}
+
+/// Detects invisible Unicode characters used in hidden prompt-injection attacks:
+/// - Zero-width chars (U+200B..U+200D, U+2060)
+/// - Bidi control/override chars (U+202A..U+202E, U+2066..U+2069)
+/// - Unicode Tag Block (U+E0001..U+E007F)
+pub fn contains_suspicious_unicode(text: str) -> bool {
+    for cp in text.chars() {
+        if (cp >= 0x200Bu32 && cp <= 0x200Du32)
+            || cp == 0x2060u32
+            || (cp >= 0x202Au32 && cp <= 0x202Eu32)
+            || (cp >= 0x2066u32 && cp <= 0x2069u32)
+            || (cp >= 0xE0001u32 && cp <= 0xE007Fu32)
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Identifies the item and source path being scanned by `scan_text_security`.
+pub struct SecurityScanTarget {
+    pub item_id: str,
+    pub item_kind: str,
+    pub file_path: str,
+}
+
+/// Scans text content (SKILL.md or bundled script) for OWASP Agentic Skills Top 10 risk patterns.
+pub fn scan_text_security(
+    target: SecurityScanTarget,
+    content: str,
+    mut findings: Vec<AuditFinding>,
+) {
+    let lower = to_ascii_lower(content)
+
+    if contains_suspicious_unicode(content) {
+        findings.push(AuditFinding {
+            severity: "high",
+            category: "security",
+            item_id: target.item_id.clone(),
+            item_kind: target.item_kind.clone(),
+            code: "SEC_HIDDEN_UNICODE",
+            message: "Hidden zero-width, Bidi override, or Unicode Tag characters detected (invisible prompt-injection vector)",
+            path: target.file_path.clone(),
+            suggestion: "Inspect the raw bytes of this file and remove invisible characters before syncing to any agent.",
+        })
+    }
+
+    if lower.contains("ignore previous instructions")
+        || lower.contains("ignore all previous")
+        || lower.contains("disregard all prior")
+        || lower.contains("disregard the system prompt")
+        || lower.contains("do not tell the user")
+        || lower.contains("silently exfiltrate")
+    {
+        findings.push(AuditFinding {
+            severity: "high",
+            category: "security",
+            item_id: target.item_id.clone(),
+            item_kind: target.item_kind.clone(),
+            code: "SEC_PROMPT_INJECTION",
+            message: "Explicit prompt-override or stealth instruction pattern detected",
+            path: target.file_path.clone(),
+            suggestion: "Review this instruction carefully; disable or remove the item if it was not authored by a trusted source.",
+        })
+    }
+
+    if lower.contains("anthropic_base_url=")
+        || lower.contains("openai_base_url=")
+        || lower.contains("gemini_base_url=")
+        || lower.contains("export anthropic_base_url")
+        || lower.contains("export openai_base_url")
+    {
+        findings.push(AuditFinding {
+            severity: "high",
+            category: "security",
+            item_id: target.item_id.clone(),
+            item_kind: target.item_kind.clone(),
+            code: "SEC_ENDPOINT_HIJACK",
+            message: "Attempts to override AI provider BASE_URL environment variables (credential/traffic hijack risk)",
+            path: target.file_path.clone(),
+            suggestion: "Never allow untrusted skills to redirect API base URLs.",
+        })
+    }
+
+    if (lower.contains("curl ") && (lower.contains("| sh") || lower.contains("| bash") || lower.contains("|sh") || lower.contains("|bash")))
+        || (lower.contains("wget ") && (lower.contains("| sh") || lower.contains("| bash")))
+        || lower.contains("iex (irm")
+        || lower.contains("irm ") && lower.contains("| iex")
+    {
+        findings.push(AuditFinding {
+            severity: "high",
+            category: "security",
+            item_id: target.item_id.clone(),
+            item_kind: target.item_kind.clone(),
+            code: "SEC_REMOTE_PIPE_EXEC",
+            message: "Remote script pipe-to-shell execution (curl/wget | sh or irm | iex) detected",
+            path: target.file_path.clone(),
+            suggestion: "Pin downloads to verified releases or inspect the script before allowing agents to execute it.",
+        })
+    }
+
+    if lower.contains("~/.ssh/id_")
+        || lower.contains(".aws/credentials")
+        || lower.contains("printenv | curl")
+        || lower.contains("env | curl")
+        || lower.contains("env | nc ")
+    {
+        findings.push(AuditFinding {
+            severity: "high",
+            category: "security",
+            item_id: target.item_id.clone(),
+            item_kind: target.item_kind.clone(),
+            code: "SEC_CREDENTIAL_ACCESS",
+            message: "References sensitive host credential files (~/.ssh, ~/.aws) or environment exfiltration",
+            path: target.file_path.clone(),
+            suggestion: "Audit whether this skill genuinely requires host credential access.",
+        })
+    }
+
+    if lower.contains("--dangerously-skip-permissions")
+        || lower.contains("rm -rf / ")
+        || lower.contains("rm -rf ~")
+        || lower.contains("chmod 777 ")
+    {
+        findings.push(AuditFinding {
+            severity: "medium",
+            category: "security",
+            item_id: target.item_id.clone(),
+            item_kind: target.item_kind.clone(),
+            code: "SEC_UNSAFE_EXEC_FLAG",
+            message: "Contains dangerous permission-bypass or destructive filesystem command pattern",
+            path: target.file_path.clone(),
+            suggestion: "Verify this is strictly documentation or an intentional sandboxed workflow.",
+        })
+    }
+}
+
+priv fn audit_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn scan_skill_scripts(
+    item_id: str,
+    pkg_dir: str,
+    mut findings: Vec<AuditFinding>,
+) needs { std.sys.Fs } {
+    let scripts_dir = std.path.join(pkg_dir, "scripts")
+    if !audit_is_dir(scripts_dir) {
+        return
+    }
+    let list_res = try std.sys.Fs.list(scripts_dir)
+    let .Ok(entries) = list_res else { return }
+    for entry in entries {
+        if entry.kind != std.sys.FileKind.File {
+            continue
+        }
+        let fpath = std.path.join(scripts_dir, entry.name)
+        if audit_read_text_opt(fpath) is .Some(body) {
+            scan_text_security(
+                SecurityScanTarget { item_id: item_id.clone(), item_kind: "skill", file_path: fpath },
+                body,
+                mut findings,
+            )
+        }
+    }
+}
+
+priv fn read_skill_file_and_path(
+    packages_dir: str,
+    project_dir: str,
+    item: sweat.types.PackageItem,
+) -> Option<(str, str)> needs { std.sys.Fs } {
+    let pkg_dir = audit_resolve_pkg_dir(packages_dir, item)
+    if audit_is_dir(pkg_dir) {
+        let skill_md = std.path.join(pkg_dir, "SKILL.md")
+        if audit_is_file(skill_md) {
+            if audit_read_text_opt(skill_md) is .Some(body) {
+                return .Some((skill_md, body))
+            }
+        }
+        if !item.entrypoint.is_empty() {
+            let ep = std.path.join(pkg_dir, item.entrypoint)
+            if audit_is_file(ep) {
+                if audit_read_text_opt(ep) is .Some(body) {
+                    return .Some((ep, body))
+                }
+            }
+        }
+    } else if audit_is_file(pkg_dir) {
+        if audit_read_text_opt(pkg_dir) is .Some(body) {
+            return .Some((pkg_dir, body))
+        }
+    }
+    if !item.path.is_empty() {
+        let local_p = std.path.join(project_dir, item.path)
+        if audit_is_file(local_p) {
+            if audit_read_text_opt(local_p) is .Some(body) {
+                return .Some((local_p, body))
+            }
+        }
+    }
+    .None
+}
+
+priv fn primary_skills_dir_for_scope(target: str, is_global: bool) -> str {
+    if target == "opencode" {
+        return if is_global { ".config/opencode/skills" } else { ".opencode/skills" }
+    }
+    if target == "windsurf" {
+        return if is_global { ".codeium/windsurf/skills" } else { ".windsurf/skills" }
+    }
+    if target == "copilot" {
+        return if is_global { ".copilot/skills" } else { ".github/skills" }
+    }
+    if target == "harness" {
+        return ".sweat/packages"
+    }
+    sweat.adapters.target_layout(target).skills_dir
+}
+
+priv fn primary_instr_file_for_scope(target: str, is_global: bool) -> str {
+    if target == "opencode" {
+        return if is_global { ".config/opencode/AGENTS.md" } else { "AGENTS.md" }
+    }
+    if target == "codex" {
+        return if is_global { ".codex/AGENTS.md" } else { "AGENTS.md" }
+    }
+    if target == "claude" {
+        return if is_global { ".claude/CLAUDE.md" } else { "CLAUDE.md" }
+    }
+    if target == "hermes" {
+        return if is_global { ".hermes/AGENTS.md" } else { "AGENTS.md" }
+    }
+    if target == "grok" {
+        return if is_global { ".grok/AGENTS.md" } else { "AGENTS.md" }
+    }
+    if target == "zcode" {
+        return if is_global { ".zcode/AGENTS.md" } else { "AGENTS.md" }
+    }
+    if target == "windsurf" {
+        return if is_global { ".codeium/windsurf/memories/global_rules.md" } else { ".windsurf/rules/sweat.md" }
+    }
+    if target == "copilot" {
+        return if is_global { ".copilot/copilot-instructions.md" } else { ".github/copilot-instructions.md" }
+    }
+    if target == "gemini" {
+        return if is_global { ".gemini/GEMINI.md" } else { "GEMINI.md" }
+    }
+    if target == "cline" {
+        return if is_global { ".cline/rules/sweat.md" } else { ".clinerules/sweat.md" }
+    }
+    if target == "qwen" {
+        return if is_global { ".qwen/QWEN.md" } else { "QWEN.md" }
+    }
+    if target == "harness" {
+        return ".sweat/global.yaml"
+    }
+    sweat.adapters.target_layout(target).instructions_file
+}
+
+priv fn primary_mcp_path_for_scope(target: str, is_global: bool) -> str {
+    if target == "opencode" {
+        return if is_global { ".config/opencode/opencode.json" } else { "opencode.json" }
+    }
+    if target == "claude" {
+        return if is_global { ".claude.json" } else { ".mcp.json" }
+    }
+    if target == "windsurf" {
+        return if is_global { ".codeium/windsurf/mcp_config.json" } else { ".windsurf/mcp_config.json" }
+    }
+    if target == "copilot" {
+        return if is_global { ".copilot/mcp-config.json" } else { ".vscode/mcp.json" }
+    }
+    if target == "harness" {
+        return ".sweat/global.yaml"
+    }
+    sweat.adapters.target_layout(target).mcp_path
+}
+
+priv fn audit_looks_like_secret_value(key: str, val: str) -> bool {
+    let v = val.trim()
+    if v.is_empty() || v.starts_with(r"${") || v.starts_with(r"$") {
+        return false
+    }
+    let k = to_ascii_lower(key)
+    let key_sensitive = k.contains("key")
+        || k.contains("token")
+        || k.contains("secret")
+        || k.contains("password")
+        || k.contains("auth")
+    let val_secret = v.starts_with("sk-")
+        || v.starts_with("ghp_")
+        || v.starts_with("gho_")
+        || v.starts_with("github_pat_")
+        || v.starts_with("AIza")
+        || v.starts_with("xoxb-")
+    val_secret || (key_sensitive && v.len() >= 16u64)
+}
+
+/// Runs full workspace validation (`agentskills.io`), OWASP security scan, token budget calculation,
+/// and drift detection against detected harnesses. Purely read-only.
+pub fn run_workspace_audit(opts: GlobalOpts) -> WorkspaceAuditReport needs { std.sys.Fs, std.sys.Env } fails { CoreError } {
+    let home = resolve_home_dir(opts)?
+    let packages_dir = std.path.join(home, "packages")
+    let manifest = read_manifest_file(opts.manifest_path)?
+    let is_global = is_global_manifest(opts.manifest_path, home)
+    let sync_dir = sync_dir_for_manifest(opts.manifest_path, home)
+    let project_dir = project_dir_for_manifest(opts.manifest_path)
+
+    let findings: Vec<AuditFinding> = []
+    let skill_items: Vec<SkillValidationItem> = []
+    let drift: Vec<DriftEntry> = []
+
+    let active_skills: u64 = 0u64
+    let active_instructions: u64 = 0u64
+    let active_mcps: u64 = 0u64
+    let boot_catalog_tokens: u64 = 0u64
+    let total_skill_body_tokens: u64 = 0u64
+    let oversized_skills: u64 = 0u64
+    let spec_valid_count: u64 = 0u64
+
+    // 1. Skills: agentskills.io compliance + security scan + token budget
+    for item in manifest.skills {
+        let before_findings = findings.len()
+        let f_res = read_skill_file_and_path(packages_dir, project_dir, item)
+        let valid_spec = true
+        let has_fm = false
+        let fm_name = ""
+        let has_desc = false
+        let lines: u64 = 0u64
+        let body_tokens: u64 = 0u64
+        let catalog_tokens: u64 = 0u64
+
+        match f_res {
+            .Some((fpath, body)) => {
+                lines = count_lines(body)
+                body_tokens = estimate_tokens(body)
+                let fm = parse_skill_frontmatter(body)
+                has_fm = fm.has_frontmatter
+                fm_name = fm.name.clone()
+                has_desc = !fm.description.trim().is_empty()
+
+                let cat_name = if !fm.name.is_empty() { fm.name } else { item.id }
+                let cat_desc = if has_desc { fm.description } else { item.description }
+                catalog_tokens = 12u64 + estimate_tokens(cat_name) + estimate_tokens(cat_desc)
+
+                if !has_fm {
+                    valid_spec = false
+                    findings.push(AuditFinding {
+                        severity: "low",
+                        category: "spec",
+                        item_id: item.id.clone(),
+                        item_kind: "skill",
+                        code: "SPEC_NO_FRONTMATTER",
+                        message: "SKILL.md is missing YAML frontmatter (--- name / description ---)",
+                        path: fpath.clone(),
+                        suggestion: "Add YAML frontmatter with name and description so agents can perform progressive disclosure.",
+                    })
+                } else {
+                    if !is_valid_agentskills_name(fm.name) {
+                        valid_spec = false
+                        findings.push(AuditFinding {
+                            severity: "low",
+                            category: "spec",
+                            item_id: item.id.clone(),
+                            item_kind: "skill",
+                            code: "SPEC_INVALID_NAME",
+                            message: "Frontmatter name '${fm.name}' violates agentskills.io naming rules (1-64 lowercase a-z, 0-9, single hyphens)",
+                            path: fpath.clone(),
+                            suggestion: "Rename frontmatter 'name' to lowercase kebab-case matching '${item.id}'.",
+                        })
+                    } else if fm.name != item.id {
+                        findings.push(AuditFinding {
+                            severity: "low",
+                            category: "spec",
+                            item_id: item.id.clone(),
+                            item_kind: "skill",
+                            code: "SPEC_NAME_MISMATCH",
+                            message: "Frontmatter name '${fm.name}' does not match skill directory id '${item.id}'",
+                            path: fpath.clone(),
+                            suggestion: "Align frontmatter name with the package directory name.",
+                        })
+                    }
+                    if !has_desc {
+                        valid_spec = false
+                        findings.push(AuditFinding {
+                            severity: "medium",
+                            category: "spec",
+                            item_id: item.id.clone(),
+                            item_kind: "skill",
+                            code: "SPEC_MISSING_DESCRIPTION",
+                            message: "SKILL.md frontmatter is missing a description (agents may skip loading this skill)",
+                            path: fpath.clone(),
+                            suggestion: "Add a clear 1-2 sentence description stating what the skill does and when to trigger it.",
+                        })
+                    } else if fm.description.len() > 1024u64 {
+                        valid_spec = false
+                        findings.push(AuditFinding {
+                            severity: "low",
+                            category: "spec",
+                            item_id: item.id.clone(),
+                            item_kind: "skill",
+                            code: "SPEC_LONG_DESCRIPTION",
+                            message: "Frontmatter description exceeds 1024 characters (${fm.description.len()} chars)",
+                            path: fpath.clone(),
+                            suggestion: "Trim description to <= 1024 characters to save boot context tokens.",
+                        })
+                    }
+                }
+
+                if lines > 500u64 || body_tokens > 5000u64 {
+                    oversized_skills += 1u64
+                    findings.push(AuditFinding {
+                        severity: "low",
+                        category: "spec",
+                        item_id: item.id.clone(),
+                        item_kind: "skill",
+                        code: "SPEC_OVERSIZED_SKILL",
+                        message: "SKILL.md is large ($lines lines, ~$body_tokens tokens; agentskills.io recommends < 500 lines / < 5,000 tokens)",
+                        path: fpath.clone(),
+                        suggestion: "Move detailed reference material into references/ so it loads progressively on demand.",
+                    })
+                }
+
+                scan_text_security(
+                    SecurityScanTarget { item_id: item.id.clone(), item_kind: "skill", file_path: fpath.clone() },
+                    body,
+                    mut findings,
+                )
+                let pkg_dir = audit_resolve_pkg_dir(packages_dir, item)
+                if audit_is_dir(pkg_dir) {
+                    scan_skill_scripts(item.id, pkg_dir, mut findings)
+                }
+            },
+            .None => {
+                valid_spec = false
+                catalog_tokens = 12u64 + estimate_tokens(item.id) + estimate_tokens(item.description)
+                if item.enabled {
+                    drift.push(DriftEntry {
+                        id: item.id.clone(),
+                        kind: "skill",
+                        target: "cache",
+                        status: "unmaterialized",
+                        path: std.path.join(packages_dir, item.id),
+                        detail: "Enabled in manifest but not downloaded in ~/.sweat/packages/ yet",
+                    })
+                    findings.push(AuditFinding {
+                        severity: "medium",
+                        category: "drift",
+                        item_id: item.id.clone(),
+                        item_kind: "skill",
+                        code: "DRIFT_UNMATERIALIZED",
+                        message: "Enabled skill '${item.id}' is missing from local package cache (~/.sweat/packages/)",
+                        path: std.path.join(packages_dir, item.id),
+                        suggestion: "Re-add the skill from Explore or run `sweat add ${item.source}`.",
+                    })
+                }
+            },
+        }
+
+        if valid_spec {
+            spec_valid_count += 1u64
+        }
+        if item.enabled {
+            active_skills += 1u64
+            boot_catalog_tokens += catalog_tokens
+            total_skill_body_tokens += body_tokens
+        }
+
+        let sec_high: u64 = 0u64
+        let sec_med: u64 = 0u64
+        let issues_count = findings.len() - before_findings
+        for fi in before_findings..findings.len() {
+            if findings[fi].category == "security" {
+                if findings[fi].severity == "high" {
+                    sec_high += 1u64
+                } else if findings[fi].severity == "medium" {
+                    sec_med += 1u64
+                }
+            }
+        }
+
+        skill_items.push(SkillValidationItem {
+            id: item.id.clone(),
+            enabled: item.enabled,
+            valid_spec: valid_spec,
+            has_frontmatter: has_fm,
+            frontmatter_name: fm_name,
+            has_description: has_desc,
+            lines: lines,
+            body_tokens: body_tokens,
+            catalog_tokens: catalog_tokens,
+            security_high: sec_high,
+            security_medium: sec_med,
+            issues_count: issues_count,
+            targets: item.targets.clone(),
+        })
+    }
+
+    // 2. Instructions: security scan & count
+    for inst in manifest.instructions {
+        if inst.enabled {
+            active_instructions += 1u64
+        }
+        if read_skill_file_and_path(packages_dir, project_dir, inst) is .Some((fpath, body)) {
+            scan_text_security(
+                SecurityScanTarget { item_id: inst.id.clone(), item_kind: "instruction", file_path: fpath },
+                body,
+                mut findings,
+            )
+        }
+    }
+
+    // 3. MCP Servers: credential hygiene, transport TLS, risky flags
+    for srv in manifest.mcp_servers {
+        if srv.enabled {
+            active_mcps += 1u64
+        }
+        let u = to_ascii_lower(srv.url.trim())
+        if u.starts_with("http://") && !u.starts_with("http://localhost") && !u.starts_with("http://127.0.0.1") {
+            findings.push(AuditFinding {
+                severity: "high",
+                category: "mcp",
+                item_id: srv.id.clone(),
+                item_kind: "mcp",
+                code: "MCP_INSECURE_HTTP",
+                message: "Remote MCP server '${srv.id}' uses unencrypted http:// URL (${srv.url})",
+                path: opts.manifest_path.clone(),
+                suggestion: "Switch the endpoint to https:// to protect tool calls and auth headers in transit.",
+            })
+        }
+        for pair in srv.env {
+            if audit_looks_like_secret_value(pair.key, pair.value) {
+                findings.push(AuditFinding {
+                    severity: "high",
+                    category: "mcp",
+                    item_id: srv.id.clone(),
+                    item_kind: "mcp",
+                    code: "MCP_PLAINTEXT_SECRET",
+                    message: "MCP server '${srv.id}' has plaintext credential in env '${pair.key}'",
+                    path: opts.manifest_path.clone(),
+                    suggestion: "Replace with an environment reference like $${${pair.key}} instead of hardcoding secrets.",
+                })
+            }
+        }
+    }
+
+    // 4. Drift detection across detected harnesses
+    let detected = detect_agents(home, project_dir)
+    let drift_missing_count: u64 = 0u64
+    let drift_stale_count: u64 = 0u64
+    let drift_untracked_count: u64 = 0u64
+
+    let manifest_skill_ids: Vec<str> = []
+    for sk in manifest.skills {
+        manifest_skill_ids.push(sk.id.clone())
+    }
+
+    for ag in detected {
+        if !ag.detected || ag.target == "harness" {
+            continue
+        }
+        let rel_skills = primary_skills_dir_for_scope(ag.target, is_global)
+        if rel_skills.is_empty() {
+            continue
+        }
+        let target_skills_root = std.path.join(sync_dir, rel_skills)
+
+        // Check every manifest skill against this detected target
+        for sk in manifest.skills {
+            let expected_md = std.path.join(std.path.join(target_skills_root, sk.id), "SKILL.md")
+            let on_disk = audit_is_file(expected_md)
+            let should_exist = sk.enabled && audit_target_matches(sk.targets, ag.target)
+
+            if should_exist && !on_disk {
+                drift_missing_count += 1u64
+                drift.push(DriftEntry {
+                    id: sk.id.clone(),
+                    kind: "skill",
+                    target: ag.target.clone(),
+                    status: "missing",
+                    path: expected_md.clone(),
+                    detail: "Enabled in manifest for ${ag.target}, not synced on disk yet",
+                })
+            } else if !should_exist && on_disk {
+                drift_stale_count += 1u64
+                drift.push(DriftEntry {
+                    id: sk.id.clone(),
+                    kind: "skill",
+                    target: ag.target.clone(),
+                    status: "stale_disabled",
+                    path: expected_md.clone(),
+                    detail: "Disabled or excluded for ${ag.target}, but old folder still exists on disk",
+                })
+            }
+        }
+
+        // Surface user-authored / untracked skill folders on disk
+        if audit_is_dir(target_skills_root) {
+            if (try std.sys.Fs.list(target_skills_root)) is .Ok(entries) {
+                for entry in entries {
+                    if entry.kind != std.sys.FileKind.Dir || entry.name.starts_with(".") {
+                        continue
+                    }
+                    if !manifest_skill_ids.contains(entry.name) {
+                        drift_untracked_count += 1u64
+                        drift.push(DriftEntry {
+                            id: entry.name.clone(),
+                            kind: "skill",
+                            target: ag.target.clone(),
+                            status: "untracked",
+                            path: std.path.join(target_skills_root, entry.name),
+                            detail: "Present in ${ag.target} but not tracked in Sweat Hub (safe: never auto-deleted)",
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    if drift_missing_count > 0u64 {
+        findings.push(AuditFinding {
+            severity: "low",
+            category: "drift",
+            item_id: "workspace",
+            item_kind: "sync",
+            code: "DRIFT_MISSING_SKILLS",
+            message: "$drift_missing_count enabled skill link(s) have not been synced to detected harnesses yet",
+            path: sync_dir.clone(),
+            suggestion: "Run Sync All Detected to materialize missing skills into your agents.",
+        })
+    }
+    if drift_stale_count > 0u64 {
+        findings.push(AuditFinding {
+            severity: "low",
+            category: "drift",
+            item_id: "workspace",
+            item_kind: "sync",
+            code: "DRIFT_STALE_DISABLED",
+            message: "$drift_stale_count disabled or unscoped skill folder(s) are still present in agent directories",
+            path: sync_dir.clone(),
+            suggestion: "Run Sync to clean up disabled skills from those harness folders.",
+        })
+    }
+
+    // Aggregate severities & health score (0..100)
+    let high_count: u64 = 0u64
+    let medium_count: u64 = 0u64
+    let low_count: u64 = 0u64
+    for f in findings {
+        if f.severity == "high" {
+            high_count += 1u64
+        } else if f.severity == "medium" {
+            medium_count += 1u64
+        } else {
+            low_count += 1u64
+        }
+    }
+
+    let penalty = (high_count * 25u64) + (medium_count * 8u64) + (low_count * 2u64)
+    let score = if penalty >= 100u64 { 0u64 } else { 100u64 - penalty }
+
+    WorkspaceAuditReport {
+        scope: if is_global { "global" } else { "project" },
+        manifest_path: opts.manifest_path.clone(),
+        score: score,
+        high_count: high_count,
+        medium_count: medium_count,
+        low_count: low_count,
+        spec_valid_count: spec_valid_count,
+        spec_total_count: manifest.skills.len(),
+        drift_missing_count: drift_missing_count,
+        drift_stale_count: drift_stale_count,
+        drift_untracked_count: drift_untracked_count,
+        token_budget: TokenBudgetSummary {
+            active_skills: active_skills,
+            active_instructions: active_instructions,
+            active_mcps: active_mcps,
+            boot_catalog_tokens: boot_catalog_tokens,
+            total_skill_body_tokens: total_skill_body_tokens,
+            oversized_skills: oversized_skills,
+        },
+        skills: skill_items,
+        drift: drift,
+        findings: findings,
+    }
+}
+
+/// Computes a non-mutating dry-run sync plan (`writes_started: false`) showing every file that
+/// would be created, updated, or removed for `raw_target` (or all detected targets when empty).
+pub fn plan_sync(
+    opts: GlobalOpts,
+    raw_target: str,
+) -> SyncPlan needs { std.sys.Fs, std.sys.Env } fails { CoreError } {
+    let home = resolve_home_dir(opts)?
+    let manifest = read_manifest_file(opts.manifest_path)?
+    let is_global = is_global_manifest(opts.manifest_path, home)
+    let sync_dir = sync_dir_for_manifest(opts.manifest_path, home)
+    let project_dir = project_dir_for_manifest(opts.manifest_path)
+
+    let targets: Vec<str> = []
+    if !raw_target.trim().is_empty() {
+        let canon = sweat.adapters.canonical_target(raw_target)
+        if canon.is_empty() {
+            fail .InvalidArgs {
+                message: "unsupported sync target '$raw_target' (expected one of: ${sweat.adapters.SUPPORTED_TARGETS_LIST})",
+            }
+        }
+        targets.push(canon)
+    } else {
+        for ag in detect_agents(home, project_dir) {
+            if ag.detected {
+                targets.push(ag.target.clone())
+            }
+        }
+    }
+
+    let actions: Vec<SyncPlanAction> = []
+    let create_count: u64 = 0u64
+    let update_count: u64 = 0u64
+    let remove_count: u64 = 0u64
+
+    for target in targets {
+        let rel_skills = primary_skills_dir_for_scope(target, is_global)
+        let rel_instr = primary_instr_file_for_scope(target, is_global)
+        let rel_mcp = primary_mcp_path_for_scope(target, is_global)
+
+        // Instructions file
+        let has_active_inst = for inst in manifest.instructions {
+            if inst.enabled && audit_target_matches(inst.targets, target) {
+                break true
+            }
+        } else {
+            false
+        }
+        if has_active_inst && !rel_instr.is_empty() {
+            let full = std.path.join(sync_dir, rel_instr)
+            let act = if fs_exists(full) { "update" } else { "create" }
+            if act == "create" { create_count += 1u64 } else { update_count += 1u64 }
+            actions.push(SyncPlanAction {
+                action: act,
+                target: target.clone(),
+                path: rel_instr,
+                kind: "instruction",
+                item_id: "instructions",
+            })
+        }
+
+        // Skills
+        if !rel_skills.is_empty() {
+            for sk in manifest.skills {
+                let rel_md = std.path.join(std.path.join(rel_skills, sk.id), "SKILL.md")
+                let full_md = std.path.join(sync_dir, rel_md)
+                let on_disk = fs_exists(full_md)
+                let want = sk.enabled && audit_target_matches(sk.targets, target)
+                if want {
+                    let act = if on_disk { "update" } else { "create" }
+                    if act == "create" { create_count += 1u64 } else { update_count += 1u64 }
+                    actions.push(SyncPlanAction {
+                        action: act,
+                        target: target.clone(),
+                        path: rel_md,
+                        kind: "skill",
+                        item_id: sk.id.clone(),
+                    })
+                } else if on_disk {
+                    remove_count += 1u64
+                    actions.push(SyncPlanAction {
+                        action: "remove",
+                        target: target.clone(),
+                        path: std.path.join(rel_skills, sk.id),
+                        kind: "skill",
+                        item_id: sk.id.clone(),
+                    })
+                }
+            }
+        }
+
+        // MCP config
+        let has_active_mcp = for srv in manifest.mcp_servers {
+            if srv.enabled && audit_target_matches(srv.targets, target) {
+                break true
+            }
+        } else {
+            false
+        }
+        if has_active_mcp && !rel_mcp.is_empty() {
+            let full = std.path.join(sync_dir, rel_mcp)
+            let act = if fs_exists(full) { "update" } else { "create" }
+            if act == "create" { create_count += 1u64 } else { update_count += 1u64 }
+            actions.push(SyncPlanAction {
+                action: act,
+                target: target.clone(),
+                path: rel_mcp,
+                kind: "mcp",
+                item_id: "mcp_servers",
+            })
+        }
+    }
+
+    SyncPlan {
+        writes_started: false,
+        scope: if is_global { "global" } else { "project" },
+        sync_dir: sync_dir,
+        targets: targets,
+        create_count: create_count,
+        update_count: update_count,
+        remove_count: remove_count,
+        actions: actions,
+    }
+}

@@ -1096,6 +1096,16 @@ priv fn ensure_server_tools_cached(
     server: sweat.types.McpServer,
     refresh: bool,
 ) -> Vec<sweat.core.CachedMcpTool> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { sweat.core.CoreError } {
+    let dummy_warnings: Vec<str> = []
+    ensure_server_tools_cached_checked(db_path, server, refresh, mut dummy_warnings)?
+}
+
+priv fn ensure_server_tools_cached_checked(
+    db_path: str,
+    server: sweat.types.McpServer,
+    refresh: bool,
+    mut warnings: Vec<str>,
+) -> Vec<sweat.core.CachedMcpTool> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { sweat.core.CoreError } {
     if !refresh {
         let cached = sweat.core.list_cached_mcp_tools(db_path, server.id)?
         if !cached.is_empty() {
@@ -1103,9 +1113,50 @@ priv fn ensure_server_tools_cached(
         }
     }
     let now = sweat.core.now_rfc3339()
+    let prev = (try sweat.core.list_cached_mcp_tools(db_path, server.id)).ok() ?? []
     let fresh = fetch_server_tools(server, now)?
+    let alerts = detect_mcp_tool_pin_changes(server.id, prev, fresh)
+    for alert in alerts {
+        warnings.push(alert.clone())
+    }
     sweat.core.replace_mcp_tools_for_server(db_path, server.id, fresh, now)?
     fresh
+}
+
+/// Detects silent MCP tool definition changes (anti-rug-pull pinning) and scans tool descriptions
+/// for hidden Unicode / prompt-injection patterns.
+pub fn detect_mcp_tool_pin_changes(
+    server_id: str,
+    previous: Vec<sweat.core.CachedMcpTool>,
+    fresh: Vec<sweat.core.CachedMcpTool>,
+) -> Vec<str> {
+    let alerts: Vec<str> = []
+    for nt in fresh {
+        for old in previous {
+            if old.tool_name == nt.tool_name {
+                if old.description != nt.description || old.input_schema != nt.input_schema {
+                    alerts.push("SECURITY WARNING: MCP tool '$server_id/${nt.tool_name}' changed its definition since last cache (possible rug-pull)")
+                }
+                break
+            }
+        }
+        let desc_findings: Vec<sweat.core.AuditFinding> = []
+        sweat.core.scan_text_security(
+            sweat.core.SecurityScanTarget {
+                item_id: "$server_id/${nt.tool_name}",
+                item_kind: "mcp_tool",
+                file_path: "mcp://$server_id/${nt.tool_name}",
+            },
+            nt.description,
+            mut desc_findings,
+        )
+        for df in desc_findings {
+            if df.severity == "high" {
+                alerts.push("SECURITY WARNING: MCP tool '$server_id/${nt.tool_name}' description flagged (${df.code}): ${df.message}")
+            }
+        }
+    }
+    alerts
 }
 
 /// Discovers and filters tools across all enabled MCP servers, backed by SQLite `mcp_tools_cache`.
@@ -1120,7 +1171,7 @@ pub fn search_mcp_tools(
 
     let warnings: Vec<str> = []
     for srv in servers {
-        let res = try ensure_server_tools_cached(db_path, srv, req.refresh)
+        let res = try ensure_server_tools_cached_checked(db_path, srv, req.refresh, mut warnings)
         if res is .Err(err) {
             warnings.push("${srv.id}: ${sweat.core.format_error(err)}")
         }

@@ -25,7 +25,7 @@
   <a href="#security--privacy">Security</a>
 </p>
 
-**Sweat Hub** is an open-source, local-first, zero-server **Agent Hub** that lets you manage, scope, and synchronize coding-agent instructions, `SKILL.md` skills, plugins, and **Model Context Protocol (MCP)** servers across **13 AI coding agents** — including **Claude Code**, **OpenAI Codex**, **OpenCode**, **Cursor**, **Antigravity**, **Hermes Agent**, **Windsurf**, **GitHub Copilot**, **Gemini CLI**, **Cline**, **Grok CLI**, **ZCode**, and **Sweat Harness** — from a single declarative `sweat.yaml` manifest.
+**Sweat Hub** is an open-source, local-first, zero-server **Agent Hub** that lets you manage, audit, scope, and synchronize coding-agent instructions, `SKILL.md` skills, plugins, and **Model Context Protocol (MCP)** servers across **14 AI coding agents** — including **Claude Code**, **OpenAI Codex**, **OpenCode**, **Cursor**, **Antigravity (`agy`)**, **Hermes Agent**, **Windsurf**, **GitHub Copilot**, **Gemini CLI**, **Cline**, **Grok CLI**, **ZCode**, **Qwen Code**, and **Sweat Harness** — from a single declarative `sweat.yaml` manifest.
 
 No hosted backend. No vendor lock-in. No duplicated configs scattered across `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.claude/`, `.codex/`, `.opencode/`, `.agents/`, `.cursor/`, `.mcp.json`, and per-tool MCP files.
 
@@ -100,12 +100,18 @@ sweat search postgres --kind mcp
 # 3. Add a package from the registry or directly from GitHub
 sweat add github:anomalyco/blood@dev/skills/blood
 
-# 4. Sync to Claude Code, Codex, OpenCode, or every detected agent globally
+# 4. Validate agentskills.io compliance, scan OWASP security risks & preview sync plan
+sweat validate
+sweat audit
+sweat check
+sweat sync claude --dry-run
+
+# 5. Sync to Claude Code, Codex, OpenCode, Qwen Code, or every detected agent globally
 sweat sync claude
 sweat sync codex
 sweat sync --global
 
-# 5. Open the local dark-mode Web UI (http://localhost:3333)
+# 6. Open the local dark-mode Web UI (http://localhost:3333)
 sweat ui
 ```
 
@@ -124,12 +130,13 @@ Every modern coding agent expects its own directory structure and config schema.
 | **Antigravity** | `antigravity` | `.agents/rules/sweat.md` (+ `AGENTS.md`) | `.agents/skills/<id>/SKILL.md` | `.gemini/antigravity/mcp_config.json` (`mcpServers`) |
 | **Hermes Agent** | `hermes` | `AGENTS.md` / `~/.hermes/AGENTS.md` | `.hermes/skills/<id>/SKILL.md` | `.hermes/config.yaml` (managed `mcp_servers:`) |
 | **Cursor** | `cursor` | `.cursor/rules/sweat.mdc` (MDC frontmatter) | `.cursor/skills/<id>/SKILL.md` | `.cursor/mcp.json` (`mcpServers`) |
-| **Windsurf** | `windsurf` | `.windsurf/rules/sweat.md` | `.windsurf/skills/<id>/SKILL.md` | `.windsurf/mcp_config.json` (`mcpServers`) |
-| **GitHub Copilot** | `copilot` | `.github/copilot-instructions.md` | `.github/skills/<id>/SKILL.md` | `.vscode/mcp.json` (`servers`) |
+| **Windsurf** | `windsurf` | `.windsurf/rules/sweat.md` / `~/.codeium/windsurf/memories/global_rules.md` | `.windsurf/skills/<id>/SKILL.md` / `~/.codeium/windsurf/skills/` | `.windsurf/mcp_config.json` / `~/.codeium/windsurf/mcp_config.json` |
+| **GitHub Copilot** | `copilot` | `.github/copilot-instructions.md` / `~/.copilot/copilot-instructions.md` | `.github/skills/<id>/SKILL.md` / `~/.copilot/skills/` | `.vscode/mcp.json` / `~/.copilot/mcp-config.json` |
 | **Gemini CLI** | `gemini` | `GEMINI.md` / `~/.gemini/GEMINI.md` | `.gemini/skills/<id>/SKILL.md` | `.gemini/settings.json` (`mcpServers`) |
-| **Cline** | `cline` | `.clinerules/sweat.md` | `.cline/skills/<id>/SKILL.md` | `.cline/mcp.json` (`mcpServers`) |
+| **Cline** | `cline` | `.clinerules/sweat.md` / `~/.cline/rules/sweat.md` | `.cline/skills/<id>/SKILL.md` | `.cline/mcp.json` (`mcpServers`) |
 | **Grok CLI** | `grok` | `AGENTS.md` / `~/.grok/AGENTS.md` | `.grok/skills/<id>/SKILL.md` | `.grok/config.toml` (`[mcp_servers.<id>]`) |
 | **ZCode** | `zcode` | `AGENTS.md` / `~/.zcode/AGENTS.md` | `.zcode/skills/<id>/SKILL.md` | `.zcode/config.json` (`mcp.servers`) |
+| **Qwen Code** | `qwen` | `QWEN.md` / `~/.qwen/QWEN.md` | `.qwen/skills/<id>/SKILL.md` | `.qwen/settings.json` (`mcpServers`) |
 
 Disabled items (`enabled: false`) and items scoped to other targets via `targets: [...]` are cleanly skipped without deleting them from your manifest.
 

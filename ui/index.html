@@ -137,7 +137,7 @@
               <path d="M18.36 5.64 15.5 8.5"></path>
             </svg>
             <span class="nav-label">Agents</span>
-            <span id="badge-agents" class="nav-badge">—/13</span>
+            <span id="badge-agents" class="nav-badge">—/14</span>
           </button>
 
           <button
@@ -153,7 +153,21 @@
               <path d="M16 16h5v5"></path>
             </svg>
             <span class="nav-label">Sync</span>
-            <span id="badge-sync" class="nav-badge">13</span>
+            <span id="badge-sync" class="nav-badge">14</span>
+          </button>
+
+          <button
+            type="button"
+            class="nav-item"
+            data-view="audit"
+          >
+            <span class="nav-indicator" aria-hidden="true"></span>
+            <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+              <path d="m9 12 2 2 4-4"></path>
+            </svg>
+            <span class="nav-label">Health &amp; Security</span>
+            <span id="badge-audit" class="nav-badge">—</span>
           </button>
 
           <button
@@ -644,11 +658,18 @@
         <header class="view-header">
           <div class="view-header-text">
             <h1 id="heading-sync" class="view-title">Sync</h1>
-            <p class="view-subtitle">Project enabled instructions, skills, and MCP servers into 13 native coding agent configurations.</p>
+            <p class="view-subtitle">Project enabled instructions, skills, and MCP servers into 14 native coding agent configurations.</p>
           </div>
           <div class="view-header-actions">
             <button type="button" id="btn-sync-clear-selection" class="btn btn-ghost btn-sm" hidden>
               Clear Selection
+            </button>
+            <button type="button" id="btn-sync-preview" class="btn btn-secondary" title="Preview exact files to create, update, or remove without writing to disk">
+              <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"></path>
+                <circle cx="12" cy="12" r="3"></circle>
+              </svg>
+              <span class="btn-label">Preview Plan</span>
             </button>
             <button type="button" id="btn-sync-all" class="btn btn-secondary">
               <span class="btn-spinner" aria-hidden="true" hidden></span>
@@ -658,19 +679,34 @@
                 <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path>
                 <path d="M16 16h5v5"></path>
               </svg>
-              <span class="btn-label">Sync All (13)</span>
+              <span class="btn-label">Sync All (14)</span>
             </button>
           </div>
         </header>
+
+        <!-- Dry-Run Sync Plan Preview Panel -->
+        <div id="sync-plan-panel" class="sync-plan-panel" hidden>
+          <div class="sync-plan-head">
+            <div>
+              <strong id="sync-plan-title">Dry-Run Sync Plan (no files written yet)</strong>
+              <span id="sync-plan-summary" class="mono muted-xs"></span>
+            </div>
+            <div class="sync-plan-actions">
+              <button type="button" id="btn-sync-plan-apply" class="btn btn-primary btn-sm">Apply Sync</button>
+              <button type="button" id="btn-sync-plan-close" class="btn btn-ghost btn-sm">Dismiss</button>
+            </div>
+          </div>
+          <div id="sync-plan-list" class="sync-plan-list mono"></div>
+        </div>
 
         <!-- Sync Filter & Search Toolbar -->
         <div class="toolbar">
           <div class="filter-pills" id="sync-filters" role="tablist" aria-label="Filter sync providers by category">
             <button type="button" class="filter-pill is-active" data-sync-category="all" role="tab" aria-selected="true">
-              All <span class="pill-count" data-sync-count="all">13</span>
+              All <span class="pill-count" data-sync-count="all">14</span>
             </button>
             <button type="button" class="filter-pill" data-sync-category="cli" role="tab" aria-selected="false">
-              CLI <span class="pill-count" data-sync-count="cli">5</span>
+              CLI <span class="pill-count" data-sync-count="cli">6</span>
             </button>
             <button type="button" class="filter-pill" data-sync-category="ide" role="tab" aria-selected="false">
               IDE <span class="pill-count" data-sync-count="ide">4</span>
@@ -689,7 +725,7 @@
               type="search"
               id="sync-search"
               class="search-input"
-              placeholder="Filter 13 providers or paths..."
+              placeholder="Filter 14 providers or paths..."
               aria-label="Filter sync providers"
               autocomplete="off"
               spellcheck="false"
@@ -720,6 +756,72 @@
               <span class="term-prompt">$</span> Ready. Run a sync target above to inspect every written or updated file path.
             </div>
           </div>
+        </div>
+      </section>
+
+      <!-- VIEW 5B: HEALTH, SECURITY & DRIFT AUDIT -->
+      <section id="view-audit" class="view-section" aria-labelledby="heading-audit" hidden>
+        <header class="view-header">
+          <div class="view-header-text">
+            <h1 id="heading-audit" class="view-title">Health &amp; Security</h1>
+            <p id="audit-subtitle" class="view-subtitle">OWASP Agentic Skills scanner, agentskills.io spec validator, boot token budget, and cross-harness drift detection.</p>
+          </div>
+          <div class="view-header-actions">
+            <button type="button" id="btn-audit-fix-drift" class="btn btn-primary" hidden>
+              <span class="btn-label">Fix Drift (Sync Detected)</span>
+            </button>
+            <button type="button" id="btn-audit-refresh" class="btn btn-secondary">
+              <svg class="btn-icon spin-target" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"></path>
+                <path d="M21 3v5h-5"></path>
+              </svg>
+              <span class="btn-label">Run Audit</span>
+            </button>
+          </div>
+        </header>
+
+        <div class="metric-strip" role="region" aria-label="Workspace health metrics">
+          <div class="metric-card">
+            <span class="metric-label">Health Score</span>
+            <span id="audit-metric-score" class="metric-value mono">—</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">Security Alerts</span>
+            <span id="audit-metric-security" class="metric-value mono">0</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">agentskills.io Spec</span>
+            <span id="audit-metric-spec" class="metric-value mono">0/0</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">Boot Token Budget</span>
+            <span id="audit-metric-tokens" class="metric-value mono">0 tok</span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">Harness Drift</span>
+            <span id="audit-metric-drift" class="metric-value mono">0</span>
+          </div>
+        </div>
+
+        <div class="toolbar">
+          <div class="filter-pills" id="audit-filters" role="tablist" aria-label="Filter audit view">
+            <button type="button" class="filter-pill is-active" data-audit-tab="findings" role="tab" aria-selected="true">
+              All Findings <span class="pill-count" id="audit-count-findings">0</span>
+            </button>
+            <button type="button" class="filter-pill" data-audit-tab="security" role="tab" aria-selected="false">
+              Security <span class="pill-count" id="audit-count-security">0</span>
+            </button>
+            <button type="button" class="filter-pill" data-audit-tab="drift" role="tab" aria-selected="false">
+              Drift <span class="pill-count" id="audit-count-drift">0</span>
+            </button>
+            <button type="button" class="filter-pill" data-audit-tab="skills" role="tab" aria-selected="false">
+              Skills Spec &amp; Tokens <span class="pill-count" id="audit-count-skills">0</span>
+            </button>
+          </div>
+        </div>
+
+        <div id="audit-content" class="audit-content" aria-live="polite">
+          <!-- Rendered by app.js -->
         </div>
       </section>
 

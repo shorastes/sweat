@@ -1607,3 +1607,25 @@ else:
         }
     }
 }
+
+test "ui api GET /api/audit and GET /api/sync/plan return health report and dry-run plan" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-ui-audit-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cfg = setup_fixture_workspace(tmp.path())?
+
+        provide { SweatUiApp(cfg) } {
+            let r_audit = http.call(.Get, "/api/audit")
+            assert r_audit.status == 200u16
+            let audit_body = response_body_text(r_audit)?
+            assert audit_body.contains("\"token_budget\"")
+            assert audit_body.contains("\"spec_total_count\"")
+
+            let r_plan = http.call(.Get, "/api/sync/plan?target=claude")
+            assert r_plan.status == 200u16
+            let plan_body = response_body_text(r_plan)?
+            assert plan_body.contains("\"writes_started\":false")
+            assert plan_body.contains(".claude/skills/")
+        }
+    }
+}

@@ -33,6 +33,8 @@ priv const ROUTE_API_APP_UPDATE_CHECK: u32 = 27u32
 priv const ROUTE_API_APP_UPDATE_APPLY: u32 = 28u32
 priv const ROUTE_API_ITEM_TARGETS: u32 = 29u32
 priv const ROUTE_API_REMOVE: u32 = 33u32
+priv const ROUTE_API_AUDIT: u32 = 34u32
+priv const ROUTE_API_SYNC_PLAN: u32 = 35u32
 priv const ROUTE_STATIC: u32 = 100u32
 
 /// CLI options for `sweat ui`.
@@ -2081,6 +2083,22 @@ priv fn handle_sync_global(cfg: UiConfig, req: http.Request) -> http.Response ne
     })
 }
 
+priv fn handle_audit(cfg: UiConfig) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let report = sweat.core.run_workspace_audit(cfg.opts) catch {
+        err => return core_error_response(err)
+    }
+    ok_response(report)
+}
+
+priv fn handle_sync_plan(cfg: UiConfig, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let params = request_query_params(req)
+    let raw_target = (query_param(params, "target") ?? "").trim()
+    let plan = sweat.core.plan_sync(cfg.opts, raw_target) catch {
+        err => return core_error_response(err)
+    }
+    ok_response(plan)
+}
+
 priv fn handle_harness_runs(cfg: UiConfig, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env } {
     let params = request_query_params(req)
     let limit: i64 = 20
@@ -2692,6 +2710,8 @@ pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/api/add", ROUTE_API_ADD)?
     b.add(.Post, "/api/sync", ROUTE_API_SYNC)?
     b.add(.Post, "/api/sync/global", ROUTE_API_SYNC_GLOBAL)?
+    b.add(.Get, "/api/sync/plan", ROUTE_API_SYNC_PLAN)?
+    b.add(.Get, "/api/audit", ROUTE_API_AUDIT)?
     b.add(.Post, "/api/update", ROUTE_API_UPDATE)?
     b.add(.Get, "/api/detect", ROUTE_API_DETECT)?
     b.add(.Post, "/api/import", ROUTE_API_IMPORT)?
@@ -2744,6 +2764,8 @@ pub fn handle_request(
         ROUTE_API_ADD => handle_add(ready_cfg, req),
         ROUTE_API_SYNC => handle_sync(ready_cfg, req),
         ROUTE_API_SYNC_GLOBAL => handle_sync_global(ready_cfg, req),
+        ROUTE_API_SYNC_PLAN => handle_sync_plan(ready_cfg, req),
+        ROUTE_API_AUDIT => handle_audit(ready_cfg),
         ROUTE_API_UPDATE => handle_update(ready_cfg, req),
         ROUTE_API_DETECT => handle_detect(ready_cfg),
         ROUTE_API_IMPORT => handle_import(ready_cfg, req),
