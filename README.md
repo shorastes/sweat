@@ -19,7 +19,7 @@
 <p align="center">
   <a href="#preview">Preview</a> ·
   <a href="#quick-start">Quick Start</a> ·
-  <a href="#supported-agents-13">13 Supported Agents</a> ·
+  <a href="#supported-agents-14">14 Supported Agents</a> ·
   <a href="#native-mcp-gateway-sweat-serve">MCP Gateway</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#security--privacy">Security</a>
@@ -47,8 +47,8 @@ No hosted backend. No vendor lock-in. No duplicated configs scattered across `CL
       <sub><strong>Smart Install &amp; Target Picker</strong> — install globally or per-project and scope any skill, instruction, or MCP to all agents or specific targets.</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/screenshots/hub-sync.png" alt="Sync Targets across 13 AI coding agents" width="100%" /><br />
-      <sub><strong>13-Agent Sync Matrix</strong> — inspect native rules, skills, and MCP paths and sync any target in one click.</sub>
+      <img src="docs/screenshots/hub-sync.png" alt="Sync Targets across 14 AI coding agents" width="100%" /><br />
+      <sub><strong>14-Agent Sync Matrix</strong> — inspect native rules, skills, and MCP paths and sync any target in one click.</sub>
     </td>
   </tr>
 </table>
@@ -61,7 +61,7 @@ Sweat is a modular, zero-server open-source ecosystem of three repositories that
 
 | Repository | Role | Stack & Highlights |
 | :--- | :--- | :--- |
-| **[Sweat Hub (`shorastes/sweat`)](https://github.com/shorastes/sweat)** *(this repo)* | **Agent Hub, Sync Engine & MCP Gateway** | Hybrid **Blood + Rust + Tauri v2** desktop app & CLI. Auto-detects, imports, scopes, and syncs `SKILL.md` skills, instructions, and MCP configs across 13 agents — including first-class **Claude Code** (`CLAUDE.md`, `.claude/skills/`, `.mcp.json`, `~/.claude.json`), **OpenAI Codex** (`AGENTS.md`, `.agents/skills/`, `.codex/config.toml`), **OpenCode** (`opencode.json`), and **Sweat Harness**. |
+| **[Sweat Hub (`shorastes/sweat`)](https://github.com/shorastes/sweat)** *(this repo)* | **Agent Hub, Sync Engine & MCP Gateway** | Hybrid **Blood + Rust + Tauri v2** desktop app & CLI. Auto-detects, imports, scopes, and syncs `SKILL.md` skills, instructions, and MCP configs across 14 agents — including first-class **Claude Code** (`CLAUDE.md`, `.claude/skills/`, `.mcp.json`, `~/.claude.json`), **OpenAI Codex** (`AGENTS.md`, `.agents/skills/`, `.codex/config.toml`), **OpenCode** (`opencode.json`), **Qwen Code**, and **Sweat Harness**. |
 | **[Sweat Harness (`shorastes/sweat-harness`)](https://github.com/shorastes/sweat-harness)** | **Standalone Meta-Harness & Multi-Agent Orchestrator** | Independent **pure-Rust + Tauri v2** 3-pane Studio (EN / PT-BR) & CLI. Orchestrates hybrid workers (`claude`, `codex`, `opencode`, `hermes`, Anthropic/OpenAI routers, local Ollama), parallel `git worktree` Swarms, Auto-Failover with `git diff` handoff, Shadow-Git rollback, AES-256-GCM Key Vault, and local `/v1` OpenAI + Anthropic proxy. |
 | **[Sweat Registry (`shorastes/sweat-registry`)](https://github.com/shorastes/sweat-registry)** | **Community Open Catalog (`registry.json`)** | Zero-server, PR-curated catalog of **481 verified items** (**223 skills**, **193 instructions**, **65 MCP servers**) across **24 categories** — including official Anthropic & MCP entries — fetched via ETag-cached `raw.githubusercontent.com` with zero GitHub REST API rate limits. |
 
@@ -126,9 +126,9 @@ sweat ui
 
 ---
 
-## Supported Agents (13)
+## Supported Agents (14)
 
-Every modern coding agent expects its own directory structure and config schema. Sweat Hub translates your single `sweat.yaml` / `~/.sweat/global.yaml` into native files for all 13 targets:
+Every modern coding agent expects its own directory structure and config schema. Sweat Hub translates your single `sweat.yaml` / `~/.sweat/global.yaml` into native files for all 14 targets:
 
 | Target | CLI ID | Instructions (Project / Global) | Skills | MCP Servers |
 | :--- | :--- | :--- | :--- | :--- |
@@ -306,7 +306,7 @@ All `/api/*` endpoints return structured JSON envelopes (`{ "ok": true, "data": 
 | `GET /api/categories` | List registry categories with entry counts |
 | `POST /api/add` | Install a registry ID or direct GitHub source with optional `scope`, `targets`, and `sync_now` |
 | `POST /api/sync` / `POST /api/sync/global` | Sync enabled items to project or machine-global agent configs |
-| `GET /api/detect` / `POST /api/import` | Scan all 13 agents and import existing skills/MCPs into `~/.sweat/global.yaml` |
+| `GET /api/detect` / `POST /api/import` | Scan all 14 agents and import existing skills/MCPs into `~/.sweat/global.yaml` |
 | `POST /api/update` | Refresh `registry.json` via ETag and update SQLite |
 | `GET /api/harness/*` / `POST /api/harness/*` | Runs, routers, zero-token probing, execution, profiles, forge, publish-bundle, rollback |
 | `POST /api/images/generate` / `GET /api/images/view` | Multimodal image generation and workspace-confined preview |

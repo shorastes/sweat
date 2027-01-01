@@ -4790,3 +4790,16 @@ body {
   border-color: var(--border-accent);
   box-shadow: 0 0 0 2px rgba(220, 38, 38, 0.16);
 }
+
+/* ---- P3: Doctor Diagnostics Polish ---- */
+.doctor-detail {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.doctor-tip {
+  margin-top: 5px;
+  font-size: 12px;
+  color: var(--text-muted);
+}

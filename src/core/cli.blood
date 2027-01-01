@@ -1,6 +1,6 @@
 namespace sweat.core
 
-pub const SWEAT_VERSION: str = "0.2.3"
+pub const SWEAT_VERSION: str = "0.2.4"
 
 priv fn is_ascii_letter_byte(b: u8) -> bool {
     (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
@@ -285,7 +285,7 @@ pub struct VersionOutput {
 pub fn help_text() -> str {
     let body = """
 Sweat Hub ($SWEAT_VERSION) — Written in Blood and Sweat
-Local-first, zero-server Agent Hub for 13 AI coding agents.
+Local-first, zero-server Agent Hub for 14 AI coding agents.
 
 USAGE:
   sweat [OPTIONS] [hub] <COMMAND> [ARGS]

@@ -7286,8 +7286,8 @@
             <span class="kind-badge">${escapeHtml(c.category)}</span>
             <strong>${escapeHtml(c.title)}</strong>
           </div>
-          <div class="mono muted-xs" style="margin-top:6px;">${escapeHtml(c.detail)}</div>
-          ${c.hint ? `<div class="muted-xs" style="margin-top:4px;">Tip: ${escapeHtml(c.hint)}</div>` : ""}
+          <div class="doctor-detail mono">${escapeHtml(c.detail)}</div>
+          ${c.hint ? `<div class="doctor-tip">Tip: ${escapeHtml(c.hint)}</div>` : ""}
         </div>`;
       })
       .join("");
