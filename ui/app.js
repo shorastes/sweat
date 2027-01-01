@@ -6886,6 +6886,10 @@
     }
     if (state.auditTab === "lockfile") {
       renderLockfileTab();
+    } else if (state.auditTab === "doctor") {
+      renderDoctorTab();
+    } else if (state.auditTab === "snapshots") {
+      renderSnapshotsTab();
     }
   }
 
@@ -7232,6 +7236,153 @@
   }
 
   // ------------------------------------------------------------------------
+  // P3: Environment Doctor & Manifest Snapshots
+  // ------------------------------------------------------------------------
+  let p3DoctorReport = null;
+  let p3Snapshots = [];
+
+  async function loadDoctor({ silent = false } = {}) {
+    try {
+      p3DoctorReport = await apiRequest("/api/doctor");
+      const badge = document.getElementById("audit-count-doctor");
+      if (badge && p3DoctorReport) {
+        if (p3DoctorReport.fail_count > 0) badge.textContent = `${p3DoctorReport.fail_count} err`;
+        else if (p3DoctorReport.warn_count > 0) badge.textContent = `${p3DoctorReport.warn_count} warn`;
+        else badge.textContent = "OK";
+      }
+      if (state.auditTab === "doctor") renderDoctorTab();
+    } catch (err) {
+      if (!silent) showToast({ title: "Doctor check failed", detail: err.rawMessage || err.message, type: "error" });
+    }
+  }
+
+  function renderDoctorTab() {
+    if (!dom.auditContent) return;
+    const rep = p3DoctorReport;
+    if (!rep) {
+      dom.auditContent.innerHTML = `<div class="audit-finding-card">Running environment diagnostics (MCP runtimes, \${ENV_VAR} keys, lockfile &amp; agents)...</div>`;
+      loadDoctor({ silent: false });
+      return;
+    }
+    const badge = rep.healthy
+      ? `<span class="sev-badge sev-ok">HEALTHY</span>`
+      : `<span class="sev-badge sev-high">ACTION NEEDED</span>`;
+    const head = `<div class="lockfile-summary-bar">
+      <div class="audit-finding-badges">
+        ${badge}
+        <span class="mono muted-xs">pass: ${rep.pass_count || 0} · warn: ${rep.warn_count || 0} · fail: ${rep.fail_count || 0}</span>
+      </div>
+      <div class="sync-plan-actions">
+        <button type="button" class="btn btn-primary btn-sm" id="btn-doctor-rerun">Re-run Doctor</button>
+      </div>
+    </div>`;
+    const checks = Array.isArray(rep.checks) ? rep.checks : [];
+    const cards = checks
+      .map((c) => {
+        const sev = c.status === "pass" ? "sev-ok" : c.status === "warn" ? "sev-medium" : "sev-high";
+        return `<div class="audit-finding-card">
+          <div class="audit-finding-badges">
+            <span class="sev-badge ${sev}">${escapeHtml(c.status.toUpperCase())}</span>
+            <span class="kind-badge">${escapeHtml(c.category)}</span>
+            <strong>${escapeHtml(c.title)}</strong>
+          </div>
+          <div class="mono muted-xs" style="margin-top:6px;">${escapeHtml(c.detail)}</div>
+          ${c.hint ? `<div class="muted-xs" style="margin-top:4px;">Tip: ${escapeHtml(c.hint)}</div>` : ""}
+        </div>`;
+      })
+      .join("");
+    dom.auditContent.innerHTML = head + cards;
+    const rerun = document.getElementById("btn-doctor-rerun");
+    if (rerun) rerun.addEventListener("click", () => loadDoctor({ silent: false }));
+  }
+
+  async function loadManifestSnapshots({ silent = false } = {}) {
+    try {
+      const data = await apiRequest("/api/snapshots");
+      p3Snapshots = Array.isArray(data.snapshots) ? data.snapshots : [];
+      const badge = document.getElementById("audit-count-snapshots");
+      if (badge) badge.textContent = String(p3Snapshots.length);
+      if (state.auditTab === "snapshots") renderSnapshotsTab();
+    } catch (err) {
+      if (!silent) showToast({ title: "Failed to load snapshots", detail: err.rawMessage || err.message, type: "error" });
+    }
+  }
+
+  async function saveManifestSnapshotNow() {
+    const label = window.prompt("Snapshot label (e.g. before-refactor):", "manual");
+    if (label === null) return;
+    try {
+      const snap = await apiRequest("/api/snapshots/save", {
+        method: "POST",
+        body: { label: label.trim() || "manual" },
+      });
+      await loadManifestSnapshots({ silent: true });
+      showToast({
+        title: `Saved snapshot "${snap.label}"`,
+        detail: `${snap.id} (${snap.bytes} bytes)`,
+        type: "success",
+      });
+    } catch (err) {
+      showToast({ title: "Save snapshot failed", detail: err.rawMessage || err.message, type: "error" });
+    }
+  }
+
+  async function restoreManifestSnapshotNow(id) {
+    if (!window.confirm(`Restore manifest snapshot "${id}"? A safety backup of your current manifest will be saved first.`)) return;
+    try {
+      const res = await apiRequest("/api/snapshots/restore", {
+        method: "POST",
+        body: { id },
+      });
+      await Promise.allSettled([loadWorkspaceData(), loadManifestSnapshots({ silent: true }), loadAudit({ silent: true })]);
+      showToast({
+        title: `Restored snapshot "${res.label}"`,
+        detail: res.backup_id ? `Previous state backed up as ${res.backup_id}` : res.manifest_path,
+        type: "success",
+      });
+    } catch (err) {
+      showToast({ title: "Restore failed", detail: err.rawMessage || err.message, type: "error" });
+    }
+  }
+
+  function renderSnapshotsTab() {
+    if (!dom.auditContent) return;
+    const head = `<div class="lockfile-summary-bar">
+      <div class="audit-finding-badges">
+        <span class="sev-badge sev-ok">${p3Snapshots.length} SNAPSHOT(S)</span>
+        <span class="mono muted-xs">Stored locally in ~/.sweat/snapshots/ (auto-pruned to latest 25)</span>
+      </div>
+      <div class="sync-plan-actions">
+        <button type="button" class="btn btn-primary btn-sm" id="btn-snap-save-inline">+ Capture Snapshot</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-snap-refresh-inline">Refresh</button>
+      </div>
+    </div>`;
+    const body = p3Snapshots.length
+      ? `<table class="audit-skill-table">
+          <thead><tr><th>Snapshot ID</th><th>Label</th><th>Created</th><th>Items</th><th>Action</th></tr></thead>
+          <tbody>${p3Snapshots
+            .map(
+              (s) => `<tr>
+                <td class="mono">${escapeHtml(s.id)}</td>
+                <td><span class="kind-badge">${escapeHtml(s.label)}</span></td>
+                <td class="mono muted-xs">${escapeHtml(s.created_at)}</td>
+                <td class="mono">${s.skills_count || 0} sk · ${s.instructions_count || 0} inst · ${s.mcps_count || 0} mcp</td>
+                <td><button type="button" class="btn btn-secondary btn-sm" data-restore-snap="${escapeHtml(s.id)}">Restore</button></td>
+              </tr>`
+            )
+            .join("")}</tbody></table>`
+      : `<div class="audit-finding-card">No manifest snapshots saved yet. Click <strong>+ Capture Snapshot</strong> before making big changes.</div>`;
+    dom.auditContent.innerHTML = head + body;
+    const bSave = document.getElementById("btn-snap-save-inline");
+    const bRef = document.getElementById("btn-snap-refresh-inline");
+    if (bSave) bSave.addEventListener("click", saveManifestSnapshotNow);
+    if (bRef) bRef.addEventListener("click", () => loadManifestSnapshots({ silent: false }));
+    dom.auditContent.querySelectorAll("[data-restore-snap]").forEach((btn) => {
+      btn.addEventListener("click", () => restoreManifestSnapshotNow(btn.dataset.restoreSnap));
+    });
+  }
+
+  // ------------------------------------------------------------------------
   // Bootstrap
   // ------------------------------------------------------------------------
   async function init() {
@@ -7259,6 +7410,8 @@
     loadAudit({ silent: true });
     loadWorkspaceProfiles();
     loadLockVerify({ silent: true });
+    loadDoctor({ silent: true });
+    loadManifestSnapshots({ silent: true });
 
     // Silently prefetch harness runs so sidebar Harness badge is live
     if (!state.harness.loaded && !state.harness.loading && !state.harness.runsLoaded) {

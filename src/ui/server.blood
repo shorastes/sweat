@@ -45,6 +45,10 @@ priv const ROUTE_API_SKILLS_CREATE: u32 = 42u32
 priv const ROUTE_API_ITEM_SAVE: u32 = 43u32
 priv const ROUTE_API_BUNDLE_EXPORT: u32 = 44u32
 priv const ROUTE_API_BUNDLE_IMPORT: u32 = 45u32
+priv const ROUTE_API_DOCTOR: u32 = 46u32
+priv const ROUTE_API_SNAPSHOTS: u32 = 47u32
+priv const ROUTE_API_SNAPSHOTS_SAVE: u32 = 48u32
+priv const ROUTE_API_SNAPSHOTS_RESTORE: u32 = 49u32
 priv const ROUTE_STATIC: u32 = 100u32
 
 /// CLI options for `sweat ui`.
@@ -2241,6 +2245,67 @@ priv fn handle_bundle_import(cfg: UiConfig, req: http.Request) -> http.Response 
     ok_response(res)
 }
 
+@derive(std.Json, Eq, Show)
+priv struct SnapshotsApiData {
+    snapshots: Vec<sweat.core.ManifestSnapshot>
+}
+
+@derive(std.Json, Eq, Show)
+priv struct SnapshotSaveRequest {
+    label: str = "manual"
+}
+
+@derive(std.Json, Eq, Show)
+priv struct SnapshotRestoreRequest {
+    id: str
+}
+
+priv fn handle_doctor(cfg: UiConfig) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let rep = sweat.core.run_doctor(cfg.opts) catch {
+        err => return core_error_response(err)
+    }
+    ok_response(rep)
+}
+
+priv fn handle_snapshots_list(cfg: UiConfig) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let home = sweat.core.resolve_home_dir(cfg.opts) catch {
+        err => return core_error_response(err)
+    }
+    let snapshots = sweat.core.list_manifest_snapshots(home)
+    ok_response(SnapshotsApiData { snapshots })
+}
+
+priv fn handle_snapshots_save(cfg: UiConfig, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let body_str = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return err_response(400u16, "INVALID_UTF8", "request body must be valid UTF-8")
+    }
+    let label = if body_str.trim().is_empty() {
+        "manual"
+    } else {
+        let payload = std.json.decode<SnapshotSaveRequest>(body_str) catch {
+            std.json.Bad { .. } => return err_response(400u16, "INVALID_JSON", "expected JSON body {\"label\": \"...\"}")
+        }
+        payload.label
+    }
+    let snap = sweat.core.save_manifest_snapshot(cfg.opts, label) catch {
+        err => return core_error_response(err)
+    }
+    ok_response(snap)
+}
+
+priv fn handle_snapshots_restore(cfg: UiConfig, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let body_str = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return err_response(400u16, "INVALID_UTF8", "request body must be valid UTF-8")
+    }
+    let payload = std.json.decode<SnapshotRestoreRequest>(body_str) catch {
+        std.json.Bad { .. } => return err_response(400u16, "INVALID_JSON", "expected JSON body {\"id\": \"<snapshot-id>\"}")
+    }
+    let res = sweat.core.restore_manifest_snapshot(cfg.opts, payload.id) catch {
+        err => return core_error_response(err)
+    }
+    ok_response(res)
+}
+
 priv fn handle_audit(cfg: UiConfig) -> http.Response needs { std.sys.Fs, std.sys.Env } {
     let report = sweat.core.run_workspace_audit(cfg.opts) catch {
         err => return core_error_response(err)
@@ -2880,6 +2945,10 @@ pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/api/item/save", ROUTE_API_ITEM_SAVE)?
     b.add(.Get, "/api/bundle/export", ROUTE_API_BUNDLE_EXPORT)?
     b.add(.Post, "/api/bundle/import", ROUTE_API_BUNDLE_IMPORT)?
+    b.add(.Get, "/api/doctor", ROUTE_API_DOCTOR)?
+    b.add(.Get, "/api/snapshots", ROUTE_API_SNAPSHOTS)?
+    b.add(.Post, "/api/snapshots/save", ROUTE_API_SNAPSHOTS_SAVE)?
+    b.add(.Post, "/api/snapshots/restore", ROUTE_API_SNAPSHOTS_RESTORE)?
     b.add(.Post, "/api/update", ROUTE_API_UPDATE)?
     b.add(.Get, "/api/detect", ROUTE_API_DETECT)?
     b.add(.Post, "/api/import", ROUTE_API_IMPORT)?
@@ -2944,6 +3013,10 @@ pub fn handle_request(
         ROUTE_API_ITEM_SAVE => handle_item_save(ready_cfg, req),
         ROUTE_API_BUNDLE_EXPORT => handle_bundle_export(ready_cfg),
         ROUTE_API_BUNDLE_IMPORT => handle_bundle_import(ready_cfg, req),
+        ROUTE_API_DOCTOR => handle_doctor(ready_cfg),
+        ROUTE_API_SNAPSHOTS => handle_snapshots_list(ready_cfg),
+        ROUTE_API_SNAPSHOTS_SAVE => handle_snapshots_save(ready_cfg, req),
+        ROUTE_API_SNAPSHOTS_RESTORE => handle_snapshots_restore(ready_cfg, req),
         ROUTE_API_UPDATE => handle_update(ready_cfg, req),
         ROUTE_API_DETECT => handle_detect(ready_cfg),
         ROUTE_API_IMPORT => handle_import(ready_cfg, req),

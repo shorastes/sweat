@@ -81,6 +81,14 @@ pub enum Command {
     BundleImport {
         path: str
     }
+    Doctor
+    SnapshotList
+    SnapshotSave {
+        label: str
+    }
+    SnapshotRestore {
+        id: str
+    }
     Sync {
         target: str
         dry_run: bool = false
@@ -303,6 +311,8 @@ COMMANDS:
   new <name> [--description D] Scaffold a new agentskills.io-compliant local skill under ~/.sweat/packages/<name>/
   bundle export [path]       Export secret-scrubbed Team Bundle (.sweat-bundle.json) with profiles & inline skills
   bundle import <path>       Import a Team Bundle into the active manifest without duplicating existing items
+  doctor                     Check MCP runtimes on PATH, required $${ENV_VAR} keys, lockfile & detected agents
+  snapshot list|save|restore Save or restore point-in-time manifest backups under ~/.sweat/snapshots/
   sync <target> [--dry-run]  Export enabled items to a target agent's native config
   sync --global [target] [--dry-run] Sync ~/.sweat/global.yaml to all detected agents (or one target)
                              Targets: opencode, codex, claude, antigravity, hermes, cursor,
@@ -1292,6 +1302,36 @@ pub fn parse_cli(args: Vec<str>) -> ParsedCli fails { CoreError } {
             return ParsedCli { opts, cmd: .BundleImport { path: positionals[2].clone() } }
         }
         fail .InvalidArgs { message: "unknown 'bundle' subcommand '$bsub' (expected: export, import)" }
+    }
+    if sub == "doctor" {
+        if positionals.len() > 1 {
+            fail .InvalidArgs { message: "'sweat doctor' takes no positional arguments" }
+        }
+        return ParsedCli { opts, cmd: .Doctor }
+    }
+    if sub == "snapshot" || sub == "snapshots" {
+        if positionals.len() < 2 {
+            return ParsedCli { opts, cmd: .SnapshotList }
+        }
+        let ssub = positionals[1]
+        if ssub == "list" || ssub == "ls" {
+            return ParsedCli { opts, cmd: .SnapshotList }
+        }
+        if ssub == "save" || ssub == "create" {
+            let lbl = if positionals.len() > 2 {
+                std.text.join(positionals.slice(2, positionals.len()), " ")
+            } else {
+                "manual"
+            }
+            return ParsedCli { opts, cmd: .SnapshotSave { label: lbl } }
+        }
+        if ssub == "restore" || ssub == "rollback" {
+            if positionals.len() != 3 {
+                fail .InvalidArgs { message: "usage: sweat snapshot restore <snapshot-id>" }
+            }
+            return ParsedCli { opts, cmd: .SnapshotRestore { id: positionals[2].clone() } }
+        }
+        fail .InvalidArgs { message: "unknown 'snapshot' subcommand '$ssub' (expected: list, save, restore)" }
     }
 
     fail .InvalidArgs { message: "unknown command '$sub' (run 'sweat --help')" }
@@ -2288,6 +2328,60 @@ priv fn cmd_bundle_import(opts: GlobalOpts, path: str) needs { std.sys.Fs, std.s
     write_stdout("  restored: ${res.restored_files} inline files, ${res.restored_profiles} profiles | skipped existing: ${res.skipped_existing}\n")?
 }
 
+priv fn cmd_doctor(opts: GlobalOpts) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { CoreError } {
+    let rep = run_doctor(opts)?
+    if opts.json {
+        write_json_envelope("doctor", std.json.encode(rep))?
+        return
+    }
+    let overall = if rep.healthy { "HEALTHY" } else { "ISSUES DETECTED" }
+    write_stdout("Sweat Hub Doctor: $overall (pass=${rep.pass_count}, warn=${rep.warn_count}, fail=${rep.fail_count})\n")?
+    for c in rep.checks {
+        write_stdout("  [${c.status}] ${c.title} — ${c.detail}\n")?
+        if !c.hint.is_empty() {
+            write_stdout("         hint: ${c.hint}\n")?
+        }
+    }
+}
+
+priv fn cmd_snapshot_list(opts: GlobalOpts) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { CoreError } {
+    let home = resolve_home_dir(opts)?
+    let snaps = list_manifest_snapshots(home)
+    if opts.json {
+        write_json_envelope("snapshot.list", std.json.encode(snaps))?
+        return
+    }
+    if snaps.is_empty() {
+        write_stdout("No manifest snapshots saved yet. Run 'sweat snapshot save [label]' to create one.\n")?
+        return
+    }
+    write_stdout("Saved Manifest Snapshots (${snaps.len()}):\n")?
+    for s in snaps {
+        write_stdout("  ${s.id}  [${s.label}]  ${s.created_at} (${s.skills_count} skills, ${s.mcps_count} mcps)\n")?
+    }
+}
+
+priv fn cmd_snapshot_save(opts: GlobalOpts, label: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { CoreError } {
+    let snap = save_manifest_snapshot(opts, label)?
+    if opts.json {
+        write_json_envelope("snapshot.save", std.json.encode(snap))?
+        return
+    }
+    write_stdout("Saved manifest snapshot '${snap.id}' [${snap.label}] (${snap.bytes} bytes)\n")?
+}
+
+priv fn cmd_snapshot_restore(opts: GlobalOpts, id: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { CoreError } {
+    let res = restore_manifest_snapshot(opts, id)?
+    if opts.json {
+        write_json_envelope("snapshot.restore", std.json.encode(res))?
+        return
+    }
+    write_stdout("Restored snapshot '${res.id}' to ${res.manifest_path} (${res.bytes} bytes)\n")?
+    if !res.backup_id.is_empty() {
+        write_stdout("  Previous manifest backed up as: ${res.backup_id}\n")?
+    }
+}
+
 priv fn cmd_audit_report(opts: GlobalOpts, mode: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { CoreError } {
     let report = run_workspace_audit(opts)?
     if opts.json {
@@ -2665,6 +2759,10 @@ priv fn dispatch(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Proces
         .NewSkill { name, description } => cmd_new_skill(opts, name, description)?,
         .BundleExport { out_path } => cmd_bundle_export(opts, out_path)?,
         .BundleImport { path } => cmd_bundle_import(opts, path)?,
+        .Doctor => cmd_doctor(opts)?,
+        .SnapshotList => cmd_snapshot_list(opts)?,
+        .SnapshotSave { label } => cmd_snapshot_save(opts, label)?,
+        .SnapshotRestore { id } => cmd_snapshot_restore(opts, id)?,
         .Sync { target, dry_run } => cmd_sync(opts, target, dry_run)?,
         .SyncGlobal { target, dry_run } => cmd_sync_global(opts, target, dry_run)?,
         .McpSearch { query, refresh, global_scope } => cmd_mcp_search(opts, query, refresh, global_scope)?,

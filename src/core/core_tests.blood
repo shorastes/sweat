@@ -2091,3 +2091,76 @@ test "p2 scaffold local skill, live markdown save, and secret-scrubbed team bund
         assert parse_cli(["bundle", "import", "out.json"])?.cmd == .BundleImport { path: "out.json" }
     }
 }
+
+test "p3 environment doctor and manifest snapshot save/restore work" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-p3-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let home = std.path.join(root, "home")
+        let proj = std.path.join(root, "proj")
+        std.sys.Fs.make_dir_all(proj)?
+        let manifest_path = std.path.join(proj, "sweat.yaml")
+        let m1 = sweat.types.Manifest {
+            version: 1u64,
+            registry_url: "https://example.invalid/registry.json",
+            instructions: [],
+            skills: [],
+            plugins: [],
+            mcp_servers: [
+                sweat.types.McpServer {
+                    id: "missing-tool",
+                    command: "sweat_nonexistent_runtime_xyz_999",
+                    args: [],
+                    env: [sweat.types.EnvVar { key: "API_TOKEN", value: r"${SWEAT_TEST_UNSET_SECRET_XYZ}" }],
+                    url: "",
+                    enabled: true,
+                    description: "Demo",
+                },
+            ],
+        }
+        write_manifest_file(manifest_path, m1)?
+        let opts = GlobalOpts {
+            manifest_path: manifest_path.clone(),
+            home_dir: home.clone(),
+            fetcher_path: "",
+        }
+
+        // 1. Doctor flags missing MCP runtime and unset env var placeholder
+        let doc = run_doctor(opts)?
+        assert !doc.healthy
+        assert doc.fail_count >= 1u64
+        let saw_missing_bin = false
+        let saw_missing_env = false
+        for c in doc.checks {
+            if c.id == "mcp-bin-sweat_nonexistent_runtime_xyz_999" && c.status == "fail" {
+                saw_missing_bin = true
+            }
+            if c.id == "mcp-env-SWEAT_TEST_UNSET_SECRET_XYZ" && c.status == "warn" {
+                saw_missing_env = true
+            }
+        }
+        assert saw_missing_bin
+        assert saw_missing_env
+
+        // 2. Save snapshot, mutate manifest, then restore cleanly (creating pre-restore backup)
+        let snap = save_manifest_snapshot(opts, "before-change")?
+        assert snap.mcps_count == 1u64
+        let m2 = default_manifest()
+        write_manifest_file(manifest_path, m2)?
+        assert (read_manifest_file(manifest_path)?).mcp_servers.is_empty()
+
+        let restored = restore_manifest_snapshot(opts, snap.id)?
+        assert restored.id == snap.id
+        assert !restored.backup_id.is_empty()
+        assert (read_manifest_file(manifest_path)?).mcp_servers.len() == 1u64
+        assert list_manifest_snapshots(home).len() >= 2u64
+
+        // 3. CLI parsing for doctor & snapshot
+        assert parse_cli(["doctor"])?.cmd == .Doctor
+        assert parse_cli(["snapshot", "list"])?.cmd == .SnapshotList
+        assert parse_cli(["snapshot", "save", "clean-state"])?.cmd == .SnapshotSave { label: "clean-state" }
+        assert parse_cli(["snapshot", "restore", "snap_123"])?.cmd == .SnapshotRestore { id: "snap_123" }
+    }
+}

@@ -1,0 +1,367 @@
+namespace sweat.core
+
+/// One diagnostic check emitted by `sweat doctor` / `GET /api/doctor`.
+@derive(std.Json, Eq, Show)
+pub struct DoctorCheck {
+    pub id: str
+    pub category: str
+    pub status: str
+    pub title: str
+    pub detail: str
+    pub hint: str = ""
+}
+
+/// Full environment, runtime binary, secret env var, and workspace health report.
+@derive(std.Json, Eq, Show)
+pub struct DoctorReport {
+    pub healthy: bool
+    pub pass_count: u64
+    pub warn_count: u64
+    pub fail_count: u64
+    pub manifest_path: str
+    pub home_dir: str
+    pub checks: Vec<DoctorCheck> = []
+}
+
+priv fn command_install_hint(bin: str) -> str {
+    let lower = to_ascii_lower(bin.trim())
+    if lower == "npx" || lower == "node" || lower == "npm" {
+        return "Install Node.js LTS (https://nodejs.org) so npm/npx MCP servers can run."
+    }
+    if lower == "uvx" || lower == "uv" {
+        return "Install uv (https://docs.astral.sh/uv/) for Python MCP servers."
+    }
+    if lower == "python" || lower == "python3" {
+        return "Install Python 3.10+ and ensure it is on PATH."
+    }
+    if lower == "docker" {
+        return "Install Docker Desktop / Engine and ensure the daemon is running."
+    }
+    if lower == "deno" || lower == "bun" {
+        return "Install $lower and add its bin directory to PATH."
+    }
+    "Ensure '$bin' is installed and available on your system PATH."
+}
+
+/// Checks whether an executable command exists either as a direct path or on `PATH`.
+pub fn binary_exists_on_path(command: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let cmd = command.trim()
+    if cmd.is_empty() {
+        return false
+    }
+    if cmd.contains("/") || cmd.contains("\\") {
+        return path_exists(cmd)
+    }
+    let path_val = std.sys.Env.var("PATH") ?? ""
+    if path_val.is_empty() {
+        return false
+    }
+    let is_win = match std.os.target() {
+        .Windows => true,
+        _ => false,
+    }
+    let sep = if is_win { ";" } else { ":" }
+    let dirs = path_val.split(sep)
+    for raw_dir in dirs {
+        let dir = normalize_slashes(raw_dir.trim())
+        if dir.is_empty() {
+            continue
+        }
+        let direct = std.path.join(dir, cmd)
+        if path_exists(direct) {
+            return true
+        }
+        if is_win {
+            if path_exists("$direct.exe") || path_exists("$direct.cmd") || path_exists("$direct.bat") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Extracts `${VAR_NAME}` placeholders from a value string without exposing any literal secret.
+pub fn extract_env_placeholders(raw: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let idx: u64 = 0u64
+    let needle = r"${"
+    while idx < raw.len() {
+        let pos_opt: Option<u64> = try { .Some(raw.find_from(needle, idx)?) } catch {
+            NotFound => .None
+        }
+        let .Some(start) = pos_opt else {
+            break
+        }
+        let after = start + 2u64
+        let close_opt: Option<u64> = try { .Some(raw.find_from("}", after)?) } catch {
+            NotFound => .None
+        }
+        let .Some(end) = close_opt else {
+            break
+        }
+        let name = raw[after..end].trim()
+        if !name.is_empty() && !found.contains(name) {
+            found.push(name)
+        }
+        idx = end + 1u64
+    }
+    found
+}
+
+priv fn push_check(
+    mut checks: Vec<DoctorCheck>,
+    mut pass_count: u64,
+    mut warn_count: u64,
+    mut fail_count: u64,
+    c: DoctorCheck,
+) {
+    if c.status == "pass" {
+        pass_count += 1u64
+    } else if c.status == "warn" {
+        warn_count += 1u64
+    } else {
+        fail_count += 1u64
+    }
+    checks.push(c.clone())
+}
+
+/// Runs a comprehensive, offline-safe environment & workspace diagnostic check (`sweat doctor`).
+pub fn run_doctor(opts: GlobalOpts) -> DoctorReport needs { std.sys.Fs, std.sys.Env } fails { CoreError } {
+    let home = resolve_home_dir(opts)?
+    let manifest_path = normalize_slashes(opts.manifest_path.trim())
+    let project_dir = project_dir_for_manifest(manifest_path)
+
+    let checks: Vec<DoctorCheck> = []
+    let pass_count: u64 = 0u64
+    let warn_count: u64 = 0u64
+    let fail_count: u64 = 0u64
+
+    // 1. Manifest check
+    let manifest_opt: Option<sweat.types.Manifest> = if path_exists(manifest_path) {
+        let parsed = try read_manifest_file(manifest_path)
+        match parsed {
+            .Ok(m) => {
+                push_check(mut checks, mut pass_count, mut warn_count, mut fail_count, DoctorCheck {
+                    id: "manifest",
+                    category: "workspace",
+                    status: "pass",
+                    title: "Manifest valid",
+                    detail: "$manifest_path (${m.skills.len()} skills, ${m.instructions.len()} instructions, ${m.mcp_servers.len()} MCPs)",
+                })
+                .Some(m)
+            },
+            .Err(err) => {
+                push_check(mut checks, mut pass_count, mut warn_count, mut fail_count, DoctorCheck {
+                    id: "manifest",
+                    category: "workspace",
+                    status: "fail",
+                    title: "Manifest parse error",
+                    detail: format_error(err),
+                    hint: "Fix syntax errors in $manifest_path or restore a previous snapshot with 'sweat snapshot restore <id>'.",
+                })
+                .None
+            },
+        }
+    } else {
+        push_check(mut checks, mut pass_count, mut warn_count, mut fail_count, DoctorCheck {
+            id: "manifest",
+            category: "workspace",
+            status: "warn",
+            title: "Manifest not initialized",
+            detail: "No manifest found at $manifest_path",
+            hint: "Run 'sweat init' to create sweat.yaml and initialize ~/.sweat/index.db.",
+        })
+        .None
+    }
+
+    // 2. Fetcher readiness
+    let fetcher_res = try resolve_fetcher_path(opts.fetcher_path)
+    match fetcher_res {
+        .Ok(fp) => {
+            push_check(mut checks, mut pass_count, mut warn_count, mut fail_count, DoctorCheck {
+                id: "fetcher",
+                category: "runtime",
+                status: "pass",
+                title: "sweat-fetcher ready",
+                detail: fp,
+            })
+        },
+        .Err(_) => {
+            push_check(mut checks, mut pass_count, mut warn_count, mut fail_count, DoctorCheck {
+                id: "fetcher",
+                category: "runtime",
+                status: "warn",
+                title: "sweat-fetcher binary not found",
+                detail: "Online registry updates and GitHub package installs require sweat-fetcher.",
+                hint: "Build with 'cargo build --release' in fetcher/ or install from Sweat Hub Releases.",
+            })
+        },
+    }
+
+    // 3. Local SQLite registry index
+    let db_path = std.path.join(home, "index.db")
+    if path_exists(db_path) {
+        push_check(mut checks, mut pass_count, mut warn_count, mut fail_count, DoctorCheck {
+            id: "sqlite-index",
+            category: "workspace",
+            status: "pass",
+            title: "Local SQLite index present",
+            detail: db_path,
+        })
+    } else {
+        push_check(mut checks, mut pass_count, mut warn_count, mut fail_count, DoctorCheck {
+            id: "sqlite-index",
+            category: "workspace",
+            status: "warn",
+            title: "Local SQLite index not created yet",
+            detail: "Missing $db_path",
+            hint: "Run 'sweat update' to populate the offline registry cache.",
+        })
+    }
+
+    // 4. Lockfile integrity check
+    let lock_res = try verify_lockfile(opts)
+    match lock_res {
+        .Ok(v) => {
+            if !v.lockfile_exists {
+                push_check(mut checks, mut pass_count, mut warn_count, mut fail_count, DoctorCheck {
+                    id: "lockfile",
+                    category: "security",
+                    status: "warn",
+                    title: "No SHA-256 lockfile",
+                    detail: "No sweat.lock found beside $manifest_path",
+                    hint: "Run 'sweat lock' to pin deterministic SHA-256 package hashes.",
+                })
+            } else if v.verified {
+                push_check(mut checks, mut pass_count, mut warn_count, mut fail_count, DoctorCheck {
+                    id: "lockfile",
+                    category: "security",
+                    status: "pass",
+                    title: "SHA-256 lockfile verified",
+                    detail: "${v.ok_count} locked package(s) match sweat.lock",
+                })
+            } else {
+                push_check(mut checks, mut pass_count, mut warn_count, mut fail_count, DoctorCheck {
+                    id: "lockfile",
+                    category: "security",
+                    status: "fail",
+                    title: "Lockfile integrity drift detected",
+                    detail: "modified=${v.modified_count}, missing=${v.missing_count}, unlocked=${v.unlocked_count}",
+                    hint: "Inspect modified skills in Health & Security -> Lockfile or re-pin with 'sweat lock'.",
+                })
+            }
+        },
+        .Err(_) => (),
+    }
+
+    // 5. MCP runtime binaries on PATH & required ${ENV_VAR} checks
+    if manifest_opt is .Some(m) {
+        let checked_bins: Vec<str> = []
+        let checked_envs: Vec<str> = []
+        for srv in m.mcp_servers {
+            if !srv.enabled {
+                continue
+            }
+            let cmd = srv.command.trim()
+            if !cmd.is_empty() && !checked_bins.contains(cmd) {
+                checked_bins.push(cmd.clone())
+                if binary_exists_on_path(cmd) {
+                    push_check(mut checks, mut pass_count, mut warn_count, mut fail_count, DoctorCheck {
+                        id: "mcp-bin-$cmd",
+                        category: "mcp",
+                        status: "pass",
+                        title: "MCP runtime '$cmd' found",
+                        detail: "Used by MCP server '${srv.id}'",
+                    })
+                } else {
+                    push_check(mut checks, mut pass_count, mut warn_count, mut fail_count, DoctorCheck {
+                        id: "mcp-bin-$cmd",
+                        category: "mcp",
+                        status: "fail",
+                        title: "Missing MCP runtime '$cmd'",
+                        detail: "Enabled MCP server '${srv.id}' requires '$cmd' on PATH.",
+                        hint: command_install_hint(cmd),
+                    })
+                }
+            }
+
+            let env_names: Vec<str> = []
+            for ev in srv.env_vars {
+                let n = ev.trim()
+                if !n.is_empty() && !env_names.contains(n) {
+                    env_names.push(n)
+                }
+            }
+            for pair in srv.env {
+                for ph in extract_env_placeholders(pair.value) {
+                    if !env_names.contains(ph) {
+                        env_names.push(ph.clone())
+                    }
+                }
+            }
+            for hdr in srv.headers {
+                for ph in extract_env_placeholders(hdr.value) {
+                    if !env_names.contains(ph) {
+                        env_names.push(ph.clone())
+                    }
+                }
+            }
+            for var_name in env_names {
+                if checked_envs.contains(var_name) {
+                    continue
+                }
+                checked_envs.push(var_name.clone())
+                let present = if std.sys.Env.var(var_name) is .Some(v) {
+                    !v.trim().is_empty()
+                } else {
+                    false
+                }
+                if present {
+                    push_check(mut checks, mut pass_count, mut warn_count, mut fail_count, DoctorCheck {
+                        id: "mcp-env-$var_name",
+                        category: "mcp",
+                        status: "pass",
+                        title: "Env var $var_name is set",
+                        detail: "Referenced by MCP server '${srv.id}'",
+                    })
+                } else {
+                    push_check(mut checks, mut pass_count, mut warn_count, mut fail_count, DoctorCheck {
+                        id: "mcp-env-$var_name",
+                        category: "mcp",
+                        status: "warn",
+                        title: "Env var $var_name not set",
+                        detail: "Enabled MCP server '${srv.id}' references $${$var_name}.",
+                        hint: "Export $var_name in your shell profile or store it in your Key Vault.",
+                    })
+                }
+            }
+        }
+    }
+
+    // 6. Detected agents summary
+    let detected = detect_agents(home, project_dir)
+    let det_count: u64 = 0u64
+    for a in detected {
+        if a.detected {
+            det_count += 1u64
+        }
+    }
+    push_check(mut checks, mut pass_count, mut warn_count, mut fail_count, DoctorCheck {
+        id: "agents",
+        category: "agents",
+        status: if det_count > 0u64 { "pass" } else { "warn" },
+        title: "Detected AI coding agents",
+        detail: "$det_count of ${detected.len()} supported agent(s) detected on this machine",
+        hint: if det_count > 0u64 { "" } else { "Run 'sweat sync <target>' to initialize configs for Claude Code, Codex, OpenCode, or Cursor." },
+    })
+
+    DoctorReport {
+        healthy: fail_count == 0u64,
+        pass_count: pass_count,
+        warn_count: warn_count,
+        fail_count: fail_count,
+        manifest_path: manifest_path,
+        home_dir: home,
+        checks: checks,
+    }
+}

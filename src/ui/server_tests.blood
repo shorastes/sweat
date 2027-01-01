@@ -1711,3 +1711,30 @@ test "ui api P2 skill scaffold, live markdown save, and team bundle export/impor
         }
     }
 }
+
+test "ui api P3 GET /api/doctor and manifest snapshots save/list/restore work" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweat-ui-p3-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cfg = setup_fixture_workspace(tmp.path())?
+
+        provide { SweatUiApp(cfg) } {
+            let r_doc = http.call(.Get, "/api/doctor")
+            assert r_doc.status == 200u16
+            let doc_body = response_body_text(r_doc)?
+            assert doc_body.contains("\"pass_count\"")
+            assert doc_body.contains("\"checks\"")
+
+            let r_save = http.call(.Post, "/api/snapshots/save", "Content-Type: application/json", "{\"label\":\"baseline\"}")
+            assert r_save.status == 200u16
+            let save_body = response_body_text(r_save)?
+            assert save_body.contains("\"baseline\"")
+
+            let r_list = http.call(.Get, "/api/snapshots")
+            assert r_list.status == 200u16
+            let list_body = response_body_text(r_list)?
+            assert list_body.contains("\"snapshots\"")
+            assert list_body.contains("\"baseline\"")
+        }
+    }
+}

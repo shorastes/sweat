@@ -1,0 +1,214 @@
+namespace sweat.core
+
+/// Metadata for a saved manifest backup snapshot under `~/.sweat/snapshots/`.
+@derive(std.Json, Eq, Show)
+pub struct ManifestSnapshot {
+    pub id: str
+    pub label: str
+    pub created_at: str
+    pub manifest_path: str
+    pub skills_count: u64
+    pub instructions_count: u64
+    pub mcps_count: u64
+    pub bytes: u64
+}
+
+/// Result returned after restoring a manifest snapshot.
+@derive(std.Json, Eq, Show)
+pub struct SnapshotRestoreResult {
+    pub id: str
+    pub label: str
+    pub manifest_path: str
+    pub backup_id: str
+    pub bytes: u64
+}
+
+priv const MAX_SNAPSHOTS_KEPT: u64 = 25u64
+
+pub fn manifest_snapshots_dir(home_dir: str) -> str {
+    std.path.join(normalize_slashes(home_dir), "snapshots")
+}
+
+priv fn snapshot_id_from_timestamp(ts: str, label: str) -> str {
+    let clean_ts = ts.replace(":", "").replace("-", "").replace(".", "").replace("T", "_").replace("Z", "")
+    let slug = normalize_agentskills_slug(label)
+    if slug.is_empty() {
+        "snap_$clean_ts"
+    } else {
+        let short_slug = if slug.len() > 24u64 { slug[0u64..24u64].clone() } else { slug }
+        "snap_${clean_ts}_$short_slug"
+    }
+}
+
+priv fn remove_file_quiet(path: str) -> bool needs { std.sys.Fs } {
+    if !path_exists(path) {
+        return false
+    }
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn prune_old_snapshots(dir: str) needs { std.sys.Fs } {
+    let list = list_manifest_snapshots_in_dir(dir)
+    if list.len() <= MAX_SNAPSHOTS_KEPT {
+        return
+    }
+    for i in MAX_SNAPSHOTS_KEPT..list.len() {
+        let id = list[i].id
+        let _ = remove_file_quiet(std.path.join(dir, "$id.yaml"))
+        let _ = remove_file_quiet(std.path.join(dir, "$id.meta.json"))
+    }
+}
+
+priv fn list_manifest_snapshots_in_dir(dir: str) -> Vec<ManifestSnapshot> needs { std.sys.Fs } {
+    let out: Vec<ManifestSnapshot> = []
+    if !path_exists(dir) {
+        return out
+    }
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(entries) = entries_opt else {
+        return out
+    }
+    for e in entries {
+        if e.kind == std.sys.FileKind.File && e.name.ends_with(".meta.json") {
+            let full = std.path.join(dir, e.name)
+            let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(full)?) } catch {
+                std.sys.IoError { .. } => .None
+                std.Malformed { .. } => .None
+            }
+            if text_opt is .Some(raw) {
+                let parsed: Option<ManifestSnapshot> = try { .Some(std.json.decode<ManifestSnapshot>(raw)?) } catch {
+                    std.json.Bad { .. } => .None
+                }
+                if parsed is .Some(snap) {
+                    out.push(snap)
+                }
+            }
+        }
+    }
+    // Newest first (descending created_at / id)
+    out.sort_by { a, b => std.Ord.cmp(b.created_at, a.created_at) }
+    out
+}
+
+/// Lists all saved manifest snapshots under `~/.sweat/snapshots/`, newest first.
+pub fn list_manifest_snapshots(home_dir: str) -> Vec<ManifestSnapshot> needs { std.sys.Fs } {
+    list_manifest_snapshots_in_dir(manifest_snapshots_dir(home_dir))
+}
+
+/// Captures a point-in-time backup snapshot of the active manifest under `~/.sweat/snapshots/`.
+pub fn save_manifest_snapshot(
+    opts: GlobalOpts,
+    raw_label: str = "manual",
+) -> ManifestSnapshot needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { CoreError } {
+    let home = resolve_home_dir(opts)?
+    let manifest_path = normalize_slashes(opts.manifest_path.trim())
+    if !path_exists(manifest_path) {
+        fail .NotFound { message: "manifest not found at $manifest_path" }
+    }
+    let raw_yaml = std.sys.Fs.read_text(manifest_path) catch {
+        std.sys.IoError { .. } => fail .Io { message: "failed to read $manifest_path" }
+        std.Malformed { .. } => fail .InvalidArgs { message: "manifest $manifest_path is not valid UTF-8" }
+    }
+    let parsed = read_manifest_file(manifest_path)?
+    let dir = manifest_snapshots_dir(home)
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => fail .Io { message: "failed to create snapshots dir $dir" }
+    }
+
+    let label = if raw_label.trim().is_empty() { "manual" } else { raw_label.trim() }
+    let ts = now_rfc3339()
+    let id = snapshot_id_from_timestamp(ts, label)
+    let yaml_dest = std.path.join(dir, "$id.yaml")
+    let meta_dest = std.path.join(dir, "$id.meta.json")
+
+    let snap = ManifestSnapshot {
+        id: id.clone(),
+        label: label.clone(),
+        created_at: ts,
+        manifest_path: manifest_path,
+        skills_count: parsed.skills.len(),
+        instructions_count: parsed.instructions.len(),
+        mcps_count: parsed.mcp_servers.len(),
+        bytes: raw_yaml.len(),
+    }
+    std.sys.write_text(yaml_dest, raw_yaml) catch {
+        std.sys.IoError { .. } => fail .Io { message: "failed to write snapshot $yaml_dest" }
+    }
+    let meta_raw = std.json.encode<ManifestSnapshot>(snap)
+    let meta_pretty = std.json.format_pretty(meta_raw) catch { std.json.Bad { .. } => meta_raw }
+    std.sys.write_text(meta_dest, "$meta_pretty\n") catch {
+        std.sys.IoError { .. } => fail .Io { message: "failed to write snapshot metadata $meta_dest" }
+    }
+    prune_old_snapshots(dir)
+    snap
+}
+
+/// Restores a saved manifest snapshot by ID after automatically taking a safety backup of the current manifest.
+pub fn restore_manifest_snapshot(
+    opts: GlobalOpts,
+    raw_id: str,
+) -> SnapshotRestoreResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { CoreError } {
+    let id = raw_id.trim()
+    if id.is_empty() || id.contains("/") || id.contains("\\") || id.contains("..") {
+        fail .InvalidArgs { message: "invalid snapshot id '$raw_id'" }
+    }
+    let home = resolve_home_dir(opts)?
+    let dir = manifest_snapshots_dir(home)
+    let yaml_src = std.path.join(dir, "$id.yaml")
+    let meta_src = std.path.join(dir, "$id.meta.json")
+    if !path_exists(yaml_src) {
+        fail .NotFound { message: "snapshot '$id' not found" }
+    }
+    let content = std.sys.Fs.read_text(yaml_src) catch {
+        std.sys.IoError { .. } => fail .Io { message: "failed to read snapshot $yaml_src" }
+        std.Malformed { .. } => fail .InvalidArgs { message: "snapshot $yaml_src is not valid UTF-8" }
+    }
+    let label = if path_exists(meta_src) {
+        let meta_txt: Option<str> = try { .Some(std.sys.Fs.read_text(meta_src)?) } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        if meta_txt is .Some(raw) {
+            let decoded: Option<ManifestSnapshot> = try { .Some(std.json.decode<ManifestSnapshot>(raw)?) } catch {
+                std.json.Bad { .. } => .None
+            }
+            if decoded is .Some(s) { s.label } else { id.clone() }
+        } else {
+            id.clone()
+        }
+    } else {
+        id.clone()
+    }
+
+    let manifest_path = normalize_slashes(opts.manifest_path.trim())
+    let backup_id = if path_exists(manifest_path) {
+        let prev = try save_manifest_snapshot(opts, "pre-restore")
+        match prev {
+            .Ok(b) => b.id,
+            .Err(_) => "",
+        }
+    } else {
+        ""
+    }
+
+    std.sys.write_text(manifest_path, content) catch {
+        std.sys.IoError { .. } => fail .Io { message: "failed to restore snapshot to $manifest_path" }
+    }
+    // Validate restored manifest parses cleanly
+    let _ = read_manifest_file(manifest_path)?
+
+    SnapshotRestoreResult {
+        id: id.clone(),
+        label: label,
+        manifest_path: manifest_path,
+        backup_id: backup_id,
+        bytes: content.len(),
+    }
+}

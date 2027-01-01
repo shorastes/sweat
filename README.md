@@ -100,11 +100,13 @@ sweat search postgres --kind mcp
 # 3. Add a package from the registry or directly from GitHub
 sweat add github:anomalyco/blood@dev/skills/blood
 
-# 4. Validate agentskills.io compliance, scan OWASP security risks & preview sync plan
+# 4. Validate agentskills.io compliance, scan OWASP security risks, run Doctor & preview sync plan
 sweat validate
 sweat audit
 sweat check
+sweat doctor
 sweat lock && sweat verify
+sweat snapshot save pre-sync
 sweat sync claude --dry-run
 
 # 5. Author local skills, switch Workspace Profiles, or share secret-scrubbed Team Bundles
